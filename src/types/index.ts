@@ -1,0 +1,586 @@
+export type CardType = 'character' | 'world';
+
+export interface LorebookEntry {
+  id: string;
+  keys: string[];
+  content: string;
+  enabled: boolean;
+  name?: string;
+  priority?: number;
+  /** Always injected regardless of keyword matches. */
+  constant?: boolean;
+}
+
+/** A standalone, reusable lorebook managed in the Lorebook Manager. */
+export interface Lorebook {
+  id: string;
+  name: string;
+  description: string;
+  entries: LorebookEntry[];
+  created_at: number;
+  updated_at: number;
+}
+
+export interface WorldLocation {
+  id: string;
+  name: string;
+  description: string;
+  visual_tags?: string;
+  /** Generated backdrop shown behind the chat while the scene is here. */
+  background_blob_id?: string;
+  /** Words that bring the full description into the prompt ("bar", "the pub"); the name always does. */
+  keywords?: string[];
+  created_at: number;
+}
+
+export interface WorldNpc {
+  id: string;
+  name: string;
+  short_description: string;
+  visual_tags: string;
+  avatar_blob_id?: string;
+  fallback_avatar_url?: string;
+  active_in_scene: boolean;
+  /** Words that bring the full description into the prompt; the name and its parts always do. */
+  keywords?: string[];
+  created_at: number;
+}
+
+export interface StoryCard {
+  id: string;
+  type: CardType;
+  name: string;
+  /** The name the character goes by in the story, when the card name carries a title (V3 "nickname"). */
+  nickname?: string;
+  avatar_blob_id?: string;
+  fallback_avatar_url?: string;
+  description: string;
+  personality: string;
+  scenario: string;
+  first_message: string;
+  /** Other ways to open the story; new chats offer them as swipes on the first message. */
+  alternate_greetings?: string[];
+  mes_example: string;
+  system_prompt: string;
+  /** Read last, right after the chat history ("post-history instructions" in other apps). */
+  post_history_instructions?: string;
+  /**
+   * The card's own prompts take over: the app's formatting rules, prose rules, speaker format and
+   * final instructions are left out, for cards that depend on an exact output format.
+   */
+  custom_prompts?: boolean;
+  /** How replies look in the chat (text thread, journal, …). Default: prose. */
+  message_style?: MessageStyle;
+  /** The persona last used with this card; new chats start with it. */
+  preferred_persona_id?: string;
+  /** Per persona: how that persona's story in this card is going (injected into prompts). */
+  persona_progress?: Record<string, string>;
+  visual_tags: string;
+  lorebook: LorebookEntry[];
+  /** Prewritten NPCs only. NPCs the AI introduces live on the chat session. */
+  npcs: WorldNpc[];
+  /** Prewritten world locations. AI-discovered locations live on the chat session. */
+  locations?: WorldLocation[];
+  /** Standalone lorebooks linked to this card (merged into the export). */
+  linked_lorebook_ids?: string[];
+  creator?: string;
+  tags: string[];
+  created_at: number;
+  updated_at: number;
+}
+
+export type MessageStyle = 'prose' | 'texting' | 'journal' | 'radio' | 'terminal' | 'letters';
+
+export interface CharacterBookEntrySpec {
+  keys: string[];
+  content: string;
+  enabled: boolean;
+  insertion_order?: number;
+  constant?: boolean;
+  name?: string;
+  priority?: number;
+  id?: number | string;
+  comment?: string;
+  secondary_keys?: string[];
+  selective?: boolean;
+  case_sensitive?: boolean;
+  position?: 'before_char' | 'after_char';
+  extensions?: Record<string, unknown>;
+}
+
+export interface CharacterCardV2Spec {
+  spec: 'chara_card_v2';
+  spec_version: '2.0';
+  data: {
+    name: string;
+    description: string;
+    personality: string;
+    scenario: string;
+    first_mes: string;
+    mes_example: string;
+    creator_notes?: string;
+    system_prompt?: string;
+    post_history_instructions?: string;
+    alternate_greetings?: string[];
+    tags?: string[];
+    creator?: string;
+    character_version?: string;
+    character_book?: {
+      name?: string;
+      description?: string;
+      scan_depth?: number;
+      token_budget?: number;
+      recursive_scanning?: boolean;
+      extensions?: Record<string, unknown>;
+      entries: CharacterBookEntrySpec[];
+    };
+    extensions?: Record<string, unknown>;
+  };
+}
+
+export interface CharacterCardV3Spec {
+  spec: 'chara_card_v3';
+  spec_version: '3.0';
+  data: CharacterCardV2Spec['data'] & {
+    nickname?: string;
+    creation_date?: number;
+    modification_date?: number;
+    group_only_greetings?: string[];
+    assets?: Array<{
+      type: string;
+      uri: string;
+      name: string;
+      ext: string;
+    }>;
+  };
+}
+
+export interface SceneImageAttachment {
+  blob_id: string;
+  prompt: string;
+  negative_prompt?: string;
+  is_spicy: boolean;
+  backend: ImageBackendType;
+  created_at: number;
+}
+
+export type MessageRole = 'user' | 'assistant' | 'system';
+
+export interface ChatMessage {
+  id: string;
+  chat_id: string;
+  parent_id: string | null;
+  role: MessageRole;
+  content: string;
+  /** The model's thinking before the reply, when the provider streams it. Never sent back. */
+  reasoning?: string;
+  created_at: number;
+  updated_at: number;
+  persona_id?: string;
+  scene_image?: SceneImageAttachment;
+  spawned_npc_names?: string[];
+  spawned_location_names?: string[];
+  /** Story threads this reply opened or settled (shown behind a spoiler). */
+  threads_opened?: string[];
+  threads_resolved?: string[];
+  /** Known place the scene moved to with this reply. */
+  moved_to?: string;
+  /** Banned words/phrases left in this reply (mark mode, or a fix that failed). */
+  banned_hits?: string[];
+  model_used?: string;
+  /** Feedback the user gave when regenerating; this reply was written with it. */
+  regen_note?: string;
+  /** Group chats: the character this reply was directed to speak as. */
+  respond_as?: string;
+  /** Director mode: the one-turn direction this reply was written with (never shown as dialogue). */
+  director_note?: string;
+}
+
+export type SpicyOverride = 'inherit' | 'on' | 'off';
+
+export type StoryThreadStatus = 'open' | 'resolved' | 'dropped';
+
+/** An open plot hook ("find the lost key"), tracked so the story does not forget it. */
+export interface StoryThread {
+  id: string;
+  title: string;
+  status: StoryThreadStatus;
+  /** Pinned threads are pushed back into the story soon. */
+  pinned?: boolean;
+  /** Branch length when the thread was opened or last advanced; used to spot forgotten threads. */
+  touched_at_msg: number;
+  created_at: number;
+  updated_at: number;
+}
+
+/** How one NPC (or character) sees the user's persona in this chat. */
+export interface NpcRelation {
+  note: string;
+  updated_at: number;
+}
+
+export interface ChatSession {
+  id: string;
+  card_id: string;
+  title: string;
+  persona_id: string;
+  active_leaf_id: string | null;
+  active_children: Record<string, string>;
+  authors_note: string;
+  authors_note_depth: number;
+  scan_depth: number;
+  memory_interval: number;
+  summary_interval: number;
+  last_memory_msg_count: number;
+  last_summary_msg_count: number;
+  rolling_summary: string;
+  /** How long the story summary may grow, in words (Story tab slider). Default 800. */
+  summary_max_words?: number;
+  auto_visualize_every: number;
+  spicy_override: SpicyOverride;
+  /** NPCs introduced by the AI (or added manually) during this chat. Never exported with the card. */
+  chat_npcs?: WorldNpc[];
+  /** Locations discovered during this chat. */
+  chat_locations?: WorldLocation[];
+  /** Per-chat in-scene state for the card's prewritten NPCs (keyed by NPC id). */
+  npc_scene_overrides?: Record<string, boolean>;
+  current_location_id?: string;
+  /**
+   * Group chats: additional cards participating besides card_id. Characters and
+   * worlds can be mixed, but a chat holds at most one world card in total.
+   */
+  member_card_ids?: string[];
+  /** Extra standalone lorebooks active only in this chat. */
+  lorebook_ids?: string[];
+  /** Saved model library picks for this chat (fall back to settings when unset). */
+  text_model_id?: string;
+  image_model_id?: string;
+  forked_from_chat_id?: string;
+  /** Open, resolved and dropped plot threads in this chat. */
+  threads?: StoryThread[];
+  /** How each NPC sees you, keyed by NPC id (or `card:<id>` for character cards). */
+  npc_relations?: Record<string, NpcRelation>;
+  /** Show location backdrops behind the chat (default on). */
+  show_backgrounds?: boolean;
+  /** Generate a backdrop automatically when the scene enters a location without one. */
+  auto_backgrounds?: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface MemoryEntry {
+  id: string;
+  chat_id: string;
+  content: string;
+  keywords: string[];
+  pinned: boolean;
+  source: 'auto' | 'manual';
+  created_at: number;
+  updated_at: number;
+}
+
+export interface UserPersona {
+  id: string;
+  name: string;
+  bio: string;
+  /** How the persona looks; used for scene images. */
+  appearance?: string;
+  avatar_blob_id?: string;
+  fallback_avatar_url?: string;
+  created_at: number;
+}
+
+export interface MediaBlobRecord {
+  id: string;
+  blob: Blob;
+  mime_type: string;
+  created_at: number;
+}
+
+export type TextProviderPresetId =
+  | 'openrouter'
+  | 'nanogpt'
+  | 'literouter'
+  | 'featherless'
+  | 'arliai'
+  | 'custom';
+
+/** A named provider account (URL + key). Several of the same provider are allowed. */
+export interface TextConnection {
+  id: string;
+  name: string;
+  preset: TextProviderPresetId;
+  base_url: string;
+  api_key: string;
+}
+
+/** An entry in the saved text model library, pickable per chat. */
+export interface SavedTextModel {
+  id: string;
+  label: string;
+  /** The connection it runs on; its URL and key win over the copies below. */
+  connection_id?: string;
+  preset: TextProviderPresetId;
+  base_url: string;
+  api_key: string;
+  model: string;
+  /** Context window in tokens. Overrides the sampling profile's context budget when set. */
+  context_length?: number;
+  /** Max tokens per reply. Overrides the sampling profile's max tokens when set. */
+  max_output_tokens?: number;
+  /** How hard a reasoning model thinks before it answers. Unset = the provider's default. */
+  reasoning_effort?: ReasoningEffort;
+  /** From the provider's model list: false when it says the model takes no reasoning setting. */
+  supports_reasoning?: boolean;
+}
+
+export type FinalInstructionsPlacement = 'system_end' | 'user_note' | 'system_prompt';
+
+export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high';
+
+/** Jobs that call a text model; each can be pointed at a saved model in Settings → Default Models. */
+export type TextTask = 'chat' | 'chat_spicy' | 'utility' | 'creation' | 'lorebook' | 'scene_prompt';
+/** Image jobs that can be pointed at a saved image model. */
+export type ImageTask = 'image' | 'image_spicy';
+
+/** An entry in the saved image model library. Connection details come from the active image profile. */
+export interface SavedImageModel {
+  id: string;
+  label: string;
+  backend: ImageBackendType;
+  model: string;
+  /** The image connection it runs on (URL and key); else the image profile's own. */
+  connection_id?: string;
+}
+
+/** An image provider account. Several per backend are fine (two Sogni tokens, two OpenAI keys). */
+export interface ImageConnection {
+  id: string;
+  name: string;
+  backend: ImageBackendType;
+  base_url: string;
+  /** API key (OpenAI-compatible) or bearer token (Sogni); empty for local A1111 / ComfyUI. */
+  api_key: string;
+}
+
+export type PromptBlockId =
+  | 'main'
+  | 'card'
+  | 'world_npcs'
+  | 'world_locations'
+  | 'persona'
+  | 'formatting'
+  | 'prose_rules'
+  | 'spicy'
+  | 'summary'
+  | 'lore'
+  | 'memories'
+  | 'custom'
+  | 'tag_rules';
+
+export interface PromptBlockSetting {
+  id: PromptBlockId;
+  enabled: boolean;
+}
+
+export interface AdvancedPromptSettings {
+  /** Main system prompt for character cards when the card has no system prompt. Supports {{char}} / {{user}}. */
+  character_main_prompt: string;
+  /** Main system prompt for world cards when the card has no system prompt. */
+  world_main_prompt: string;
+  /** Main system prompt for group chats with several character cards and no world. */
+  group_main_prompt: string;
+  /** Final instruction when the user regenerates with feedback. {{reason}} = the feedback. */
+  regeneration_instruction: string;
+  formatting_rules: string;
+  prose_rules: string;
+  custom_instructions: string;
+  /** Injected as a final system message after chat history (jailbreak / post-history slot). */
+  post_history_instructions: string;
+  /**
+   * Where the final instructions (post-history, formatting reminder, banned words, per-reply
+   * notes) go: a system message after the history, a note on the last user message, or the
+   * end of the top system prompt.
+   */
+  final_instructions_placement: FinalInstructionsPlacement;
+  /** Ask for a reply length in words, sent with the final instructions. */
+  response_length_enabled: boolean;
+  response_words_min: number;
+  response_words_max: number;
+  world_npc_instruction: string;
+  world_location_instruction: string;
+  world_speaker_instruction: string;
+  scene_image_instruction: string;
+  block_order: PromptBlockSetting[];
+  /** Defaults applied to new chats. */
+  default_memory_interval: number;
+  default_summary_interval: number;
+  /** Opt-in: let the AI decide when to illustrate a scene. */
+  ai_scene_visualization: boolean;
+  /** Minimum assistant replies between AI-triggered images. */
+  ai_scene_min_gap: number;
+  /** Banned words/phrases, one per line; "phrase — note"; * = any word ending. */
+  banned_phrases: string;
+  /** fix: rewrite offending sentences after each reply; mark: only flag them. */
+  banned_mode: 'fix' | 'mark';
+}
+
+export interface SamplingParams {
+  temperature: number;
+  top_p: number;
+  min_p: number;
+  presence_penalty: number;
+  frequency_penalty: number;
+  max_tokens: number;
+  context_budget: number;
+  /** Set from the saved model; never stored in a sampling profile. */
+  reasoning_effort?: ReasoningEffort;
+}
+
+export interface SamplingProfile {
+  id: string;
+  name: string;
+  params: SamplingParams;
+}
+
+export interface TextProviderConfig {
+  /** The connection it runs on; its URL and key win over the copies below. */
+  connection_id?: string;
+  preset: TextProviderPresetId;
+  base_url: string;
+  api_key: string;
+  model: string;
+  available_models: string[];
+}
+
+export interface UtilityModelConfig {
+  enabled: boolean;
+  use_main_provider: boolean;
+  base_url: string;
+  api_key: string;
+  model: string;
+  available_models: string[];
+}
+
+export interface SpicyTextProfile {
+  provider: TextProviderConfig;
+  sampling: SamplingParams;
+  system_appendix: string;
+}
+
+export type ImageBackendType = 'openai' | 'a1111' | 'comfyui' | 'sogni';
+
+export interface OpenAIImageConfig {
+  base_url: string;
+  api_key: string;
+  model: string;
+  size: string;
+  quality: string;
+}
+
+export interface A1111ImageConfig {
+  base_url: string;
+  checkpoint: string;
+  available_checkpoints: string[];
+  sampler: string;
+  steps: number;
+  cfg_scale: number;
+  width: number;
+  height: number;
+  negative_prompt: string;
+}
+
+export interface ComfyUINodeMapping {
+  positive_node_id: string;
+  positive_field: string;
+  negative_node_id: string;
+  negative_field: string;
+  seed_node_id: string;
+  seed_field: string;
+}
+
+export interface ComfyUIImageConfig {
+  base_url: string;
+  /** Optional checkpoint injected into every CheckpointLoaderSimple node. */
+  checkpoint?: string;
+  workflow_json: string;
+  mapping: ComfyUINodeMapping;
+  negative_prompt: string;
+}
+
+export interface SogniImageConfig {
+  base_url: string;
+  bearer_token: string;
+  model: string;
+  style: string;
+  width: number;
+  height: number;
+  steps: number;
+  negative_prompt: string;
+  /** Send safe_content_filter: false so mature prompts are not paused for safety review. */
+  allow_mature?: boolean;
+  /** Set once the "filter off by default" migration has run for this profile. */
+  mature_default_applied?: boolean;
+}
+
+export interface ImageProfileConfig {
+  backend: ImageBackendType;
+  /** Image connection for the active backend; its URL and key win over the backend fields. */
+  connection_id?: string;
+  openai: OpenAIImageConfig;
+  a1111: A1111ImageConfig;
+  comfyui: ComfyUIImageConfig;
+  sogni: SogniImageConfig;
+  prompt_extractor_instructions: string;
+}
+
+export interface AppSettings {
+  id: 'app_settings';
+  global_spicy_mode: boolean;
+  spicy_blur_images: boolean;
+  auto_portrait_on_npc_spawn: boolean;
+  default_persona_id: string;
+  active_sampling_profile_id: string;
+  sampling_profiles: SamplingProfile[];
+  text_provider: TextProviderConfig;
+  /** Provider accounts that the providers and saved models point to. */
+  text_connections: TextConnection[];
+  utility_model: UtilityModelConfig;
+  spicy_text_profile: SpicyTextProfile;
+  image_profile: ImageProfileConfig;
+  spicy_image_profile: ImageProfileConfig;
+  saved_text_models: SavedTextModel[];
+  saved_image_models: SavedImageModel[];
+  /** Image provider accounts that the image profiles and saved image models point to. */
+  image_connections: ImageConnection[];
+  /** Saved-model id per task. Missing/empty = fall back to the provider settings. */
+  task_models: Partial<Record<TextTask | ImageTask, string>>;
+  advanced: AdvancedPromptSettings;
+}
+
+export interface SerializedMediaBlob {
+  id: string;
+  mime_type: string;
+  base64: string;
+  created_at: number;
+}
+
+export interface FullBackupArchive {
+  format: 'foliorp_backup_v1';
+  exported_at: number;
+  settings: AppSettings;
+  personas: UserPersona[];
+  cards: StoryCard[];
+  chats: ChatSession[];
+  messages: ChatMessage[];
+  memories: MemoryEntry[];
+  lorebooks?: Lorebook[];
+  media_blobs: SerializedMediaBlob[];
+}
+
+export interface ToastItem {
+  id: string;
+  type: 'info' | 'success' | 'warning' | 'error';
+  title: string;
+  description?: string;
+}

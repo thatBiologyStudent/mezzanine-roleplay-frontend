@@ -1,0 +1,1241 @@
+import { DEFAULT_ADVANCED_SETTINGS } from './promptDefaults';
+import { bannedPromptSection, parseBannedList } from './bannedPhrases';
+import type {
+  FinalInstructionsPlacement,
+  AdvancedPromptSettings,
+  ChatMessage,
+  ChatSession,
+  LorebookEntry,
+  PromptBlockSetting,
+  WorldLocation,
+  WorldNpc,
+  MemoryEntry,
+  StoryCard,
+  StoryThread,
+  UserPersona,
+} from '../../types';
+
+export interface OpenAIMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface ParsedSpawnedNpc {
+  name: string;
+  desc: string;
+  visual: string;
+}
+
+export const ROOT_PARENT_KEY = '__root__';
+
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  return Math.ceil(text.length / 3.8);
+}
+
+export function estimateMessagesTokens(messages: OpenAIMessage[]): number {
+  let total = 0;
+  for (const msg of messages) {
+    total += 4 + estimateTokens(msg.content);
+  }
+  return total + 2;
+}
+
+export function getActiveBranchMessages(
+  allMessages: ChatMessage[],
+  activeChildren: Record<string, string>
+): ChatMessage[] {
+  const byParent = new Map<string, ChatMessage[]>();
+  for (const msg of allMessages) {
+    const key = msg.parent_id ?? ROOT_PARENT_KEY;
+    const list = byParent.get(key) ?? [];
+    list.push(msg);
+    byParent.set(key, list);
+  }
+
+  for (const list of byParent.values()) {
+    list.sort((a, b) => a.created_at - b.created_at);
+  }
+
+  const path: ChatMessage[] = [];
+  const visited = new Set<string>();
+  let parentKey = ROOT_PARENT_KEY;
+
+  while (true) {
+    const children = byParent.get(parentKey);
+    if (!children || children.length === 0) break;
+
+    const preferredId = activeChildren[parentKey];
+    const chosen =
+      children.find((c) => c.id === preferredId) ?? children[children.length - 1];
+    if (!chosen || visited.has(chosen.id)) break;
+
+    visited.add(chosen.id);
+    path.push(chosen);
+    parentKey = chosen.id;
+  }
+
+  return path;
+}
+
+export const CONTINUE_REPLY_INSTRUCTION =
+  '[Your previous reply stopped before it was finished. Continue it from exactly where it ends: do not repeat anything already written, do not start over, and do not add a preamble. If it stopped mid-sentence, finish that sentence first. Keep the same format, including speaker sections.]';
+
+/** Append a continuation to a cut-off reply, with a space only where the words would run together. */
+export function joinContinuation(original: string, added: string): string {
+  if (!added) return original;
+  if (!original || /\s$/.test(original) || /^\s/.test(added)) return original + added;
+  // A new sentence or word after closing punctuation needs a space; anything else is mid-word.
+  if (/[.!?,;:"”’)\]*_]$/.test(original) && /^[\p{L}\p{N}"“*_(\[]/u.test(added)) return `${original} ${added}`;
+  return original + added;
+}
+
+/** The final instruction for "Impersonate": write the user's next message, nothing else. */
+export function impersonateInstruction(userName: string, bio: string, draft: string): string {
+  const lines = [
+    `[Write ${userName}'s next message in this roleplay, as ${userName}, the person the user plays.`,
+    `Write only what ${userName} says, does and thinks, in first or third person as ${userName}'s earlier messages do, and match their style and length (usually one or two short paragraphs).`,
+    `Do not write anything for any other character, do not narrate their reactions, do not add speaker tags, names, quotes around the whole message or any preamble.`,
+  ];
+  if (bio.trim()) lines.push(`Who ${userName} is: ${bio.trim()}`);
+  if (draft.trim()) lines.push(`Build on this rough draft from the user and keep its intent: ${draft.trim()}`);
+  return `${lines.join('\n')}]`;
+}
+
+/** Strip what models add around an impersonated message: speaker tags, a "Name:" prefix, tags. */
+export function cleanImpersonation(text: string, userName: string): string {
+  let out = stripStructuredTagsForDisplay(text);
+  out = out
+    .split('\n')
+    .filter((line) => !SPEAKER_LINE.test(line))
+    .join('\n');
+  const escaped = userName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  out = out.replace(new RegExp(`^\\s*(?:\\*\\*)?${escaped}(?:\\*\\*)?\\s*:\\s*`, 'i'), '');
+  return out.replace(/^\s+/, '');
+}
+
+/**
+ * The opening messages of a new chat: the card's greeting first, then each alternate greeting,
+ * all as siblings at the root so the first message can be swiped between them.
+ */
+export function buildGreetingMessages(
+  card: Pick<StoryCard, 'name' | 'first_message' | 'alternate_greetings'>,
+  chatId: string,
+  personaName: string,
+  now: number,
+  newId: () => string = () => `msg-${crypto.randomUUID().slice(0, 10)}`
+): ChatMessage[] {
+  const texts = [card.first_message, ...(card.alternate_greetings ?? [])].filter((t) => t.trim());
+  // Distinct timestamps keep the swipe order equal to the card's order.
+  return texts.map((text, i) => ({
+    id: newId(),
+    chat_id: chatId,
+    parent_id: null,
+    role: 'assistant' as const,
+    content: replaceMacros(text, card.name, personaName),
+    created_at: now + i,
+    updated_at: now + i,
+  }));
+}
+
+export function getSiblingsForMessage(
+  allMessages: ChatMessage[],
+  message: ChatMessage
+): { siblings: ChatMessage[]; index: number } {
+  const siblings = allMessages
+    .filter((m) => m.parent_id === message.parent_id)
+    .sort((a, b) => a.created_at - b.created_at);
+  const index = Math.max(
+    0,
+    siblings.findIndex((m) => m.id === message.id)
+  );
+  return { siblings, index };
+}
+
+export function buildForkedChatMessages(
+  branchMessages: ChatMessage[],
+  forkAtMessageId: string,
+  newChatId: string,
+  createId: () => string = () => crypto.randomUUID()
+): {
+  clonedMessages: ChatMessage[];
+  activeChildren: Record<string, string>;
+  activeLeafId: string | null;
+} {
+  const cutIdx = branchMessages.findIndex((m) => m.id === forkAtMessageId);
+  const slice = cutIdx >= 0 ? branchMessages.slice(0, cutIdx + 1) : branchMessages;
+
+  const clonedMessages: ChatMessage[] = [];
+  const activeChildren: Record<string, string> = {};
+  let prevId: string | null = null;
+
+  for (const msg of slice) {
+    const newId = createId();
+    const cloned: ChatMessage = {
+      ...msg,
+      id: newId,
+      chat_id: newChatId,
+      parent_id: prevId,
+    };
+    clonedMessages.push(cloned);
+    activeChildren[prevId ?? ROOT_PARENT_KEY] = newId;
+    prevId = newId;
+  }
+
+  return {
+    clonedMessages,
+    activeChildren,
+    activeLeafId: prevId,
+  };
+}
+
+function parseTagAttributes(attrText: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRegex = /(\w+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let m: RegExpExecArray | null;
+  while ((m = attrRegex.exec(attrText)) !== null) {
+    attrs[m[1].toLowerCase()] = (m[2] ?? m[3] ?? '').trim();
+  }
+  return attrs;
+}
+
+function stripTag(
+  content: string,
+  tagName: string,
+  onTag: (attrs: Record<string, string>) => void
+): string {
+  const tagRegex = new RegExp(`<${tagName}\\b([^>]*?)(?:\\/>|>\\s*<\\/${tagName}>|>)`, 'gi');
+  return content.replace(tagRegex, (_match, attrText: string) => {
+    onTag(parseTagAttributes(attrText));
+    return '';
+  });
+}
+
+export interface ParsedSpawnedLocation {
+  name: string;
+  desc: string;
+}
+
+export interface ParsedStructuredTags {
+  cleanContent: string;
+  spawnedNpcs: ParsedSpawnedNpc[];
+  spawnedLocations: ParsedSpawnedLocation[];
+  sceneImagePrompt: string | null;
+  /** Plot hooks the reply opened or moved forward (<thread_open title="..."/>). */
+  threadsOpened: string[];
+  /** Plot hooks the reply resolved (<thread_resolve title="..."/>). */
+  threadsResolved: string[];
+  /** A known location the scene moved to (<move_to name="..."/>). */
+  movedTo: string | null;
+}
+
+/** Parse and strip every structured tag the model may emit (<new_npc>, <new_location>, <scene_image>). */
+export function parseStructuredTags(rawContent: string): ParsedStructuredTags {
+  const spawnedNpcs: ParsedSpawnedNpc[] = [];
+  const spawnedLocations: ParsedSpawnedLocation[] = [];
+  let sceneImagePrompt: string | null = null;
+
+  let content = stripTag(rawContent, 'new_npc', (attrs) => {
+    if (attrs.name) {
+      spawnedNpcs.push({
+        name: attrs.name,
+        desc: attrs.desc || attrs.description || '',
+        visual: attrs.visual || attrs.visual_tags || '',
+      });
+    }
+  });
+  content = stripTag(content, 'new_location', (attrs) => {
+    if (attrs.name) {
+      spawnedLocations.push({ name: attrs.name, desc: attrs.desc || attrs.description || '' });
+    }
+  });
+  content = stripTag(content, 'scene_image', (attrs) => {
+    const prompt = attrs.prompt || attrs.desc || '';
+    if (prompt && !sceneImagePrompt) sceneImagePrompt = prompt;
+  });
+  const threadsOpened: string[] = [];
+  const threadsResolved: string[] = [];
+  let movedTo: string | null = null;
+  content = stripTag(content, 'thread_open', (attrs) => {
+    const title = attrs.title || attrs.name || '';
+    if (title) threadsOpened.push(title);
+  });
+  content = stripTag(content, 'thread_resolve', (attrs) => {
+    const title = attrs.title || attrs.name || '';
+    if (title) threadsResolved.push(title);
+  });
+  content = stripTag(content, 'move_to', (attrs) => {
+    if (attrs.name) movedTo = attrs.name;
+  });
+
+  return {
+    cleanContent: content.replace(/\n{3,}/g, '\n\n').trim(),
+    spawnedNpcs,
+    spawnedLocations,
+    sceneImagePrompt,
+    threadsOpened,
+    threadsResolved,
+    movedTo,
+  };
+}
+
+const STRUCTURED_TAGS = ['new_npc', 'new_location', 'scene_image', 'thread_open', 'thread_resolve', 'move_to'];
+
+/** A trailing `<…` that may still grow into one of the structured tags while streaming. */
+function isPartialStructuredTag(fragment: string): boolean {
+  const name = fragment.slice(1).toLowerCase();
+  return STRUCTURED_TAGS.some((tag) => tag.startsWith(name));
+}
+
+export function parseAndStripNewNpcTags(rawContent: string): {
+  cleanContent: string;
+  spawnedNpcs: ParsedSpawnedNpc[];
+} {
+  const spawnedNpcs: ParsedSpawnedNpc[] = [];
+  const cleanContent = stripTag(rawContent, 'new_npc', (attrs) => {
+    if (attrs.name) {
+      spawnedNpcs.push({
+        name: attrs.name,
+        desc: attrs.desc || attrs.description || '',
+        visual: attrs.visual || attrs.visual_tags || '',
+      });
+    }
+  })
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return { cleanContent, spawnedNpcs };
+}
+
+/** Hide complete or half-streamed structured tags while a reply is being displayed. */
+const TAG_NAMES = STRUCTURED_TAGS.join('|');
+const OPEN_TAG_REGEX = new RegExp(`<(${TAG_NAMES})\\b[^>]*(?:>|$)`, 'gi');
+const CLOSE_TAG_REGEX = new RegExp(`</(${TAG_NAMES})>`, 'gi');
+
+export function stripStructuredTagsForDisplay(content: string): string {
+  return content
+    .replace(OPEN_TAG_REGEX, '')
+    .replace(CLOSE_TAG_REGEX, '')
+    .replace(/<[a-z_]*$/i, (frag) => (isPartialStructuredTag(frag) ? '' : frag))
+    .trimEnd();
+}
+
+// ---------- Story threads ----------
+
+/** Open threads not advanced for this many messages count as forgotten. */
+export const THREAD_FORGOTTEN_AFTER = 20;
+
+export const THREAD_INSTRUCTION =
+  'Track open plot hooks. When the story opens a new goal, promise, mystery or unfinished business that should be followed up later, append on a new line at the very end:\n<thread_open title="Short title, max 8 words" />\nWhen one of the open threads listed under Open Story Threads is clearly completed or settled, append:\n<thread_resolve title="Its exact title" />\nUse these only for real plot hooks, rarely; most replies need neither.';
+
+/** "Write about 250-450 words" from the settings; empty when turned off. */
+export function responseLengthInstruction(
+  adv: Pick<AdvancedPromptSettings, 'response_length_enabled' | 'response_words_min' | 'response_words_max'>
+): string {
+  if (adv.response_length_enabled === false) return '';
+  const lo = Math.max(10, Math.round(Number(adv.response_words_min) || 250));
+  const hi = Math.max(lo, Math.round(Number(adv.response_words_max) || 450));
+  return `Length: write about ${lo}-${hi} words in this reply (not counting tags), unless the moment clearly calls for less.`;
+}
+
+export const FORMATTING_REMINDER =
+  'Format this reply by the Formatting Rules below. They apply even where the opening message or earlier replies look different:';
+
+/**
+ * Safety net for a reply written the wrong way round: (nearly) every line wrapped in *asterisks*,
+ * or the whole reply in one pair. Under the house style asterisks are thoughts, so the narration
+ * would show as one long thought. Unwraps those lines; leaves replies with a few real thoughts alone.
+ */
+export function unwrapAsteriskNarration(text: string): string {
+  const lines = text.split('\n');
+  const isContent = (l: string) => l.trim() !== '' && !/^\s*\[[^\]\n]{1,60}\]\s*$/.test(l) && !/^\s*<[^>]+\/>\s*$/.test(l);
+  const content = lines.map((l, i) => ({ l, i })).filter(({ l }) => isContent(l));
+  if (content.length === 0) return text;
+
+  // The whole reply in one pair of asterisks.
+  const first = content[0];
+  const last = content[content.length - 1];
+  const joined = content.map(({ l }) => l.trim()).join('\n');
+  if (
+    content.length > 1 &&
+    /^\*[^*]/.test(joined) &&
+    /[^*]\*$/.test(joined) &&
+    (joined.match(/\*/g) ?? []).length === 2
+  ) {
+    const out = [...lines];
+    out[first.i] = lines[first.i].replace(/^(\s*)\*/, '$1');
+    out[last.i] = lines[last.i].replace(/\*(\s*)$/, '$1');
+    return out.join('\n');
+  }
+
+  const wrapped = (l: string) => /^\s*\*[^*\s][^*]*\*\s*$/.test(l) || /^\s*\*[^*\s]\*\s*$/.test(l);
+  // Lines that are only dialogue are fine either way; judge the narration lines.
+  const speechOnly = (l: string) => /^\s*["“][^\n]*["”]\s*$/.test(l);
+  const narration = content.filter(({ l }) => !speechOnly(l));
+  const count = narration.filter(({ l }) => wrapped(l)).length;
+  if (count < 2 || count / narration.length < 0.8) return text;
+  return lines.map((l) => (wrapped(l) ? l.replace(/^(\s*)\*/, '$1').replace(/\*(\s*)$/, '$1') : l)).join('\n');
+}
+
+/** Assistant replies since the last scene picture; null when the branch has none yet. */
+export function repliesSinceSceneImage(messages: Array<{ role: string; scene_image?: unknown }>): number | null {
+  let count = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i].scene_image) return count;
+    if (messages[i].role === 'assistant') count += 1;
+  }
+  return null;
+}
+
+/** Right before the reply: a picture is due, so the tag rule far up in the prompt is not forgotten. */
+export function sceneImageReminder(since: number | null): string {
+  const when = since === null ? 'No scene picture has been drawn in this story yet.' : `The last scene picture was ${since} replies ago.`;
+  return `Scene pictures are on. ${when} If this reply has a moment worth a picture, end it with a <scene_image prompt="…" /> tag as described in the Structured Output Rules.`;
+}
+
+export const MOVE_TO_INSTRUCTION =
+  'When the scene moves to a different place that is already among the known locations, append on a new line at the very end:\n<move_to name="Exact Location Name" />';
+
+function threadKey(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N} ]+/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Find a thread with the same or a containing title. */
+export function findThread(threads: StoryThread[], title: string): StoryThread | undefined {
+  const key = threadKey(title);
+  if (!key) return undefined;
+  return (
+    threads.find((t) => threadKey(t.title) === key) ??
+    threads.find((t) => {
+      const k = threadKey(t.title);
+      return k.length >= 6 && key.length >= 6 && (k.includes(key) || key.includes(k));
+    })
+  );
+}
+
+/** Apply a reply's thread tags: open new threads, touch advanced ones, resolve finished ones. */
+export function applyThreadTags(
+  threads: StoryThread[],
+  opened: string[],
+  resolved: string[],
+  branchLength: number,
+  now: number,
+  newId: () => string
+): StoryThread[] {
+  const next = threads.map((t) => ({ ...t }));
+  for (const title of opened) {
+    const known = findThread(next, title);
+    if (known) {
+      if (known.status !== 'resolved') {
+        known.status = 'open';
+        known.touched_at_msg = branchLength;
+        known.updated_at = now;
+      }
+      continue;
+    }
+    next.push({
+      id: newId(),
+      title: title.trim(),
+      status: 'open',
+      touched_at_msg: branchLength,
+      created_at: now,
+      updated_at: now,
+    });
+  }
+  for (const title of resolved) {
+    const known = findThread(next, title);
+    if (known && known.status !== 'resolved') {
+      known.status = 'resolved';
+      known.pinned = false;
+      known.touched_at_msg = branchLength;
+      known.updated_at = now;
+    }
+  }
+  return next;
+}
+
+export function isThreadForgotten(thread: StoryThread, branchLength: number): boolean {
+  return (
+    thread.status === 'open' && !thread.pinned && branchLength - thread.touched_at_msg >= THREAD_FORGOTTEN_AFTER
+  );
+}
+
+/** Relation key for a character card (NPCs use their own id). */
+export function cardRelationKey(cardId: string): string {
+  return `card:${cardId}`;
+}
+
+export interface SpeakerSegment {
+  /** Speaker name from a `[Name]` marker line, or null for unmarked text. */
+  speaker: string | null;
+  text: string;
+}
+
+const SPEAKER_LINE = /^\s*(?:\*\*)?\[([^[\]\n]{1,60})\](?:\*\*)?:?\s*$/;
+
+/** Split a reply into speaker sections using `[Name]` marker lines. */
+export function splitSpeakerSegments(content: string): SpeakerSegment[] {
+  const segments: SpeakerSegment[] = [];
+  let current: SpeakerSegment = { speaker: null, text: '' };
+  for (const line of content.split('\n')) {
+    const m = line.match(SPEAKER_LINE);
+    if (m) {
+      if (current.text.trim()) segments.push(current);
+      current = { speaker: m[1].trim(), text: '' };
+    } else {
+      current.text += (current.text ? '\n' : '') + line;
+    }
+  }
+  if (current.text.trim()) segments.push(current);
+  return segments.map((seg) => ({ ...seg, text: seg.text.trim() }));
+}
+
+/** Replace `[Name]` speaker markers with `Name:` prefixes, for plain transcripts. */
+export function flattenSpeakerMarkers(content: string): string {
+  return splitSpeakerSegments(content)
+    .map((seg) =>
+      seg.speaker && !/^narrator$/i.test(seg.speaker) ? `${seg.speaker}: ${seg.text}` : seg.text
+    )
+    .join('\n\n');
+}
+
+export interface RosterEntry {
+  npc: WorldNpc;
+  source: 'card' | 'chat';
+  active: boolean;
+}
+
+/** Combine the card's prewritten NPCs with NPCs met in this chat. */
+export function getChatRoster(
+  card: Pick<StoryCard, 'npcs'>,
+  chat: Pick<ChatSession, 'chat_npcs' | 'npc_scene_overrides'> | null
+): RosterEntry[] {
+  const overrides = chat?.npc_scene_overrides ?? {};
+  const fromCard: RosterEntry[] = (card.npcs ?? []).map((npc) => ({
+    npc,
+    source: 'card',
+    active: overrides[npc.id] ?? npc.active_in_scene,
+  }));
+  const fromChat: RosterEntry[] = (chat?.chat_npcs ?? []).map((npc) => ({
+    npc,
+    source: 'chat',
+    active: npc.active_in_scene,
+  }));
+  return [...fromCard, ...fromChat];
+}
+
+const NAME_TITLES = new Set([
+  'the', 'old', 'young', 'captain', 'capt', 'lady', 'lord', 'sir', 'dame', 'dr', 'doctor', 'mr', 'mrs', 'ms',
+  'miss', 'master', 'mistress', 'madam', 'madame', 'father', 'mother', 'brother', 'sister', 'king', 'queen',
+  'prince', 'princess', 'commander', 'inspector', 'professor', 'prof', 'elder', 'auntie', 'uncle',
+]);
+
+function nameTokens(name: string): string[] {
+  return name
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/["'’`.,()]/g, ' ')
+    .split(/[\s\-_]+/)
+    .filter((t) => t && !NAME_TITLES.has(t));
+}
+
+/**
+ * Find an NPC the chat already knows under a name the model may have shortened or titled:
+ * "Kael" or "Captain Kaelen" for "Kaelen Orlov". Only returns a match when it is unambiguous.
+ */
+export function findKnownNpc<T extends { npc: { name: string } }>(name: string, known: T[]): T | undefined {
+  const exact = known.find((k) => k.npc.name.trim().toLowerCase() === name.trim().toLowerCase());
+  if (exact) return exact;
+  const tokens = nameTokens(name);
+  if (tokens.length === 0) return undefined;
+  const sameTokens = (a: string[], b: string[]) => a.length === b.length && a.every((t, i) => t === b[i]);
+  const subset = (small: string[], big: string[]) => small.every((t) => big.includes(t));
+  const prefixMatch = (a: string, b: string) => a.length >= 4 && b.length >= 4 && (a.startsWith(b) || b.startsWith(a));
+
+  const candidates = known.filter((k) => {
+    const other = nameTokens(k.npc.name);
+    if (other.length === 0) return false;
+    if (sameTokens(tokens, other)) return true;
+    if (subset(tokens, other) || subset(other, tokens)) return true;
+    // "Kael" for "Kaelen Orlov": a shortened first name.
+    return tokens.length === 1 && prefixMatch(tokens[0], other[0]);
+  });
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+/** True when the text names this NPC: their full name, or a distinctive part of it ("Kaelen"). */
+export function npcMentioned(name: string, text: string): boolean {
+  const hay = ` ${text
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')} `;
+  const full = nameTokens(name);
+  if (full.length === 0) return false;
+  if (hay.includes(` ${full.join(' ')} `)) return true;
+  // Any single name part of 3+ letters counts ("Orlov", "Kaelen"); titles are already removed.
+  return full.some((t) => t.length >= 3 && hay.includes(` ${t} `));
+}
+
+/** Lowercase words separated by single spaces, padded with spaces, for whole-word lookups. */
+function wordHaystack(text: string): string {
+  return ` ${text
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/['’]s\b/g, '')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')} `;
+}
+
+/** True when any keyword appears in the text as whole words ("bar" matches "bar" and "bars", not "barn"). */
+export function keywordHit(keywords: string[], text: string): boolean {
+  const hay = wordHaystack(text);
+  return keywords.some((kw) => {
+    const k = wordHaystack(kw).trim();
+    return k.length >= 2 && (hay.includes(` ${k} `) || hay.includes(` ${k}s `) || hay.includes(` ${k}es `));
+  });
+}
+
+/** An NPC's triggers: the full name, each name part of 3+ letters (titles left out), and their keywords. */
+export function npcKeywords(npc: Pick<WorldNpc, 'name' | 'keywords'>): string[] {
+  const parts = nameTokens(npc.name).filter((t) => t.length >= 3);
+  return [npc.name, ...parts, ...(npc.keywords ?? [])].filter((k) => k.trim());
+}
+
+const PLACE_STOPWORDS = new Set(['the', 'of', 'on', 'in', 'at', 'and', 'a', 'an', 'by', 'to', 'old', 'new']);
+
+/**
+ * A location's triggers: its name, the main word of each part of the name ("The Brass Compass
+ * Tavern" → "tavern", "Gas Station & Corner Grocer" → "station", "grocer"), and its keywords.
+ */
+export function locationKeywords(location: Pick<WorldLocation, 'name' | 'keywords'>): string[] {
+  const heads = location.name
+    .split(/&| and |,|\/|\(|\)/i)
+    .map((part) => part.trim().split(/\s+/).filter((w) => !PLACE_STOPWORDS.has(w.toLowerCase())))
+    .map((words) => words[words.length - 1] ?? '')
+    .map((w) => w.replace(/['’]s$/i, ''))
+    .filter((w) => w.length >= 3);
+  return [location.name, ...heads, ...(location.keywords ?? [])].filter((k) => k.trim());
+}
+
+/** The first sentence of a description, for the short form of an entry nobody mentions. */
+/** Words that end in a full stop without ending the sentence ("Dr. Julian Ward"). */
+const ABBREVIATION = /(?:^|\s)(?:Dr|Mr|Mrs|Ms|Mx|St|Jr|Sr|Prof|Capt|Col|Gen|Lt|Sgt|Rev|Fr|Mt|No|vs|etc|e\.g|i\.e|[A-Z])\.$/;
+
+export function firstSentence(text: string, max = 220): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  const re = /[.!?](?=\s|$)/g;
+  let m: RegExpExecArray | null;
+  let end = -1;
+  while ((m = re.exec(flat)) !== null) {
+    if (m[0] === '.' && ABBREVIATION.test(flat.slice(0, m.index + 1))) continue;
+    end = m.index + 1;
+    break;
+  }
+  const first = end > 0 ? flat.slice(0, end) : null;
+  const sentence = first && first.length <= max ? first : flat;
+  if (sentence.length <= max) return sentence;
+  const cut = sentence.slice(0, max);
+  return `${cut.slice(0, cut.lastIndexOf(' ') > 40 ? cut.lastIndexOf(' ') : max)}…`;
+}
+
+/** NPCs who speak in a reply: the `[Name]` sections that resolve to a known NPC. */
+export function npcSpeakersIn(text: string, roster: RosterEntry[]): Set<string> {
+  const ids = new Set<string>();
+  for (const seg of splitSpeakerSegments(text)) {
+    if (!seg.speaker || /^narrator$/i.test(seg.speaker)) continue;
+    const hit = findKnownNpc(seg.speaker, roster);
+    if (hit) ids.add(hit.npc.id);
+  }
+  return ids;
+}
+
+export interface ScenePresenceChange {
+  id: string;
+  source: 'card' | 'chat';
+  active: boolean;
+}
+
+/** How many replies an NPC can go unnamed before they count as gone from the scene. */
+export const SCENE_LEAVE_AFTER = 3;
+
+/**
+ * Keep "who is in the scene" in step with the story, so the prompt stops telling the model that
+ * everyone it has ever met is standing in the room:
+ * - an offstage NPC who gets their own speaker section in the latest reply joins the scene;
+ * - an NPC nobody has spoken as or named in the last few replies (or your messages between
+ *   them) has left it.
+ * `branch` is the chat so far, oldest first, ending with the latest reply.
+ */
+export function computeScenePresence(
+  roster: RosterEntry[],
+  branch: Array<Pick<ChatMessage, 'role' | 'content'>>,
+  leaveAfter = SCENE_LEAVE_AFTER
+): ScenePresenceChange[] {
+  if (roster.length === 0 || branch.length === 0) return [];
+  const latest = branch[branch.length - 1];
+  if (latest.role !== 'assistant') return [];
+  const speakers = npcSpeakersIn(latest.content, roster);
+
+  // The window: the last `leaveAfter` replies, plus your messages between them.
+  let seen = 0;
+  let start = branch.length;
+  for (let i = branch.length - 1; i >= 0 && seen < leaveAfter; i -= 1) {
+    start = i;
+    if (branch[i].role === 'assistant') seen += 1;
+  }
+  const windowText = branch
+    .slice(start)
+    .map((m) => m.content)
+    .join('\n');
+
+  const changes: ScenePresenceChange[] = [];
+  for (const entry of roster) {
+    const speaks = speakers.has(entry.npc.id);
+    if (!entry.active && speaks) {
+      changes.push({ id: entry.npc.id, source: entry.source, active: true });
+    } else if (entry.active && !speaks && !npcMentioned(entry.npc.name, windowText)) {
+      changes.push({ id: entry.npc.id, source: entry.source, active: false });
+    }
+  }
+  return changes;
+}
+
+/**
+ * Who is in a scene from one message (a greeting, or the last reply of an imported chat): the
+ * NPCs that get a speaker section or that the narration names. Names inside dialogue or thoughts
+ * ("Phil Rothwell was lingering by the steps…") are people talked about, not people present.
+ */
+export function openingScenePresence(npcs: WorldNpc[], greeting: string): Record<string, boolean> {
+  const roster: RosterEntry[] = npcs.map((npc) => ({ npc, source: 'card', active: false }));
+  const speakers = npcSpeakersIn(greeting, roster);
+  const narration = splitSpeakerSegments(greeting)
+    .map((seg) => seg.text)
+    .join('\n')
+    .replace(/["“][^"”\n]*["”]/g, ' ')
+    .replace(/\*[^*\n]+\*/g, ' ');
+  const present: Record<string, boolean> = {};
+  for (const npc of npcs) present[npc.id] = speakers.has(npc.id) || npcMentioned(npc.name, narration);
+  return present;
+}
+
+export function getChatLocations(
+  card: Pick<StoryCard, 'locations'>,
+  chat: Pick<ChatSession, 'chat_locations'> | null
+): Array<{ location: WorldLocation; source: 'card' | 'chat' }> {
+  return [
+    ...(card.locations ?? []).map((location) => ({ location, source: 'card' as const })),
+    ...(chat?.chat_locations ?? []).map((location) => ({ location, source: 'chat' as const })),
+  ];
+}
+
+export function matchMemories(
+  memories: MemoryEntry[],
+  branchMessages: ChatMessage[],
+  scanDepth: number
+): MemoryEntry[] {
+  const depth = Math.max(1, scanDepth);
+  const recentCorpus = branchMessages
+    .slice(-depth)
+    .map((m) => m.content)
+    .join('\n')
+    .toLowerCase();
+
+  return memories.filter((mem) => {
+    if (mem.pinned) return true;
+    if (!mem.keywords || mem.keywords.length === 0) return false;
+    return mem.keywords.some((kw) => {
+      const normalized = kw.trim().toLowerCase();
+      return normalized.length > 0 && recentCorpus.includes(normalized);
+    });
+  });
+}
+
+export function matchLorebookEntries(
+  entries: LorebookEntry[],
+  branchMessages: ChatMessage[],
+  scanDepth: number
+): LorebookEntry[] {
+  const depth = Math.max(1, scanDepth);
+  const recentCorpus = branchMessages
+    .slice(-depth)
+    .map((m) => m.content)
+    .join('\n')
+    .toLowerCase();
+
+  return entries
+    .filter((entry) => {
+      if (!entry.enabled) return false;
+      if (entry.constant) return true;
+      if (!entry.keys || entry.keys.length === 0) return false;
+      return entry.keys.some((kw) => {
+        const normalized = kw.trim().toLowerCase();
+        return normalized.length > 0 && recentCorpus.includes(normalized);
+      });
+    })
+    .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+}
+
+export function replaceMacros(text: string, charName: string, userName: string): string {
+  return text
+    .replace(/\{\{char\}\}/gi, charName)
+    .replace(/\{\{user\}\}/gi, userName);
+}
+
+export interface AssemblePromptInput {
+  card: StoryCard;
+  chat: ChatSession;
+  branchMessages: ChatMessage[];
+  memories: MemoryEntry[];
+  persona: UserPersona;
+  contextBudget: number;
+  maxTokens: number;
+  spicyAppendix?: string;
+  advanced?: AdvancedPromptSettings;
+  /** Entries from standalone lorebooks linked to the card or chat. */
+  extraLore?: LorebookEntry[];
+  /** Whether the AI may request scene images with <scene_image> tags. */
+  allowSceneImages?: boolean;
+  /**
+   * Group chats: the other participating cards. `card` is the scene card
+   * (the world if one participates, otherwise the chat's primary card).
+   */
+  groupCards?: StoryCard[];
+  /** Group chats: name of the character who should carry the next reply. */
+  respondAs?: string;
+  /** Regenerate-with-feedback: why the previous draft was rejected. */
+  regenReason?: string;
+  /** The user sent nothing this turn: carry the scene on without a new user message. */
+  continueScene?: boolean;
+  /** Director mode: an out-of-character direction for this one reply. */
+  direction?: string;
+}
+
+export interface AssembledPromptResult {
+  messages: OpenAIMessage[];
+  matchedMemoryIds: string[];
+  matchedLoreIds: string[];
+  estimatedTokens: number;
+  prunedMessageCount: number;
+}
+
+export const WORLD_NPC_SPAWN_INSTRUCTION = DEFAULT_ADVANCED_SETTINGS.world_npc_instruction;
+
+export function assemblePromptMessages(input: AssemblePromptInput): AssembledPromptResult {
+  const {
+    card,
+    chat,
+    branchMessages,
+    memories,
+    persona,
+    contextBudget,
+    maxTokens,
+    spicyAppendix,
+    extraLore = [],
+    allowSceneImages = false,
+    groupCards = [],
+    respondAs,
+    regenReason,
+    continueScene,
+    direction,
+  } = input;
+  const adv = input.advanced ?? DEFAULT_ADVANCED_SETTINGS;
+
+  const userName = persona.name || 'User';
+  // {{char}} in a world is its main character ("Rosanne Weeks"), not the card's title.
+  const charName =
+    card.type === 'world'
+      ? card.nickname?.trim() || (card.name.match(/^([^|]{2,60}?)\s+\|\s+\S/)?.[1] ?? card.name).trim() || 'Narrator'
+      : card.name || 'Narrator';
+  const macro = (s: string) => replaceMacros(s, charName, userName);
+  const isWorld = card.type === 'world';
+  const isGroup = groupCards.length > 0;
+  const castNames = [card, ...groupCards].filter((c) => c.type === 'character').map((c) => c.name);
+  // The scene card's own prompts apply to its own chats (and to worlds hosting a group).
+  const cardPromptsApply = isWorld || !isGroup;
+  const cardTakesOver = cardPromptsApply && Boolean(card.custom_prompts);
+  const relationOf = (key: string) => chat.npc_relations?.[key]?.note?.trim() || '';
+
+  const matchedLore = matchLorebookEntries(
+    [...card.lorebook, ...groupCards.flatMap((c) => c.lorebook), ...extraLore],
+    branchMessages,
+    chat.scan_depth
+  );
+  const matchedMems = matchMemories(memories, branchMessages, chat.scan_depth);
+  /** What NPC and location keywords are looked for in: the same recent messages as lorebooks. */
+  const recentText = branchMessages
+    .slice(-Math.max(1, chat.scan_depth))
+    .map((m) => m.content)
+    .join('\n');
+
+  const renderBlock = (id: PromptBlockSetting['id']): string[] => {
+    switch (id) {
+      case 'main': {
+        if (card.system_prompt.trim() && cardPromptsApply) {
+          const parts = [macro(card.system_prompt.trim())];
+          if (isWorld && castNames.length > 0) {
+            parts.push(`Featured characters in this world: ${castNames.join(', ')}. Portray them as fully as the world's NPCs.`);
+          }
+          return parts;
+        }
+        if (!isWorld && isGroup) {
+          const tpl = adv.group_main_prompt.trim();
+          const parts = tpl ? [replaceMacros(tpl, castNames.join(', '), userName)] : [];
+          parts.push(`Characters in this scene: ${castNames.join(', ')}.`);
+          return parts;
+        }
+        const tpl = isWorld ? adv.world_main_prompt : adv.character_main_prompt;
+        const parts = tpl.trim() ? [macro(tpl.trim())] : [];
+        if (isWorld && castNames.length > 0) {
+          parts.push(`Featured characters in this world: ${castNames.join(', ')}. Portray them as fully as the world's NPCs.`);
+        }
+        return parts;
+      }
+      case 'card': {
+        const parts: string[] = [];
+        if (isWorld) {
+          if (card.description.trim()) parts.push(`## World Premise\n${macro(card.description.trim())}`);
+          if (card.personality.trim()) parts.push(`## World Rules & Lore\n${macro(card.personality.trim())}`);
+          if (card.scenario.trim()) parts.push(`## Scenario\n${macro(card.scenario.trim())}`);
+          if (card.mes_example?.trim())
+            parts.push(
+              `## Example Scene\nA style reference only: match its voice and structure. These events did not happen in this story.\n${macro(card.mes_example.trim())}`
+            );
+        } else {
+          if (card.description.trim())
+            parts.push(`## Character Description (${charName})\n${macro(card.description.trim())}`);
+          if (card.personality.trim()) parts.push(`## Personality\n${macro(card.personality.trim())}`);
+          if (card.scenario.trim()) parts.push(`## Scenario\n${macro(card.scenario.trim())}`);
+          if (card.mes_example.trim()) parts.push(`## Example Dialogue\n${macro(card.mes_example.trim())}`);
+          const seen = relationOf(cardRelationKey(card.id));
+          if (seen) parts.push(`## How ${charName} Sees ${userName}\n${seen}`);
+        }
+        for (const member of groupCards) {
+          if (member.type !== 'character') continue;
+          const m = (s: string) => replaceMacros(s, member.name, userName);
+          const lines = [`## Character: ${member.name}`];
+          if (member.description.trim()) lines.push(m(member.description.trim()));
+          if (member.personality.trim()) lines.push(`Personality: ${m(member.personality.trim())}`);
+          if (member.scenario.trim()) lines.push(`Background situation: ${m(member.scenario.trim())}`);
+          if (member.system_prompt.trim()) lines.push(`Voice notes: ${m(member.system_prompt.trim())}`);
+          if (member.mes_example.trim()) lines.push(`Example dialogue:\n${m(member.mes_example.trim())}`);
+          const seen = relationOf(cardRelationKey(member.id));
+          if (seen) lines.push(`How ${member.name} sees ${userName}: ${seen}`);
+          parts.push(lines.join('\n'));
+        }
+        return parts;
+      }
+      case 'world_npcs': {
+        if (!isWorld) return [];
+        const roster = getChatRoster(card, chat);
+        const active = roster.filter((r) => r.active);
+        const offstage = roster.filter((r) => !r.active);
+        const parts: string[] = [];
+        if (active.length > 0) {
+          parts.push(
+            `## In the Current Scene\n${active
+              .map(
+                ({ npc }) => {
+                  const seen = relationOf(npc.id);
+                  return `- ${npc.name}: ${macro(npc.short_description)}${npc.visual_tags ? ` [Visual: ${npc.visual_tags}]` : ''}${
+                    seen ? `\n  How they see ${userName}: ${macro(seen)}` : ''
+                  }`;
+                }
+              )
+              .join('\n')}`
+          );
+        }
+        if (offstage.length > 0) {
+          // Like lorebook entries: the full entry only while someone mentions them, else one line.
+          parts.push(
+            `## Elsewhere (not in the current scene)\n${offstage
+              .map(({ npc }) =>
+                keywordHit(npcKeywords(npc), recentText)
+                  ? `- ${npc.name}: ${macro(npc.short_description)}`
+                  : `- ${npc.name}: ${macro(firstSentence(npc.short_description))}`
+              )
+              .join('\n')}\nThese people are not here. They do not appear, speak or act in this scene unless ${userName} goes to them or calls for them, or the story gives a clear reason for them to arrive; if one does arrive, show the arrival. Only the people listed under In the Current Scene are present.`
+          );
+        }
+        if (roster.length > 0) {
+          parts.push(
+            'Everyone listed above already exists in this story. Never announce them with a <new_npc> tag, even when they appear for the first time; use their exact names.'
+          );
+        }
+        return parts;
+      }
+      case 'world_locations': {
+        if (!isWorld) return [];
+        const locs = getChatLocations(card, chat);
+        if (locs.length === 0) return [];
+        const current = locs.find((l) => l.location.id === chat.current_location_id);
+        // Full text for where the scene is and for places someone mentions; one line for the rest.
+        const lines = locs.map(({ location }) =>
+          location.id === current?.location.id || keywordHit(locationKeywords(location), recentText)
+            ? `- ${location.name}: ${macro(location.description)}`
+            : `- ${location.name}: ${macro(firstSentence(location.description))}`
+        );
+        const parts = [`## Known Locations\n${lines.join('\n')}`];
+        if (current) parts.push(`## Current Location\n${current.location.name}`);
+        return parts;
+      }
+      case 'persona': {
+        const parts = persona.bio.trim() ? [`## User Persona (${userName})\n${persona.bio.trim()}`] : [];
+        const progress = card.persona_progress?.[persona.id]?.trim();
+        if (progress) parts.push(`## ${userName}'s Progress in ${card.name}\n${progress}`);
+        return parts;
+      }
+      case 'formatting':
+        return adv.formatting_rules.trim() && !cardTakesOver
+          ? [`## Formatting Rules\n${macro(adv.formatting_rules.trim())}`]
+          : [];
+      case 'prose_rules':
+        return adv.prose_rules.trim() && !cardTakesOver
+          ? [`## Prose Rules\n${macro(adv.prose_rules.trim())}`]
+          : [];
+      case 'custom':
+        return adv.custom_instructions.trim() ? [macro(adv.custom_instructions.trim())] : [];
+      case 'spicy':
+        return spicyAppendix && spicyAppendix.trim()
+          ? [`## Narrative Directive\n${macro(spicyAppendix.trim())}`]
+          : [];
+      case 'summary': {
+        const parts = chat.rolling_summary.trim()
+          ? [`## Story So Far (Rolling Summary)\n${chat.rolling_summary.trim()}`]
+          : [];
+        const open = (chat.threads ?? []).filter((t) => t.status === 'open');
+        if (open.length > 0) {
+          const lines = open.map((t) => `- ${t.title}${t.pinned ? ' (bring this back into the story soon)' : ''}`);
+          parts.push(
+            `## Open Story Threads\n${lines.join('\n')}\nThese are unfinished. Keep them in mind and let them resurface naturally; do not resolve them all at once.`
+          );
+        }
+        return parts;
+      }
+      case 'lore':
+        return matchedLore.length > 0
+          ? [
+              `## Relevant Lore\n${matchedLore
+                .map((l) => `- ${l.name ? `${l.name}: ` : ''}${macro(l.content)}`)
+                .join('\n')}`,
+            ]
+          : [];
+      case 'memories':
+        return matchedMems.length > 0
+          ? [`## Recalled Memories\n${matchedMems.map((m) => `- ${m.content}`).join('\n')}`]
+          : [];
+      case 'tag_rules': {
+        const rules: string[] = [];
+        if (!isWorld && isGroup && adv.world_speaker_instruction.trim()) {
+          rules.push(macro(adv.world_speaker_instruction.trim()));
+        }
+        if (isWorld) {
+          if (adv.world_speaker_instruction.trim() && !cardTakesOver) {
+            rules.push(macro(adv.world_speaker_instruction.trim()));
+          }
+          if (adv.world_npc_instruction.trim()) rules.push(macro(adv.world_npc_instruction.trim()));
+          if (adv.world_location_instruction.trim()) rules.push(macro(adv.world_location_instruction.trim()));
+          if (getChatLocations(card, chat).length > 0) rules.push(MOVE_TO_INSTRUCTION);
+        }
+        rules.push(THREAD_INSTRUCTION);
+        if (allowSceneImages && adv.scene_image_instruction.trim()) {
+          rules.push(macro(adv.scene_image_instruction.trim()));
+        }
+        return rules.length > 0 ? [`## Structured Output Rules\n${rules.join('\n\n')}`] : [];
+      }
+      default:
+        return [];
+    }
+  };
+
+  const systemParts: string[] = [];
+  let summaryIncluded = false;
+  for (const block of adv.block_order) {
+    // The rolling summary is always injected, even if a stored order tried to disable it.
+    if (!block.enabled && block.id !== 'summary') continue;
+    if (block.id === 'summary') summaryIncluded = true;
+    systemParts.push(...renderBlock(block.id));
+  }
+  if (!summaryIncluded) systemParts.push(...renderBlock('summary'));
+
+  const systemMessage: OpenAIMessage = {
+    role: 'system',
+    content: systemParts.join('\n\n'),
+  };
+
+  const authorsNoteMsg: OpenAIMessage | null = chat.authors_note.trim()
+    ? {
+        role: 'system',
+        content: `[Author's Note: ${macro(chat.authors_note.trim())}]`,
+      }
+    : null;
+
+  // Final instructions: a card with custom prompts uses its own in place of the app's.
+  // Then a short formatting reminder: models copy the style of the opening message and earlier
+  // replies over a rule thousands of tokens up, so the rule is repeated right before the reply.
+  const sinceImage = repliesSinceSceneImage(branchMessages);
+  const sceneImageDue =
+    allowSceneImages &&
+    Boolean(adv.scene_image_instruction.trim()) &&
+    adv.block_order.some((b) => b.id === 'tag_rules' && b.enabled) &&
+    (sinceImage === null || sinceImage >= adv.ai_scene_min_gap);
+  const formattingActive =
+    !cardTakesOver &&
+    Boolean(adv.formatting_rules.trim()) &&
+    adv.block_order.some((b) => b.id === 'formatting' && b.enabled);
+  // Without custom prompts the card's final instructions still apply, before the app's, so the
+  // app's formatting reminder stays the last word.
+  const finalInstructions = [
+    cardTakesOver ? card.post_history_instructions?.trim() ?? '' : adv.post_history_instructions.trim(),
+    !cardTakesOver && cardPromptsApply ? card.post_history_instructions?.trim() ?? '' : '',
+    sceneImageDue ? sceneImageReminder(sinceImage) : '',
+    formattingActive ? `${FORMATTING_REMINDER}\n${adv.formatting_rules.trim()}` : '',
+    responseLengthInstruction(adv),
+    bannedPromptSection(parseBannedList(adv.banned_phrases)),
+  ].filter(Boolean);
+  const postHistoryMsg: OpenAIMessage | null =
+    finalInstructions.length > 0 ? { role: 'system', content: macro(finalInstructions.join('\n\n')) } : null;
+
+  const fixedMessages = [systemMessage, authorsNoteMsg, postHistoryMsg].filter(
+    (m): m is OpenAIMessage => m !== null
+  );
+  const availableForHistory = Math.max(
+    512,
+    contextBudget - maxTokens - estimateMessagesTokens(fixedMessages)
+  );
+
+  const historyRaw: OpenAIMessage[] = branchMessages.map((m) => ({
+    role: m.role,
+    content: m.content,
+  }));
+
+  const keptHistory: OpenAIMessage[] = [];
+  let runningTokens = 0;
+
+  for (let i = historyRaw.length - 1; i >= 0; i -= 1) {
+    const msg = historyRaw[i];
+    const msgTokens = 4 + estimateTokens(msg.content);
+    if (keptHistory.length > 0 && runningTokens + msgTokens > availableForHistory) {
+      break;
+    }
+    keptHistory.unshift(msg);
+    runningTokens += msgTokens;
+  }
+
+  const prunedMessageCount = historyRaw.length - keptHistory.length;
+
+  const finalMessages: OpenAIMessage[] = [systemMessage, ...keptHistory];
+  if (authorsNoteMsg) {
+    const depth = Math.max(0, Math.floor(chat.authors_note_depth));
+    const insertIdx = Math.max(1, finalMessages.length - depth);
+    finalMessages.splice(insertIdx, 0, authorsNoteMsg);
+  }
+  // Final instructions and per-reply notes, placed where the user chose.
+  const trailing: OpenAIMessage[] = [];
+  if (postHistoryMsg) trailing.push(postHistoryMsg);
+  if (continueScene) {
+    trailing.push({
+      role: 'system',
+      content: `[${userName} stays silent this turn. Continue the scene from where it left off: move the story forward on your own, without deciding ${userName}'s actions, words or thoughts.]`,
+    });
+  }
+  if (respondAs && respondAs.trim()) {
+    trailing.push({
+      role: 'system',
+      content: `[Next reply: write it as ${respondAs.trim()}. They lead this turn; others may only react briefly.]`,
+    });
+  }
+  if (direction && direction.trim()) {
+    trailing.push({
+      role: 'system',
+      content: `[Director's note for this reply only, from ${userName} as the author, not as a character: ${macro(
+        direction.trim()
+      )}\nWork it into the story naturally. Never mention, quote or answer this note, and do not write ${userName}'s actions, words or thoughts.]`,
+    });
+  }
+  if (regenReason && regenReason.trim()) {
+    trailing.push({
+      role: 'system',
+      content: macro(adv.regeneration_instruction).replace(/\{\{reason\}\}/gi, regenReason.trim()),
+    });
+  }
+
+  placeFinalInstructions(finalMessages, trailing, adv.final_instructions_placement ?? 'system_end');
+
+  return {
+    messages: finalMessages,
+    matchedMemoryIds: matchedMems.map((m) => m.id),
+    matchedLoreIds: matchedLore.map((l) => l.id),
+    estimatedTokens: estimateMessagesTokens(finalMessages),
+    prunedMessageCount,
+  };
+}
+
+/**
+ * Put the final instructions where the settings say. Some models read a system message after
+ * the user's turn as an override and invent rules around it; the other placements avoid that.
+ */
+export function placeFinalInstructions(
+  messages: OpenAIMessage[],
+  trailing: OpenAIMessage[],
+  placement: FinalInstructionsPlacement
+): void {
+  if (trailing.length === 0) return;
+  const text = trailing.map((m) => m.content.trim()).filter(Boolean).join('\n\n');
+  if (placement === 'system_prompt' && messages[0]?.role === 'system') {
+    messages[0] = { ...messages[0], content: `${messages[0].content}\n\n${text}` };
+    return;
+  }
+  if (placement === 'user_note') {
+    const note = `(Instructions for your reply, not part of the story:\n${text})`;
+    const last = messages[messages.length - 1];
+    if (last && last.role === 'user') {
+      messages[messages.length - 1] = { ...last, content: `${last.content}\n\n${note}` };
+    } else {
+      messages.push({ role: 'user', content: note });
+    }
+    return;
+  }
+  messages.push(...trailing);
+}
+
+export function exportChatToMarkdown(
+  card: StoryCard,
+  chat: ChatSession,
+  persona: UserPersona,
+  branchMessages: ChatMessage[]
+): string {
+  const lines: string[] = [
+    `# ${chat.title}`,
+    '',
+    `**${card.type === 'world' ? 'World' : 'Character'}:** ${card.name}  `,
+    `**Persona:** ${persona.name}  `,
+    `**Exported:** ${new Date().toISOString()}`,
+    '',
+  ];
+
+  if (chat.rolling_summary.trim()) {
+    lines.push('## Story So Far', '', chat.rolling_summary.trim(), '');
+  }
+
+  lines.push('---', '');
+
+  for (const msg of branchMessages) {
+    const speaker =
+      msg.role === 'user'
+        ? persona.name
+        : card.type === 'world'
+          ? `${card.name} (Narrator)`
+          : card.name;
+    lines.push(`### ${speaker}`, '', flattenSpeakerMarkers(msg.content.trim()), '');
+    if (msg.scene_image) {
+      lines.push(`> *Scene Visualization Prompt:* ${msg.scene_image.prompt}`, '');
+    }
+  }
+
+  return lines.join('\n');
+}

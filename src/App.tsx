@@ -1,0 +1,2466 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import { db, ensureDatabaseSeeded, normalizeSettings, saveMediaBlob } from './db';
+import { startSyncRuntime } from './services/sync/runtime';
+import { ChatWorkspace } from './components/chat/ChatWorkspace';
+import { RightInspector, type InspectorTab } from './components/inspector/RightInspector';
+import { LibrarySidebar } from './components/layout/LibrarySidebar';
+import { CardEditorModal } from './components/modals/CardEditorModal';
+import { LorebookManagerModal } from './components/modals/LorebookManagerModal';
+import { CardexBrowserModal } from './components/modals/CardexBrowserModal';
+import { ChatImportModal } from './components/modals/ChatImportModal';
+import { SettingsModal } from './components/modals/SettingsModal';
+import { ToastProvider, useToast } from './components/ui/ToastProvider';
+import {
+  exportCardAsJson,
+  exportCardAsPng,
+  importCardFromFile,
+  importFullBackup,
+  type ChooseImportType,
+} from './services/backup';
+import { classifyImportFile, hasFiles } from './services/platform/fileDrop';
+import { buildPortraitPrompt, extractSceneImagePrompt, generateImageWithProfile } from './services/image';
+import {
+  completeText,
+  runCharacterStateUpdate,
+  runMemoryExtraction,
+  runRollingSummary,
+  streamChatCompletion,
+} from './services/llm/client';
+import { enforceBannedPhrases, findBannedHits, parseBannedList } from './services/llm/bannedPhrases';
+import {
+  assemblePromptMessages,
+  buildForkedChatMessages,
+  exportChatToMarkdown,
+  flattenSpeakerMarkers,
+  getActiveBranchMessages,
+  getChatLocations,
+  findKnownNpc,
+  getChatRoster,
+  computeScenePresence,
+  CONTINUE_REPLY_INSTRUCTION,
+  joinContinuation,
+  impersonateInstruction,
+  cleanImpersonation,
+  buildGreetingMessages,
+  openingScenePresence,
+  getSiblingsForMessage,
+  parseStructuredTags,
+  replaceMacros,
+  ROOT_PARENT_KEY,
+  applyThreadTags,
+  cardRelationKey,
+  npcMentioned,
+  unwrapAsteriskNarration,
+} from './services/llm/logic';
+import { conflictFields, findPromptConflicts, removeConflicts, type PromptConflict } from './services/llm/promptConflicts';
+import { PromptConflictReview } from './components/modals/PromptConflictReview';
+import { recordSentPrompt } from './services/llm/promptLog';
+import {
+  getImageProfileModel,
+  isEffectiveSpicyMode,
+  resolveActiveImageProfile,
+  resolveActiveTextProvider,
+  resolveTaskTextModel,
+  resolveUtilityTextProvider,
+} from './services/llm/presets';
+import {
+  pickFile,
+  sanitizeFilename,
+  saveBlobFile,
+  saveTextFile,
+} from './services/platform/files';
+import type {
+  AppSettings,
+  CardType,
+  ChatMessage,
+  ChatSession,
+  Lorebook,
+  LorebookEntry,
+  MemoryEntry,
+  StoryCard,
+  UserPersona,
+  WorldLocation,
+  WorldNpc,
+} from './types';
+
+function StudioShell() {
+  const { notify, confirm } = useToast();
+
+  const [dbReady, setDbReady] = useState(false);
+  const [activeCardId, setActiveCardId] = useState<string | null>(null);
+  const [activeChatId, setActiveChatId] = useState<string | null>(null);
+
+  // Responsive drawer & modal state
+  const [leftDrawerOpen, setLeftDrawerOpen] = useState(false);
+  const [rightDrawerOpen, setRightDrawerOpen] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('card');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [lorebookManagerOpen, setLorebookManagerOpen] = useState(false);
+  const [cardexOpen, setCardexOpen] = useState(false);
+  const [chatImportOpen, setChatImportOpen] = useState(false);
+  /** Files dropped on the window that a dialog loads when it opens. */
+  const [chatImportFile, setChatImportFile] = useState<File | undefined>();
+  const [conflictReview, setConflictReview] = useState<{ card: StoryCard; conflicts: PromptConflict[] } | null>(null);
+  const [lorebookImportFile, setLorebookImportFile] = useState<File | undefined>();
+  const [fileDragging, setFileDragging] = useState(false);
+  const [pendingChatId, setPendingChatId] = useState<string | null>(null);
+  const [cardEditorState, setCardEditorState] = useState<{
+    open: boolean;
+    card: StoryCard | null;
+    initialType: CardType;
+  }>({ open: false, card: null, initialType: 'character' });
+
+  // Active async operation states
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
+  const [visualizingMessageId, setVisualizingMessageId] = useState<string | null>(null);
+  const [isExtractingMemory, setIsExtractingMemory] = useState(false);
+  const [isUpdatingSummary, setIsUpdatingSummary] = useState(false);
+  const [generatingNpcId, setGeneratingNpcId] = useState<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  // Guards so background memory / summary passes never overlap per chat.
+  const memoryRunningRef = useRef<Set<string>>(new Set());
+  const summaryRunningRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    ensureDatabaseSeeded()
+      .then(() => {
+        setDbReady(true);
+        void startSyncRuntime().catch((err) => console.error('Sync start failed', err));
+      })
+      .catch((err) => {
+        console.error(err);
+        setDbReady(true);
+      });
+  }, []);
+
+  // Reactive IndexedDB queries
+  const settingsRec = useLiveQuery(() => db.settings.get('app_settings'), []);
+  const settings: AppSettings = useMemo(() => normalizeSettings(settingsRec), [settingsRec]);
+  const lorebooks = useLiveQuery(() => db.lorebooks.toArray(), []) ?? [];
+
+  const cards = useLiveQuery(() => db.cards.orderBy('updated_at').reverse().toArray(), []) ?? [];
+  const chats = useLiveQuery(() => db.chats.orderBy('updated_at').reverse().toArray(), []) ?? [];
+  const personas = useLiveQuery(() => db.personas.toArray(), []) ?? [];
+
+  const allChatMessages =
+    useLiveQuery(
+      () =>
+        activeChatId
+          ? db.messages.where('chat_id').equals(activeChatId).sortBy('created_at')
+          : Promise.resolve([] as ChatMessage[]),
+      [activeChatId]
+    ) ?? [];
+
+  const chatMemories =
+    useLiveQuery(
+      () =>
+        activeChatId
+          ? db.memories.where('chat_id').equals(activeChatId).reverse().sortBy('created_at')
+          : Promise.resolve([] as MemoryEntry[]),
+      [activeChatId]
+    ) ?? [];
+
+  // A chat written outside the normal flow (import) is selected once the live list has it;
+  // selecting it earlier would be undone by the check below.
+  useEffect(() => {
+    if (!pendingChatId) return;
+    const chat = chats.find((c) => c.id === pendingChatId);
+    if (!chat) return;
+    setActiveCardId(chat.card_id);
+    setActiveChatId(chat.id);
+    setPendingChatId(null);
+  }, [pendingChatId, chats]);
+
+  // Ensure valid active card & chat selection once DB loads
+  useEffect(() => {
+    if (!dbReady || cards.length === 0 || pendingChatId) return;
+
+    if (!activeCardId || !cards.some((c) => c.id === activeCardId)) {
+      const firstCard = cards[0];
+      setActiveCardId(firstCard.id);
+      const firstChat = chats.find((ch) => ch.card_id === firstCard.id);
+      setActiveChatId(firstChat?.id ?? null);
+      return;
+    }
+
+    const cardChats = chats.filter((c) => c.card_id === activeCardId);
+    if (cardChats.length > 0 && (!activeChatId || !cardChats.some((c) => c.id === activeChatId))) {
+      setActiveChatId(cardChats[0].id);
+    } else if (cardChats.length === 0 && activeChatId !== null) {
+      setActiveChatId(null);
+    }
+  }, [dbReady, cards, chats, activeCardId, activeChatId, pendingChatId]);
+
+  const activeCard = useMemo(
+    () => cards.find((c) => c.id === activeCardId) ?? null,
+    [cards, activeCardId]
+  );
+
+  const activeChat = useMemo(
+    () => chats.find((c) => c.id === activeChatId) ?? null,
+    [chats, activeChatId]
+  );
+
+  /**
+   * Group chats: the chat's primary card plus member cards. The scene card is the
+   * world (if one participates) or the primary card; everyone else is the group.
+   */
+  const resolveChatCast = useCallback(
+    (primary: StoryCard, chat: ChatSession | null) => {
+      const members = (chat?.member_card_ids ?? [])
+        .filter((id) => id !== primary.id)
+        .map((id) => cards.find((c) => c.id === id))
+        .filter((c): c is StoryCard => Boolean(c));
+      const all = [primary, ...members];
+      const scene = all.find((c) => c.type === 'world') ?? primary;
+      return { scene, group: all.filter((c) => c.id !== scene.id), all };
+    },
+    [cards]
+  );
+
+  const activeCast = useMemo(
+    () => (activeCard ? resolveChatCast(activeCard, activeChat) : null),
+    [activeCard, activeChat, resolveChatCast]
+  );
+  const sceneCard = activeCast?.scene ?? null;
+
+  const activePersona: UserPersona = useMemo(() => {
+    const byChat = activeChat
+      ? personas.find((p) => p.id === activeChat.persona_id)
+      : undefined;
+    const byDefault = personas.find((p) => p.id === settings.default_persona_id);
+    return (
+      byChat ??
+      byDefault ??
+      personas[0] ?? {
+        id: 'fallback',
+        name: 'Traveler',
+        bio: '',
+        created_at: 0,
+      }
+    );
+  }, [activeChat, personas, settings.default_persona_id]);
+
+  const effectiveSpicy = isEffectiveSpicyMode(settings, activeChat);
+
+  // Backdrop of the location the scene is in (world chats).
+  const currentBackgroundBlobId = useMemo(() => {
+    if (!activeChat || activeChat.show_backgrounds === false || sceneCard?.type !== 'world') return undefined;
+    return getChatLocations(sceneCard, activeChat).find((l) => l.location.id === activeChat.current_location_id)
+      ?.location.background_blob_id;
+  }, [activeChat, sceneCard]);
+  const { provider: activeTextProvider, sampling: activeSampling, spicyAppendix } =
+    resolveActiveTextProvider(settings, effectiveSpicy, activeChat);
+
+  /** Entries from standalone lorebooks linked to a card and/or active in a chat. */
+  const collectExtraLore = useCallback(
+    (castCards: StoryCard[], chat: ChatSession | null, books: Lorebook[] = lorebooks): LorebookEntry[] => {
+      const ids = new Set([
+        ...castCards.flatMap((c) => c.linked_lorebook_ids ?? []),
+        ...(chat?.lorebook_ids ?? []),
+      ]);
+      return books.filter((b) => ids.has(b.id)).flatMap((b) => b.entries);
+    },
+    [lorebooks]
+  );
+
+  const branchMessages = useMemo(() => {
+    if (!activeChat) return [];
+    return getActiveBranchMessages(allChatMessages, activeChat.active_children);
+  }, [activeChat, allChatMessages]);
+
+  // Live assembled prompt preview (drives token budget meter & matched memories/lore indicators)
+  const assembledPreview = useMemo(() => {
+    if (!activeCard || !activeChat) {
+      return {
+        messages: [],
+        matchedMemoryIds: [] as string[],
+        matchedLoreIds: [] as string[],
+        estimatedTokens: 0,
+        prunedMessageCount: 0,
+      };
+    }
+    return assemblePromptMessages({
+      card: activeCast?.scene ?? activeCard,
+      groupCards: activeCast?.group ?? [],
+      chat: activeChat,
+      branchMessages,
+      memories: chatMemories,
+      persona: activePersona,
+      contextBudget: activeSampling.context_budget,
+      maxTokens: activeSampling.max_tokens,
+      spicyAppendix: effectiveSpicy ? spicyAppendix : '',
+      advanced: settings.advanced,
+      extraLore: collectExtraLore(activeCast?.all ?? [activeCard], activeChat),
+      allowSceneImages: settings.advanced.ai_scene_visualization,
+    });
+  }, [
+    activeCast,
+    settings.advanced,
+    collectExtraLore,
+    activeCard,
+    activeChat,
+    branchMessages,
+    chatMemories,
+    activePersona,
+    activeSampling.context_budget,
+    activeSampling.max_tokens,
+    effectiveSpicy,
+    spicyAppendix,
+  ]);
+
+  // Create a fresh chat session for a card
+  const createNewChatForCard = useCallback(
+    async (card: StoryCard): Promise<ChatSession> => {
+      const now = Date.now();
+      const chatId = `chat-${crypto.randomUUID().slice(0, 10)}`;
+      // Each card remembers the persona you last played it with.
+      const preferred = card.preferred_persona_id && personas.some((p) => p.id === card.preferred_persona_id);
+      const personaId = preferred
+        ? card.preferred_persona_id!
+        : settings.default_persona_id || personas[0]?.id || 'persona-chronicler';
+      const personaName = personas.find((p) => p.id === personaId)?.name || 'Traveler';
+
+      const activeChildren: Record<string, string> = {};
+      let activeLeafId: string | null = null;
+
+      // The greeting and any alternate greetings become sibling openings you can swipe between.
+      const greetingMessages = buildGreetingMessages(card, chatId, personaName, now);
+      if (greetingMessages.length > 0) {
+        await db.messages.bulkPut(greetingMessages);
+        activeChildren[ROOT_PARENT_KEY] = greetingMessages[0].id;
+        activeLeafId = greetingMessages[0].id;
+      }
+
+      const session: ChatSession = {
+        id: chatId,
+        card_id: card.id,
+        title: `Session ${new Date(now).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
+        persona_id: personaId,
+        active_leaf_id: activeLeafId,
+        active_children: activeChildren,
+        authors_note: '',
+        authors_note_depth: 2,
+        scan_depth: 6,
+        memory_interval: settings.advanced.default_memory_interval,
+        summary_interval: settings.advanced.default_summary_interval,
+        last_memory_msg_count: activeLeafId ? 1 : 0,
+        last_summary_msg_count: 0,
+        rolling_summary: '',
+        auto_visualize_every: 0,
+        spicy_override: 'inherit',
+        chat_npcs: [],
+        chat_locations: [],
+        // Worlds start with only the people the greeting brings on stage.
+        npc_scene_overrides:
+          card.type === 'world' && card.npcs.length > 0
+            ? openingScenePresence(card.npcs, card.first_message)
+            : {},
+        created_at: now,
+        updated_at: now,
+      };
+      await db.chats.put(session);
+      setActiveCardId(card.id);
+      setActiveChatId(session.id);
+      return session;
+    },
+    [personas, settings.default_persona_id, settings.advanced]
+  );
+
+  const handleSelectCard = async (cardId: string) => {
+    setActiveCardId(cardId);
+    const existing = chats.find((c) => c.card_id === cardId);
+    if (existing) {
+      setActiveChatId(existing.id);
+    } else {
+      const target = cards.find((c) => c.id === cardId);
+      if (target) {
+        await createNewChatForCard(target);
+      }
+    }
+  };
+
+  const handleNewChat = async (cardId: string) => {
+    const target = cards.find((c) => c.id === cardId);
+    if (!target) return;
+    await createNewChatForCard(target);
+    notify({ type: 'info', title: `Started new session with ${target.name}` });
+  };
+
+  const handleDeleteChat = async (chat: ChatSession) => {
+    const ok = await confirm({
+      title: `Delete session "${chat.title}"?`,
+      description: 'All messages and memories in this session will be permanently deleted.',
+      confirmLabel: 'Delete Session',
+      destructive: true,
+    });
+    if (!ok) return;
+    await db.transaction('rw', [db.chats, db.messages, db.memories], async () => {
+      await db.messages.where('chat_id').equals(chat.id).delete();
+      await db.memories.where('chat_id').equals(chat.id).delete();
+      await db.chats.delete(chat.id);
+    });
+    notify({ type: 'info', title: `Deleted "${chat.title}"` });
+  };
+
+  /** A character card that brings its own cast (Wyvern and others): offer to import it as a world. */
+  const chooseImportType: ChooseImportType = async (card, candidate) => {
+    const list = (items: { name?: string; keys: string[] }[]) => {
+      const names = items.map((e) => e.name || e.keys[0]).filter(Boolean);
+      return names.length > 6 ? `${names.slice(0, 6).join(', ')} and ${names.length - 6} more` : names.join(', ');
+    };
+    const places = candidate.places.length > 0 ? `\nPlaces: ${list(candidate.places)}` : '';
+    const asWorld = await confirm({
+      title: `Import "${card.name}" as a world?`,
+      description:
+        `This character card comes with other people${candidate.places.length > 0 ? ' and places' : ''} in its lorebook.\nPeople: ${list(candidate.people)}${places}\n\n` +
+        `As a world, the AI narrates and plays everyone: ${card.name} and each of these people becomes an NPC the story always knows, with their own portrait, presence in the scene and relationship to you, and the places become locations you can move between.\n\n` +
+        `As a character, the AI only plays ${card.name}. The others exist only while a keyword brings their lorebook entry into the prompt, so they tend to be forgotten or mixed up.`,
+      confirmLabel: 'Import as world (recommended)',
+      cancelLabel: 'Import as character',
+    });
+    return asWorld ? 'world' : 'character';
+  };
+
+  const handleImportCard = async () => {
+    const file = await pickFile('.png,.json,.charx,image/png,application/json');
+    if (file) await importCardFile(file);
+  };
+
+  const importCardFile = async (file: File) => {
+    try {
+      const { card, specLabel } = await importCardFromFile(file, undefined, chooseImportType);
+      await createNewChatForCard(card);
+      notify({
+        type: 'success',
+        title: `Imported "${card.name}"`,
+        description: `Parsed ${specLabel} card and started a new session.`,
+      });
+      void checkCardPromptConflicts(card);
+    } catch (err) {
+      notify({
+        type: 'error',
+        title: 'Card import failed',
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  /**
+   * After an import: let the utility model look for formatting instructions in the card that
+   * fight the app's Formatting Rules, and offer to remove them. Skipped for cards whose own
+   * prompts take over, and when no model or no rules are set.
+   */
+  const checkCardPromptConflicts = async (card: StoryCard) => {
+    const rules = settings.advanced.formatting_rules.trim();
+    const formattingOn = settings.advanced.block_order.some((b) => b.id === 'formatting' && b.enabled);
+    if (!rules || !formattingOn || card.custom_prompts || conflictFields(card).length === 0) return;
+    const model = resolveTaskTextModel(settings, 'utility', false);
+    if (!model.baseUrl || !model.model) return;
+    try {
+      const conflicts = await findPromptConflicts({ ...model, card, rules });
+      if (conflicts.length > 0) setConflictReview({ card, conflicts });
+    } catch (err) {
+      notify({
+        type: 'warning',
+        title: 'Could not check the card for conflicting instructions',
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  /** Files dropped anywhere on the window: each goes where it belongs. */
+  const handleDroppedFiles = async (files: File[]) => {
+    let opened = false;
+    for (const file of files) {
+      const kind = await classifyImportFile(file);
+      if (kind === 'card') {
+        await importCardFile(file);
+      } else if ((kind === 'chat' || kind === 'lorebook') && !opened) {
+        opened = true;
+        if (kind === 'chat') {
+          setChatImportFile(file);
+          setChatImportOpen(true);
+        } else {
+          setLorebookImportFile(file);
+          setLorebookManagerOpen(true);
+        }
+      } else if (kind === 'backup') {
+        const ok = await confirm({
+          title: 'Restore from backup archive?',
+          description: `"${file.name}" is a full backup. Restoring replaces your current library, chats, memories and settings with its contents.`,
+          confirmLabel: 'Restore Backup',
+          destructive: true,
+        });
+        if (!ok) continue;
+        try {
+          const res = await importFullBackup(file);
+          setActiveCardId(null);
+          setActiveChatId(null);
+          notify({
+            type: 'success',
+            title: 'Backup restored',
+            description: `Loaded ${res.cardsCount} cards, ${res.chatsCount} chats, and ${res.memoriesCount} memories.`,
+          });
+        } catch (err) {
+          notify({ type: 'error', title: 'Backup restore failed', description: err instanceof Error ? err.message : String(err) });
+        }
+      } else if (kind === 'image') {
+        notify({
+          type: 'info',
+          title: `"${file.name}" is a picture, not a card`,
+          description: 'To use it as a portrait, drop it on the portrait in the card editor, the World tab or your persona.',
+        });
+      } else {
+        notify({
+          type: 'warning',
+          title: `Can't import "${file.name}"`,
+          description: 'Drop a character card (PNG, JSON, CHARX), a chat (JSONL, TXT), a lorebook (JSON) or a backup.',
+        });
+      }
+    }
+  };
+  const dropHandler = useRef(handleDroppedFiles);
+  dropHandler.current = handleDroppedFiles;
+
+  // App-wide drop. Dialogs and portraits with their own drop spot handle their files first.
+  useEffect(() => {
+    let depth = 0;
+    const enter = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      depth++;
+      setFileDragging(true);
+    };
+    const over = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault(); // otherwise the webview opens the file itself
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+    };
+    const leave = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setFileDragging(false);
+    };
+    const drop = (e: DragEvent) => {
+      depth = 0;
+      setFileDragging(false);
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      const files = Array.from(e.dataTransfer?.files ?? []);
+      if (files.length > 0) void dropHandler.current(files);
+    };
+    const reset = () => {
+      depth = 0;
+      setFileDragging(false);
+    };
+    window.addEventListener('dragenter', enter);
+    window.addEventListener('dragover', over);
+    window.addEventListener('dragleave', leave);
+    window.addEventListener('drop', drop);
+    window.addEventListener('dragend', reset);
+    return () => {
+      window.removeEventListener('dragenter', enter);
+      window.removeEventListener('dragover', over);
+      window.removeEventListener('dragleave', leave);
+      window.removeEventListener('drop', drop);
+      window.removeEventListener('dragend', reset);
+    };
+  }, []);
+
+  const handleSaveCard = async (edited: StoryCard, isNew: boolean) => {
+    const previous = isNew ? undefined : await db.cards.get(edited.id);
+    // Persona progress and location backdrops change outside the editor; keep the stored ones.
+    const card: StoryCard = previous
+      ? {
+          ...edited,
+          preferred_persona_id: previous.preferred_persona_id ?? edited.preferred_persona_id,
+          persona_progress: previous.persona_progress ?? edited.persona_progress,
+          locations: (edited.locations ?? []).map((l) => {
+            const stored = previous.locations?.find((pl) => pl.id === l.id);
+            return stored?.background_blob_id && !l.background_blob_id
+              ? { ...l, background_blob_id: stored.background_blob_id }
+              : l;
+          }),
+        }
+      : edited;
+    await db.cards.put(card);
+    if (isNew) {
+      await createNewChatForCard(card);
+      notify({ type: 'success', title: `Created "${card.name}"` });
+      return;
+    }
+    // Chats hold a copy of the greetings. Refresh them in chats that are still just the greetings.
+    let refreshed = 0;
+    const greetingsChanged =
+      previous &&
+      (previous.first_message !== card.first_message ||
+        JSON.stringify(previous.alternate_greetings ?? []) !== JSON.stringify(card.alternate_greetings ?? []));
+    if (greetingsChanged && card.first_message.trim()) {
+      const chats = await db.chats.where('card_id').equals(card.id).toArray();
+      for (const chat of chats) {
+        const msgs = await db.messages.where('chat_id').equals(chat.id).toArray();
+        if (msgs.length === 0 || msgs.some((m) => m.role !== 'assistant' || m.parent_id !== null)) continue;
+        const personaName = personas.find((p) => p.id === chat.persona_id)?.name || 'Traveler';
+        const fresh = buildGreetingMessages(card, chat.id, personaName, Date.now());
+        await db.transaction('rw', [db.messages, db.chats], async () => {
+          await db.messages.bulkDelete(msgs.map((m) => m.id));
+          await db.messages.bulkPut(fresh);
+          await db.chats.update(chat.id, {
+            active_children: { [ROOT_PARENT_KEY]: fresh[0].id },
+            active_leaf_id: fresh[0].id,
+            ...(card.type === 'world' && card.npcs.length > 0
+              ? { npc_scene_overrides: openingScenePresence(card.npcs, card.first_message) }
+              : {}),
+          });
+        });
+        refreshed += 1;
+      }
+    }
+    notify({
+      type: 'success',
+      title: `Saved changes to "${card.name}"`,
+      description:
+        greetingsChanged
+          ? refreshed > 0
+            ? `Updated the greeting in ${refreshed} unstarted chat${refreshed === 1 ? '' : 's'}. Chats already under way keep their old greeting; start a new chat to see the new one.`
+            : 'Chats already under way keep their old greeting; start a new chat to see the new one.'
+          : undefined,
+    });
+  };
+
+  const handleDeleteCard = async (card: StoryCard) => {
+    const relatedChats = await db.chats.where('card_id').equals(card.id).toArray();
+    await db.transaction('rw', [db.cards, db.chats, db.messages, db.memories], async () => {
+      for (const ch of relatedChats) {
+        await db.messages.where('chat_id').equals(ch.id).delete();
+        await db.memories.where('chat_id').equals(ch.id).delete();
+      }
+      await db.chats.where('card_id').equals(card.id).delete();
+      await db.cards.delete(card.id);
+    });
+    notify({ type: 'info', title: `Deleted card "${card.name}"` });
+  };
+
+  /** Delete from the library list: same as the editor's Delete, with its confirmation. */
+  const handleDeleteCardFromLibrary = async (card: StoryCard) => {
+    const chatCount = chats.filter((c) => c.card_id === card.id).length;
+    const ok = await confirm({
+      title: `Delete "${card.name}"?`,
+      description:
+        chatCount > 0
+          ? `Its ${chatCount} chat${chatCount === 1 ? '' : 's'} and their memories are deleted too. This can't be undone.`
+          : "This can't be undone.",
+      confirmLabel: 'Delete Card',
+      destructive: true,
+    });
+    if (!ok) return;
+    await handleDeleteCard(card);
+  };
+
+  /** Save an NPC portrait: card NPCs update the card, chat NPCs update the chat. */
+  const storeNpcPortrait = async (
+    target: { source: 'card'; cardId: string } | { source: 'chat'; chatId: string },
+    npcId: string,
+    blobId: string
+  ) => {
+    const patchNpc = (n: WorldNpc) =>
+      n.id === npcId ? { ...n, avatar_blob_id: blobId, fallback_avatar_url: undefined } : n;
+    if (target.source === 'card') {
+      const freshCard = await db.cards.get(target.cardId);
+      if (freshCard) {
+        await db.cards.update(target.cardId, { npcs: freshCard.npcs.map(patchNpc), updated_at: Date.now() });
+      }
+    } else {
+      const freshChat = await db.chats.get(target.chatId);
+      if (freshChat) {
+        await db.chats.update(target.chatId, { chat_npcs: (freshChat.chat_npcs ?? []).map(patchNpc) });
+      }
+    }
+  };
+
+  const uploadPortraitForNpc = async (
+    target: { source: 'card'; cardId: string } | { source: 'chat'; chatId: string },
+    npc: WorldNpc,
+    dropped?: File
+  ) => {
+    const file = dropped ?? (await pickFile('image/*'));
+    if (!file) return;
+    const blobId = await saveMediaBlob(file);
+    await storeNpcPortrait(target, npc.id, blobId);
+    notify({ type: 'success', title: `Portrait set for ${npc.name}` });
+  };
+
+  // Portrait generator for World NPCs.
+  const generatePortraitForNpc = useCallback(
+    async (
+      target: { source: 'card'; cardId: string } | { source: 'chat'; chatId: string },
+      npc: WorldNpc,
+      spicyFlag: boolean,
+      chatForModel?: ChatSession | null,
+      world?: StoryCard | null
+    ) => {
+      if (!npc.visual_tags.trim() && !npc.short_description.trim()) return;
+      setGeneratingNpcId(npc.id);
+      try {
+        const imgProfile = resolveActiveImageProfile(settings, spicyFlag, chatForModel);
+        const { prompt: promptText, fallbackReason } = await buildPortraitPrompt({
+          promptModel: resolveTaskTextModel(settings, 'scene_prompt', spicyFlag, chatForModel),
+          imageProfile: imgProfile,
+          subject: { name: npc.name, kind: 'npc', visualTags: npc.visual_tags, description: npc.short_description },
+          setting: world ? { name: world.name, visualTags: world.visual_tags, description: world.description } : null,
+        });
+        if (fallbackReason) {
+          notify({ type: 'warning', title: `Simple portrait prompt for ${npc.name}`, description: fallbackReason });
+        }
+        const res = await generateImageWithProfile(imgProfile, { prompt: promptText });
+        const blobId = await saveMediaBlob(res.blob);
+        await storeNpcPortrait(target, npc.id, blobId);
+        notify({ type: 'success', title: `Generated portrait for ${npc.name}` });
+      } catch (err) {
+        notify({
+          type: 'error',
+          title: `Portrait generation failed for ${npc.name}`,
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setGeneratingNpcId(null);
+      }
+    },
+    [notify, settings]
+  );
+
+  const speakerLabel = useCallback(
+    (m: ChatMessage, card: StoryCard, chat?: ChatSession | null) =>
+      m.role === 'user'
+        ? activePersona.name
+        : card.type === 'world' || (chat?.member_card_ids?.length ?? 0) > 0
+          ? 'Narrator'
+          : card.name,
+    [activePersona.name]
+  );
+
+  // Scene Visualization Pipeline for an assistant message
+  const visualizeMessage = useCallback(
+    async (
+      message: ChatMessage,
+      customPrompt?: string,
+      overrideBranch?: ChatMessage[],
+      overrideCard?: StoryCard,
+      overrideSpicy?: boolean,
+      overrideChat?: ChatSession
+    ) => {
+      const targetCard = overrideCard ?? activeCard;
+      const targetBranch = overrideBranch ?? branchMessages;
+      const targetChat = overrideChat ?? activeChat;
+      const spicyFlag = overrideSpicy ?? effectiveSpicy;
+      if (!targetCard) return;
+
+      setVisualizingMessageId(message.id);
+      try {
+        const imgProfile = resolveActiveImageProfile(settings, spicyFlag, targetChat);
+        let finalPrompt = customPrompt?.trim() || '';
+
+        // Everyone who can be on screen, described by look (image models know no names).
+        const lookOf = (tags: string, desc: string) =>
+          tags.trim() || desc.replace(/\s+/g, ' ').trim().slice(0, 320);
+        const primary = cards.find((c) => c.id === targetChat?.card_id) ?? targetCard;
+        const chatCast = resolveChatCast(primary, targetChat ?? null).all;
+        const castCards = chatCast.filter((c) => c.type === 'character');
+        const worldCard = chatCast.find((c) => c.type === 'world');
+        const npcs = worldCard
+          ? getChatRoster(worldCard, targetChat ?? null).filter((r) => r.active).map((r) => r.npc)
+          : [];
+        const cast = [
+          ...castCards.map((c) => ({ name: c.name, look: lookOf(c.visual_tags, c.description) })),
+          ...npcs.map((n) => ({ name: n.name, look: lookOf(n.visual_tags, n.short_description) })),
+        ].filter((c) => c.look);
+        const chatPersona = personas.find((p) => p.id === targetChat?.persona_id) ?? activePersona;
+
+        if (!finalPrompt) {
+          const msgIdx = targetBranch.findIndex((m) => m.id === message.id);
+          const recentWindow =
+            msgIdx >= 0 ? targetBranch.slice(Math.max(0, msgIdx - 3), msgIdx + 1) : [message];
+          const recentText = recentWindow
+            .map((m) => `${speakerLabel(m, targetCard, targetChat)}: ${flattenSpeakerMarkers(m.content)}`)
+            .join('\n\n');
+          const promptModel = resolveTaskTextModel(settings, 'scene_prompt', spicyFlag, targetChat);
+          const currentLocation = worldCard
+            ? getChatLocations(worldCard, targetChat ?? null).find(
+                (l) => l.location.id === targetChat?.current_location_id
+              )?.location
+            : undefined;
+
+          const extracted = await extractSceneImagePrompt({
+            utilityProvider: promptModel,
+            imageProfile: imgProfile,
+            card: worldCard ?? targetCard,
+            recentMessagesText: recentText,
+            cast,
+            persona: {
+              name: chatPersona.name,
+              look: (chatPersona.appearance ?? '').trim(),
+            },
+            location: currentLocation
+              ? { name: currentLocation.name, description: currentLocation.description }
+              : null,
+          });
+          finalPrompt = extracted.prompt;
+          if (extracted.fallbackReason) {
+            notify({
+              type: 'warning',
+              title: 'Used a basic image prompt',
+              description: extracted.fallbackReason,
+            });
+          }
+        } else {
+          // AI-directed prompts describe the moment; anchor the look of everyone they name.
+          const lower = finalPrompt.toLowerCase();
+          const named = cast.filter((c) => lower.includes(c.name.toLowerCase().split(' ')[0]));
+          const anchors = (named.length > 0 ? named : cast.slice(0, 1)).map((c) => `${c.name}: ${c.look}`);
+          if (anchors.length > 0) finalPrompt = `${finalPrompt}. ${anchors.join('. ')}`;
+        }
+
+        const result = await generateImageWithProfile(imgProfile, { prompt: finalPrompt });
+        const blobId = await saveMediaBlob(result.blob);
+        await db.messages.update(message.id, {
+          scene_image: {
+            blob_id: blobId,
+            prompt: result.prompt,
+            negative_prompt: result.negativePrompt,
+            is_spicy: spicyFlag,
+            backend: imgProfile.backend,
+            created_at: Date.now(),
+          },
+          updated_at: Date.now(),
+        });
+
+        notify({
+          type: 'success',
+          title: 'Scene visualized',
+          description: spicyFlag
+            ? 'Rendered via Spicy Image Profile.'
+            : `Rendered via ${imgProfile.backend.toUpperCase()} backend.`,
+        });
+      } catch (err) {
+        notify({
+          type: 'error',
+          title: 'Scene visualization failed',
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setVisualizingMessageId(null);
+      }
+    },
+    [activeCard, activeChat, activePersona, branchMessages, cards, effectiveSpicy, notify, personas, resolveChatCast, settings, speakerLabel]
+  );
+
+  const utilityReady = useCallback(
+    (spicyFlag: boolean, chat: ChatSession) => {
+      const utility = resolveUtilityTextProvider(settings, spicyFlag, chat);
+      const isLocal =
+        utility.baseUrl.includes('127.0.0.1') || utility.baseUrl.includes('localhost');
+      return { utility, ok: Boolean(utility.apiKey.trim()) || isLocal };
+    },
+    [settings]
+  );
+
+  // Memory Extraction Runner (runs automatically every N messages, or on demand)
+  const runMemoryExtractionForChat = useCallback(
+    async (
+      chat: ChatSession,
+      branch: ChatMessage[],
+      card: StoryCard,
+      spicyFlag: boolean,
+      manual = false,
+      /** Import scan: a fixed window and no toasts. Returns the number of new memories. */
+      batch?: { window: number }
+    ): Promise<number> => {
+      const { utility, ok } = utilityReady(spicyFlag, chat);
+      if (!ok) {
+        if (manual) {
+          notify({
+            type: 'warning',
+            title: 'API key required for memory extraction',
+            description: 'Configure your Text or Utility provider key in Settings first.',
+          });
+        }
+        if (batch) throw new Error('No API key for the utility model. Set one in Settings first.');
+        return 0;
+      }
+      if (memoryRunningRef.current.has(chat.id)) return 0;
+      memoryRunningRef.current.add(chat.id);
+
+      setIsExtractingMemory(true);
+      try {
+        const existingMems = await db.memories.where('chat_id').equals(chat.id).toArray();
+        const recentTranscript = branch
+          .slice(-(batch?.window ?? Math.max(chat.memory_interval, 6)))
+          .map((m) => `${speakerLabel(m, card, chat)}: ${flattenSpeakerMarkers(m.content)}`)
+          .join('\n\n');
+
+        const drafts = await runMemoryExtraction({
+          baseUrl: utility.baseUrl,
+          apiKey: utility.apiKey,
+          model: utility.model,
+          recentTranscript,
+          existingMemoriesSummary: existingMems.map((m) => `- ${m.content}`).join('\n'),
+        });
+
+        const now = Date.now();
+        if (drafts.length > 0) {
+          await db.memories.bulkPut(
+            drafts.map((d) => ({
+              id: `mem-${crypto.randomUUID().slice(0, 10)}`,
+              chat_id: chat.id,
+              content: d.content,
+              keywords: d.keywords,
+              pinned: false,
+              source: 'auto' as const,
+              created_at: now,
+              updated_at: now,
+            }))
+          );
+        }
+        await db.chats.update(chat.id, { last_memory_msg_count: branch.length });
+        if (batch) return drafts.length;
+        if (manual || drafts.length > 0) {
+          notify({
+            type: 'success',
+            title:
+              drafts.length > 0
+                ? `${manual ? 'Extracted' : 'Auto-scan saved'} ${drafts.length} new ${drafts.length === 1 ? 'memory' : 'memories'}`
+                : 'No new plot memories detected',
+          });
+        }
+      } catch (err) {
+        // Mark the window as scanned either way so a broken utility model doesn't retry every turn.
+        await db.chats.update(chat.id, { last_memory_msg_count: branch.length });
+        if (batch) throw err;
+        notify({
+          type: manual ? 'error' : 'warning',
+          title: manual ? 'Memory extraction failed' : 'Automatic memory scan failed',
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        memoryRunningRef.current.delete(chat.id);
+        setIsExtractingMemory(memoryRunningRef.current.size > 0);
+      }
+      return 0;
+    },
+    [notify, speakerLabel, utilityReady]
+  );
+
+  // Rolling Story Summary Runner (runs automatically every N messages, or on demand)
+  const runRollingSummaryForChat = useCallback(
+    async (chat: ChatSession, branch: ChatMessage[], card: StoryCard, spicyFlag: boolean, manual = false) => {
+      const { utility, ok } = utilityReady(spicyFlag, chat);
+      if (!ok) {
+        if (manual) {
+          notify({
+            type: 'warning',
+            title: 'API key required for summary update',
+            description: 'Configure your Text or Utility provider key in Settings first.',
+          });
+        }
+        return;
+      }
+      if (summaryRunningRef.current.has(chat.id)) return;
+      summaryRunningRef.current.add(chat.id);
+
+      setIsUpdatingSummary(true);
+      try {
+        // Summarize everything since the last summary (bounded), so nothing falls through the gaps.
+        const since = Math.max(0, Math.min(chat.last_summary_msg_count, branch.length));
+        const windowSize = Math.min(40, Math.max(chat.summary_interval, branch.length - since, 8));
+        const recentTranscript = branch
+          .slice(-windowSize)
+          .map((m) => `${speakerLabel(m, card, chat)}: ${flattenSpeakerMarkers(m.content)}`)
+          .join('\n\n');
+
+        const freshChat = (await db.chats.get(chat.id)) ?? chat;
+        const updated = await runRollingSummary({
+          baseUrl: utility.baseUrl,
+          apiKey: utility.apiKey,
+          model: utility.model,
+          previousSummary: freshChat.rolling_summary,
+          recentTranscript,
+          maxWords: freshChat.summary_max_words,
+        });
+
+        await db.chats.update(chat.id, {
+          rolling_summary: updated || freshChat.rolling_summary,
+          last_summary_msg_count: branch.length,
+          updated_at: Date.now(),
+        });
+        notify({
+          type: 'success',
+          title: manual ? 'Rolling story summary updated' : 'Story summary auto-updated',
+        });
+      } catch (err) {
+        await db.chats.update(chat.id, { last_summary_msg_count: branch.length });
+        notify({
+          type: manual ? 'error' : 'warning',
+          title: manual ? 'Summary update failed' : 'Automatic summary failed',
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        summaryRunningRef.current.delete(chat.id);
+        setIsUpdatingSummary(summaryRunningRef.current.size > 0);
+      }
+    },
+    [notify, speakerLabel, utilityReady]
+  );
+
+  // How NPCs see you, and your progress in this card (runs with the memory scan, or on demand).
+  const relationRunningRef = useRef<Set<string>>(new Set());
+  const [isUpdatingRelations, setIsUpdatingRelations] = useState(false);
+  const runCharacterStateForChat = useCallback(
+    async (
+      chat: ChatSession,
+      branch: ChatMessage[],
+      primary: StoryCard,
+      spicyFlag: boolean,
+      manual = false,
+      /** Import scan: a fixed window, no toasts, errors thrown. Returns how many views changed. */
+      batch?: { window: number }
+    ): Promise<number> => {
+      const { utility, ok } = utilityReady(spicyFlag, chat);
+      if (!ok) {
+        if (manual) {
+          notify({
+            type: 'warning',
+            title: 'API key required',
+            description: 'Configure your Text or Utility provider key in Settings first.',
+          });
+        }
+        if (batch) throw new Error('No API key for the utility model. Set one in Settings first.');
+        return 0;
+      }
+      if (relationRunningRef.current.has(chat.id)) return 0;
+      relationRunningRef.current.add(chat.id);
+      setIsUpdatingRelations(true);
+      try {
+        const freshChat = (await db.chats.get(chat.id)) ?? chat;
+        const { scene, all } = resolveChatCast(primary, freshChat);
+        const persona = personas.find((p) => p.id === freshChat.persona_id) ?? activePersona;
+        const window = branch.slice(-(batch?.window ?? Math.max(freshChat.memory_interval, 8)));
+        const windowText = window.map((m) => m.content).join('\n');
+        const recentTranscript = window
+          .map((m) => `${speakerLabel(m, scene, freshChat)}: ${flattenSpeakerMarkers(m.content)}`)
+          .join('\n\n');
+        const relations = freshChat.npc_relations ?? {};
+        // Characters of the chat always count; world NPCs only when they were around.
+        const people: Array<{ key: string; name: string }> = all
+          .filter((c) => c.type === 'character')
+          .map((c) => ({ key: cardRelationKey(c.id), name: c.name }));
+        if (scene.type === 'world') {
+          const freshScene = (await db.cards.get(scene.id)) ?? scene;
+          for (const r of getChatRoster(freshScene, freshChat)) {
+            if (r.active || npcMentioned(r.npc.name, windowText)) people.push({ key: r.npc.id, name: r.npc.name });
+          }
+        }
+        const progressCard = (await db.cards.get(scene.id)) ?? scene;
+        const update = await runCharacterStateUpdate({
+          baseUrl: utility.baseUrl,
+          apiKey: utility.apiKey,
+          model: utility.model,
+          userName: persona.name,
+          worldName: scene.name,
+          people: people.map((p) => ({ name: p.name, previous: relations[p.key]?.note ?? '' })),
+          previousProgress: progressCard.persona_progress?.[persona.id] ?? '',
+          recentTranscript,
+        });
+        const now = Date.now();
+        const nextRelations = { ...relations };
+        let changed = 0;
+        for (const [name, note] of Object.entries(update.relations)) {
+          const person =
+            people.find((p) => p.name.toLowerCase() === name.trim().toLowerCase()) ??
+            people.find((p) => npcMentioned(p.name, name));
+          if (!person) continue;
+          nextRelations[person.key] = { note, updated_at: now };
+          changed += 1;
+        }
+        if (changed > 0) await db.chats.update(chat.id, { npc_relations: nextRelations });
+        if (update.progress) {
+          await db.cards.update(scene.id, {
+            persona_progress: { ...(progressCard.persona_progress ?? {}), [persona.id]: update.progress },
+          });
+        }
+        if (batch) return changed;
+        if (manual) {
+          notify({
+            type: 'success',
+            title: changed > 0 || update.progress ? 'Relationships updated' : 'No changes in how people see you',
+          });
+        }
+      } catch (err) {
+        if (batch) throw err;
+        if (manual) {
+          notify({
+            type: 'error',
+            title: 'Relationship update failed',
+            description: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } finally {
+        relationRunningRef.current.delete(chat.id);
+        setIsUpdatingRelations(relationRunningRef.current.size > 0);
+      }
+      return 0;
+    },
+    [activePersona, notify, personas, resolveChatCast, speakerLabel, utilityReady]
+  );
+
+  /**
+   * Imported chats: walk the whole history in batches for memories and how people see you.
+   * Runs in the background; the chat can be read meanwhile.
+   */
+  const scanImportedChat = useCallback(
+    async (chatId: string, batchSize: number) => {
+      const chat = await db.chats.get(chatId);
+      const card = chat ? await db.cards.get(chat.card_id) : undefined;
+      if (!chat || !card) return;
+      const all = await db.messages.where('chat_id').equals(chatId).toArray();
+      const branch = getActiveBranchMessages(all, chat.active_children);
+      const spicyFlag = isEffectiveSpicyMode(settings, chat);
+      const size = Math.max(5, batchSize);
+      const steps = Math.ceil(branch.length / size);
+      notify({
+        type: 'info',
+        title: 'Scanning the imported chat',
+        description: `${steps} batch${steps === 1 ? '' : 'es'} of up to ${size} messages for memories and relationships. You can keep reading meanwhile.`,
+      });
+      let memories = 0;
+      let relations = 0;
+      try {
+        for (let end = Math.min(size, branch.length); ; end = Math.min(end + size, branch.length)) {
+          const prefix = branch.slice(0, end);
+          const window = { window: end - Math.floor((end - 1) / size) * size };
+          const fresh = (await db.chats.get(chatId)) ?? chat;
+          memories += await runMemoryExtractionForChat(fresh, prefix, card, spicyFlag, false, window);
+          relations += await runCharacterStateForChat(fresh, prefix, card, spicyFlag, false, window);
+          if (end >= branch.length) break;
+        }
+        notify({
+          type: 'success',
+          title: 'Imported chat scanned',
+          description: `${memories} ${memories === 1 ? 'memory' : 'memories'} saved, ${relations} relationship note${relations === 1 ? '' : 's'} updated.`,
+        });
+      } catch (err) {
+        notify({
+          type: 'error',
+          title: 'Scan of the imported chat stopped',
+          description: `${(err instanceof Error ? err.message : String(err)).replace(/\.\s*$/, '')}. ${memories} memories were saved before that; run the memory scan from the chat tools to continue.`,
+        });
+      }
+    },
+    [notify, runCharacterStateForChat, runMemoryExtractionForChat, settings]
+  );
+
+  // Location backdrops shown behind the chat.
+  const [generatingBackgroundId, setGeneratingBackgroundId] = useState<string | null>(null);
+  const generateLocationBackground = useCallback(
+    async (location: WorldLocation, source: 'card' | 'chat', worldCard: StoryCard, chat: ChatSession, spicyFlag: boolean) => {
+      setGeneratingBackgroundId(location.id);
+      try {
+        const profile = resolveActiveImageProfile(settings, spicyFlag, chat);
+        const look = (location.visual_tags?.trim() || location.description.replace(/\s+/g, ' ').trim()).slice(0, 400);
+        const style = worldCard.visual_tags.trim() ? `, ${worldCard.visual_tags.trim().slice(0, 200)}` : '';
+        const prompt = `${location.name}: ${look}${style}. Wide establishing shot, scenery only, no people, no text, atmospheric lighting, detailed background art`;
+        const result = await generateImageWithProfile(profile, { prompt });
+        const blobId = await saveMediaBlob(result.blob);
+        if (source === 'card') {
+          const fresh = await db.cards.get(worldCard.id);
+          if (fresh) {
+            await db.cards.update(worldCard.id, {
+              locations: (fresh.locations ?? []).map((l) => (l.id === location.id ? { ...l, background_blob_id: blobId } : l)),
+            });
+          }
+        } else {
+          const fresh = await db.chats.get(chat.id);
+          if (fresh) {
+            await db.chats.update(chat.id, {
+              chat_locations: (fresh.chat_locations ?? []).map((l) =>
+                l.id === location.id ? { ...l, background_blob_id: blobId } : l
+              ),
+            });
+          }
+        }
+      } catch (err) {
+        notify({
+          type: 'error',
+          title: `Backdrop for ${location.name} failed`,
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setGeneratingBackgroundId(null);
+      }
+    },
+    [notify, settings]
+  );
+
+  /** Run the automatic memory scan / summary if their message intervals have elapsed. */
+  const runAutoMaintenance = useCallback(
+    (chat: ChatSession, branch: ChatMessage[], card: StoryCard, spicyFlag: boolean) => {
+      const len = branch.length;
+      // A counter larger than the branch means the user switched branches; restart the count.
+      const memBase = chat.last_memory_msg_count > len ? 0 : chat.last_memory_msg_count;
+      const sumBase = chat.last_summary_msg_count > len ? 0 : chat.last_summary_msg_count;
+      if (chat.memory_interval > 0 && len - memBase >= chat.memory_interval) {
+        void runMemoryExtractionForChat(chat, branch, card, spicyFlag, false);
+        void runCharacterStateForChat(chat, branch, card, spicyFlag, false);
+      }
+      if (chat.summary_interval > 0 && len - sumBase >= chat.summary_interval) {
+        void runRollingSummaryForChat(chat, branch, card, spicyFlag, false);
+      }
+    },
+    [runMemoryExtractionForChat, runRollingSummaryForChat, runCharacterStateForChat]
+  );
+
+  /** Move NPCs in or out of the scene after a world reply. Returns the updated chat. */
+  const applyScenePresence = async (
+    worldCard: StoryCard,
+    chat: ChatSession,
+    branch: ChatMessage[]
+  ): Promise<ChatSession> => {
+    const fresh = (await db.cards.get(worldCard.id)) ?? worldCard;
+    const changes = computeScenePresence(getChatRoster(fresh, chat), branch);
+    if (changes.length === 0) return chat;
+    const overrides = { ...(chat.npc_scene_overrides ?? {}) };
+    const chatChanges = new Map<string, boolean>();
+    for (const c of changes) {
+      if (c.source === 'card') overrides[c.id] = c.active;
+      else chatChanges.set(c.id, c.active);
+    }
+    const patch: Partial<ChatSession> = {
+      npc_scene_overrides: overrides,
+      chat_npcs: (chat.chat_npcs ?? []).map((n) =>
+        chatChanges.has(n.id) ? { ...n, active_in_scene: chatChanges.get(n.id)! } : n
+      ),
+    };
+    await db.chats.update(chat.id, patch);
+    return { ...chat, ...patch };
+  };
+
+  // Core assistant streaming pipeline (used for both Send and Regenerate)
+  const streamAssistantTurn = async (
+    chat: ChatSession,
+    primaryCard: StoryCard,
+    historyBranch: ChatMessage[],
+    parentMessageId: string | null,
+    opts: { respondAs?: string; regenReason?: string; continueScene?: boolean; direction?: string } = {}
+  ) => {
+    const { scene: card, group: groupCards, all: castCards } = resolveChatCast(primaryCard, chat);
+    const spicyFlag = isEffectiveSpicyMode(settings, chat);
+    const { provider, sampling, spicyAppendix: appendix } = resolveActiveTextProvider(
+      settings,
+      spicyFlag,
+      chat
+    );
+
+    const isLocal =
+      provider.base_url.includes('127.0.0.1') || provider.base_url.includes('localhost');
+    if (!provider.api_key.trim() && !isLocal) {
+      notify({
+        type: 'error',
+        title: spicyFlag ? 'Spicy Text API Key Missing' : 'Text Provider API Key Missing',
+        description:
+          'Open Settings and paste your BYOK API key (or switch to Custom for local Ollama / LM Studio).',
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const assistantMsgId = `msg-${crypto.randomUUID().slice(0, 10)}`;
+    const assistantMsg: ChatMessage = {
+      id: assistantMsgId,
+      chat_id: chat.id,
+      parent_id: parentMessageId,
+      role: 'assistant',
+      content: '',
+      created_at: now,
+      updated_at: now,
+      model_used: provider.model,
+      regen_note: opts.regenReason?.trim() || undefined,
+      respond_as: opts.respondAs || undefined,
+      director_note: opts.direction?.trim() || undefined,
+    };
+
+    const nextActiveChildren = {
+      ...chat.active_children,
+      [parentMessageId ?? ROOT_PARENT_KEY]: assistantMsgId,
+    };
+
+    await db.messages.put(assistantMsg);
+    await db.chats.update(chat.id, {
+      active_children: nextActiveChildren,
+      active_leaf_id: assistantMsgId,
+      updated_at: now,
+    });
+
+    const memories = await db.memories.where('chat_id').equals(chat.id).toArray();
+    const freshBooks = await db.lorebooks.toArray();
+    const assembled = assemblePromptMessages({
+      card,
+      chat,
+      branchMessages: historyBranch,
+      memories,
+      persona: activePersona,
+      contextBudget: sampling.context_budget,
+      maxTokens: sampling.max_tokens,
+      spicyAppendix: spicyFlag ? appendix : '',
+      advanced: settings.advanced,
+      extraLore: collectExtraLore(castCards, chat, freshBooks),
+      allowSceneImages: settings.advanced.ai_scene_visualization,
+      groupCards,
+      respondAs: opts.respondAs,
+      regenReason: opts.regenReason,
+      continueScene: opts.continueScene,
+      direction: opts.direction,
+    });
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setIsStreaming(true);
+    setStreamingMessageId(assistantMsgId);
+
+    let lastPersist = 0;
+    let finalRaw = '';
+    let reasoning = '';
+    recordSentPrompt({
+      messageId: assistantMsgId,
+      model: provider.model,
+      host: (() => { try { return new URL(provider.base_url).host; } catch { return provider.base_url; } })(),
+      sentAt: Date.now(),
+      params: { ...sampling },
+      messages: assembled.messages,
+    });
+
+    try {
+      finalRaw = await streamChatCompletion({
+        baseUrl: provider.base_url,
+        apiKey: provider.api_key,
+        model: provider.model,
+        messages: assembled.messages,
+        sampling,
+        signal: controller.signal,
+        onToken: (_delta, fullText) => {
+          finalRaw = fullText;
+          const t = Date.now();
+          if (t - lastPersist > 70) {
+            lastPersist = t;
+            db.messages.update(assistantMsgId, { content: fullText, updated_at: t });
+          }
+        },
+        onReasoning: (full) => {
+          reasoning = full;
+          const t = Date.now();
+          if (t - lastPersist > 70) {
+            lastPersist = t;
+            db.messages.update(assistantMsgId, { reasoning: full, updated_at: t });
+          }
+        },
+      });
+
+      // The app's formatting rules apply (no card takeover): a reply wrapped in asterisks
+      // throughout is narration in the wrong style, not one long thought.
+      const appFormatting =
+        !(card.custom_prompts && (card.type === 'world' || groupCards.length === 0)) &&
+        Boolean(settings.advanced.formatting_rules.trim()) &&
+        (card.message_style ?? 'prose') === 'prose';
+      const houseStyleFix = (text: string) => (appFormatting ? unwrapAsteriskNarration(text) : text);
+      const { cleanContent, spawnedNpcs, spawnedLocations, sceneImagePrompt, threadsOpened, threadsResolved, movedTo } =
+        parseStructuredTags(finalRaw);
+      const spawnedNames: string[] = [];
+      const spawnedLocationNames: string[] = [];
+      let freshChat = (await db.chats.get(chat.id)) ?? chat;
+
+      // World Mode: AI-introduced NPCs and locations belong to this chat, never to the card.
+      if (card.type === 'world' && (spawnedNpcs.length > 0 || spawnedLocations.length > 0)) {
+        const freshCard = (await db.cards.get(card.id)) ?? card;
+        const roster = getChatRoster(freshCard, freshChat);
+        const newNpcEntries: WorldNpc[] = [];
+        // Known NPCs the model announced again (often card NPCs on first appearance): bring them on stage.
+        const sceneOverrides: Record<string, boolean> = { ...(freshChat.npc_scene_overrides ?? {}) };
+        const reactivatedChatNpcIds = new Set<string>();
+        for (const spawned of spawnedNpcs) {
+          const known = findKnownNpc(spawned.name, [
+            ...roster,
+            ...newNpcEntries.map((npc) => ({ npc, source: 'chat' as const, active: true })),
+          ]);
+          if (known) {
+            if (!known.active) {
+              if (known.source === 'card') sceneOverrides[known.npc.id] = true;
+              else reactivatedChatNpcIds.add(known.npc.id);
+            }
+            continue;
+          }
+          newNpcEntries.push({
+            id: `npc-${crypto.randomUUID().slice(0, 8)}`,
+            name: spawned.name,
+            short_description: spawned.desc,
+            visual_tags: spawned.visual,
+            active_in_scene: true,
+            created_at: Date.now(),
+          });
+          spawnedNames.push(spawned.name);
+        }
+
+        const knownLocNames = new Set(
+          [...(freshCard.locations ?? []), ...(freshChat.chat_locations ?? [])].map((l) =>
+            l.name.trim().toLowerCase()
+          )
+        );
+        const newLocations: WorldLocation[] = [];
+        for (const loc of spawnedLocations) {
+          const key = loc.name.trim().toLowerCase();
+          if (knownLocNames.has(key)) continue;
+          knownLocNames.add(key);
+          newLocations.push({
+            id: `loc-${crypto.randomUUID().slice(0, 8)}`,
+            name: loc.name,
+            description: loc.desc,
+            created_at: Date.now(),
+          });
+          spawnedLocationNames.push(loc.name);
+        }
+
+        const overridesChanged =
+          JSON.stringify(sceneOverrides) !== JSON.stringify(freshChat.npc_scene_overrides ?? {});
+        if (newNpcEntries.length > 0 || newLocations.length > 0 || overridesChanged || reactivatedChatNpcIds.size > 0) {
+          const patch: Partial<ChatSession> = {
+            chat_npcs: [
+              ...(freshChat.chat_npcs ?? []).map((n) =>
+                reactivatedChatNpcIds.has(n.id) ? { ...n, active_in_scene: true } : n
+              ),
+              ...newNpcEntries,
+            ],
+            chat_locations: [...(freshChat.chat_locations ?? []), ...newLocations],
+            npc_scene_overrides: sceneOverrides,
+          };
+          if (newLocations.length > 0) {
+            patch.current_location_id = newLocations[newLocations.length - 1].id;
+          }
+          await db.chats.update(chat.id, patch);
+          freshChat = { ...freshChat, ...patch };
+
+          if (newNpcEntries.length > 0) {
+            notify({
+              type: 'success',
+              title: `New NPC${newNpcEntries.length > 1 ? 's' : ''} joined this chat`,
+              description: newNpcEntries.map((n) => n.name).join(', '),
+            });
+            if (settings.auto_portrait_on_npc_spawn) {
+              for (const npc of newNpcEntries) {
+                void generatePortraitForNpc({ source: 'chat', chatId: chat.id }, npc, spicyFlag, freshChat, freshCard);
+              }
+            }
+          }
+          if (newLocations.length > 0) {
+            notify({
+              type: 'info',
+              // No names here: they would spoil the story. The message's "Story notes" has them.
+              title: newLocations.length > 1 ? 'New places discovered' : 'New place discovered',
+            });
+          }
+        }
+      }
+
+      const finalizedMsg: ChatMessage = {
+        ...assistantMsg,
+        content: houseStyleFix(cleanContent) || '(Empty response)',
+        reasoning: reasoning.trim() || undefined,
+        spawned_npc_names: spawnedNames.length > 0 ? spawnedNames : undefined,
+        spawned_location_names: spawnedLocationNames.length > 0 ? spawnedLocationNames : undefined,
+        updated_at: Date.now(),
+      };
+      await db.messages.put(finalizedMsg);
+
+      // Banned words/phrases: rewrite only the offending sentences (or just mark them), in the background.
+      const bannedEntries = parseBannedList(settings.advanced.banned_phrases);
+      if (bannedEntries.length > 0 && findBannedHits(finalizedMsg.content, bannedEntries).length > 0) {
+        void (async () => {
+          const original = finalizedMsg.content;
+          const mode = settings.advanced.banned_mode ?? 'fix';
+          let remaining: string[] = [];
+          try {
+            const { utility, ok } = utilityReady(spicyFlag, chat);
+            const model = ok
+              ? utility
+              : { baseUrl: provider.base_url, apiKey: provider.api_key, model: provider.model };
+            const result = await enforceBannedPhrases({
+              text: original,
+              entries: bannedEntries,
+              mode,
+              complete: (messages) =>
+                completeText({ ...model, messages, temperature: 0.4, maxTokens: 2000 }),
+            });
+            remaining = result.remaining;
+            const current = await db.messages.get(finalizedMsg.id);
+            // The user may have edited, swiped or deleted the reply meanwhile: leave it alone then.
+            if (!current || current.content !== original) return;
+            await db.messages.update(finalizedMsg.id, {
+              content: result.text,
+              banned_hits: remaining.length > 0 ? remaining : undefined,
+              updated_at: Date.now(),
+            });
+            if (result.fixed > 0) {
+              notify({
+                type: remaining.length > 0 ? 'warning' : 'info',
+                title: remaining.length > 0 ? 'Some banned phrases are left' : 'Banned phrases rewritten',
+                description: `${result.fixed} sentence${result.fixed > 1 ? 's' : ''} changed.`,
+              });
+            }
+          } catch (err) {
+            const current = await db.messages.get(finalizedMsg.id);
+            if (current && current.content === original) {
+              const hits = [...new Set(findBannedHits(original, bannedEntries).map((h) => h.match.toLowerCase()))];
+              await db.messages.update(finalizedMsg.id, { banned_hits: hits });
+            }
+            notify({
+              type: 'warning',
+              title: 'Could not rewrite banned phrases',
+              description: err instanceof Error ? err.message : String(err),
+            });
+          }
+        })();
+      }
+
+      const newBranch = [...historyBranch, finalizedMsg];
+
+      // Story threads: plot hooks the reply opened, advanced or settled.
+      if (threadsOpened.length > 0 || threadsResolved.length > 0) {
+        const before = freshChat.threads ?? [];
+        const threads = applyThreadTags(before, threadsOpened, threadsResolved, newBranch.length, Date.now(), () =>
+          `thr-${crypto.randomUUID().slice(0, 8)}`
+        );
+        await db.chats.update(chat.id, { threads });
+        freshChat = { ...freshChat, threads };
+        const added = threads.filter((t) => !before.some((b) => b.id === t.id));
+        const settled = threads.filter(
+          (t) => t.status === 'resolved' && before.some((b) => b.id === t.id && b.status !== 'resolved')
+        );
+        if (added.length > 0) notify({ type: 'info', title: added.length > 1 ? 'New story threads' : 'New story thread' });
+        if (settled.length > 0) notify({ type: 'success', title: settled.length > 1 ? 'Story threads resolved' : 'Story thread resolved' });
+        if (added.length > 0 || settled.length > 0) {
+          await db.messages.update(finalizedMsg.id, {
+            threads_opened: added.length > 0 ? added.map((t) => t.title) : undefined,
+            threads_resolved: settled.length > 0 ? settled.map((t) => t.title) : undefined,
+          });
+        }
+      }
+
+      // Worlds: the scene moved to a known place.
+      if (card.type === 'world' && movedTo) {
+        const freshCard = (await db.cards.get(card.id)) ?? card;
+        const target = getChatLocations(freshCard, freshChat).find(
+          (l) => l.location.name.trim().toLowerCase() === movedTo.trim().toLowerCase()
+        );
+        if (target && target.location.id !== freshChat.current_location_id) {
+          await db.chats.update(chat.id, { current_location_id: target.location.id });
+          await db.messages.update(finalizedMsg.id, { moved_to: target.location.name });
+          freshChat = { ...freshChat, current_location_id: target.location.id };
+        }
+      }
+
+      // Backdrop for the place the scene is in, generated once when auto backgrounds are on.
+      if (card.type === 'world' && freshChat.auto_backgrounds && freshChat.current_location_id) {
+        const freshCard = (await db.cards.get(card.id)) ?? card;
+        const here = getChatLocations(freshCard, freshChat).find((l) => l.location.id === freshChat.current_location_id);
+        if (here && !here.location.background_blob_id) {
+          void generateLocationBackground(here.location, here.source, freshCard, freshChat, spicyFlag);
+        }
+      }
+
+      // World chats: keep track of who is actually in the scene, so people elsewhere stay there.
+      if (card.type === 'world') {
+        freshChat = await applyScenePresence(card, freshChat, newBranch);
+      }
+
+      runAutoMaintenance(freshChat, newBranch, card, spicyFlag);
+
+      // Scene images: fixed cadence (per chat) and/or AI-directed (opt-in in Advanced settings).
+      let visualized = false;
+      if (freshChat.auto_visualize_every > 0) {
+        const assistantCount = newBranch.filter((m) => m.role === 'assistant').length;
+        if (assistantCount > 0 && assistantCount % freshChat.auto_visualize_every === 0) {
+          visualized = true;
+          void visualizeMessage(finalizedMsg, undefined, newBranch, card, spicyFlag, freshChat);
+        }
+      }
+      if (!visualized && sceneImagePrompt && settings.advanced.ai_scene_visualization) {
+        let repliesSinceImage = 0;
+        for (let i = historyBranch.length - 1; i >= 0; i -= 1) {
+          if (historyBranch[i].scene_image) break;
+          if (historyBranch[i].role === 'assistant') repliesSinceImage += 1;
+        }
+        const hasEarlierImage = historyBranch.some((m) => m.scene_image);
+        if (!hasEarlierImage || repliesSinceImage >= settings.advanced.ai_scene_min_gap) {
+          void visualizeMessage(finalizedMsg, sceneImagePrompt, newBranch, card, spicyFlag, freshChat);
+        }
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (finalRaw.trim()) {
+          await db.messages.update(assistantMsgId, {
+            content: parseStructuredTags(finalRaw).cleanContent,
+            reasoning: reasoning.trim() || undefined,
+            updated_at: Date.now(),
+          });
+        } else {
+          await db.messages.delete(assistantMsgId);
+        }
+        notify({ type: 'info', title: 'Generation stopped' });
+      } else {
+        await db.messages.delete(assistantMsgId);
+        notify({
+          type: 'error',
+          title: 'Response generation failed',
+          description: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      abortControllerRef.current = null;
+      setIsStreaming(false);
+      setStreamingMessageId(null);
+    }
+  };
+
+  const handleSendMessage = async (text: string, respondAs?: string, direction = false) => {
+    if (!activeCard || !activeChat) return;
+    const now = Date.now();
+    const lastMsg = branchMessages[branchMessages.length - 1] ?? null;
+    const parentId = lastMsg ? lastMsg.id : null;
+
+    // Director mode: the text steers the next reply and is never part of the story.
+    if (direction && text.trim()) {
+      if (isStreaming) return;
+      await streamAssistantTurn(activeChat, activeCard, branchMessages, parentId, {
+        respondAs,
+        continueScene: true,
+        direction: text.trim(),
+      });
+      return;
+    }
+
+    // Empty send: no message from you, the story just moves on (in group chats, optionally
+    // led by the chosen speaker).
+    if (!text.trim()) {
+      if (isStreaming) return;
+      await streamAssistantTurn(activeChat, activeCard, branchMessages, parentId, {
+        respondAs,
+        continueScene: true,
+      });
+      return;
+    }
+
+    const userMsg: ChatMessage = {
+      id: `msg-${crypto.randomUUID().slice(0, 10)}`,
+      chat_id: activeChat.id,
+      parent_id: parentId,
+      role: 'user',
+      content: text,
+      persona_id: activePersona.id,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const nextActiveChildren = {
+      ...activeChat.active_children,
+      [parentId ?? ROOT_PARENT_KEY]: userMsg.id,
+    };
+
+    const updatedChat: ChatSession = {
+      ...activeChat,
+      active_children: nextActiveChildren,
+      active_leaf_id: userMsg.id,
+      updated_at: now,
+    };
+
+    await db.messages.put(userMsg);
+    await db.chats.put(updatedChat);
+
+    await streamAssistantTurn(updatedChat, activeCard, [...branchMessages, userMsg], userMsg.id, {
+      respondAs,
+    });
+  };
+
+  const handleRegenerateMessage = async (message: ChatMessage, reason?: string) => {
+    if (!activeCard || !activeChat || isStreaming) return;
+    const msgIdx = branchMessages.findIndex((m) => m.id === message.id);
+    const historyBefore = msgIdx > 0 ? branchMessages.slice(0, msgIdx) : [];
+    await streamAssistantTurn(activeChat, activeCard, historyBefore, message.parent_id, {
+      regenReason: reason,
+      respondAs: message.respond_as,
+      direction: message.director_note,
+      // A reply that followed an empty send (no user message before it) keeps that framing.
+      continueScene: historyBefore.length > 0 && historyBefore[historyBefore.length - 1].role !== 'user',
+    });
+  };
+
+  /** Write a new reply to one of your own messages; earlier replies stay as swipeable branches. */
+  const handleResendMessage = async (message: ChatMessage) => {
+    if (!activeCard || !activeChat || isStreaming || message.role !== 'user') return;
+    const msgIdx = branchMessages.findIndex((m) => m.id === message.id);
+    if (msgIdx < 0) return;
+    const history = [...branchMessages.slice(0, msgIdx), message];
+    const chat = (await db.chats.get(activeChat.id)) ?? activeChat;
+    await streamAssistantTurn(chat, activeCard, history, message.id);
+  };
+
+  /** Provider, prompt and spicy flag for an extra generation on the active chat (continue, impersonate). */
+  const prepareChatGeneration = async (history: ChatMessage[]) => {
+    if (!activeCard || !activeChat) return null;
+    const { scene: card, group: groupCards, all: castCards } = resolveChatCast(activeCard, activeChat);
+    const spicyFlag = isEffectiveSpicyMode(settings, activeChat);
+    const { provider, sampling, spicyAppendix } = resolveActiveTextProvider(settings, spicyFlag, activeChat);
+    const isLocal = provider.base_url.includes('127.0.0.1') || provider.base_url.includes('localhost');
+    if (!provider.api_key.trim() && !isLocal) {
+      notify({
+        type: 'error',
+        title: spicyFlag ? 'Spicy Text API Key Missing' : 'Text Provider API Key Missing',
+        description: 'Open Settings and paste your BYOK API key (or switch to Custom for local Ollama / LM Studio).',
+      });
+      return null;
+    }
+    const memories = await db.memories.where('chat_id').equals(activeChat.id).toArray();
+    const freshBooks = await db.lorebooks.toArray();
+    const assembled = assemblePromptMessages({
+      card,
+      chat: activeChat,
+      branchMessages: history,
+      memories,
+      persona: activePersona,
+      contextBudget: sampling.context_budget,
+      maxTokens: sampling.max_tokens,
+      spicyAppendix: spicyFlag ? spicyAppendix : '',
+      advanced: settings.advanced,
+      extraLore: collectExtraLore(castCards, activeChat, freshBooks),
+      allowSceneImages: false,
+      groupCards,
+    });
+    return { provider, sampling, messages: assembled.messages };
+  };
+
+  /** Continue a reply that stopped early: the model writes on from where it ends, appended to it. */
+  const handleContinueMessage = async (message: ChatMessage) => {
+    if (!activeChat || isStreaming || message.role !== 'assistant') return;
+    const idx = branchMessages.findIndex((m) => m.id === message.id);
+    if (idx < 0) return;
+    const original = message.content;
+    const prep = await prepareChatGeneration(branchMessages.slice(0, idx + 1));
+    if (!prep) return;
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setIsStreaming(true);
+    setStreamingMessageId(message.id);
+    let added = '';
+    let lastPersist = 0;
+    try {
+      added = await streamChatCompletion({
+        baseUrl: prep.provider.base_url,
+        apiKey: prep.provider.api_key,
+        model: prep.provider.model,
+        messages: [...prep.messages, { role: 'system', content: CONTINUE_REPLY_INSTRUCTION }],
+        sampling: prep.sampling,
+        signal: controller.signal,
+        onToken: (_delta, fullText) => {
+          added = fullText;
+          const t = Date.now();
+          if (t - lastPersist > 70) {
+            lastPersist = t;
+            db.messages.update(message.id, { content: joinContinuation(original, fullText), updated_at: t });
+          }
+        },
+      });
+    } catch (err) {
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        await db.messages.update(message.id, { content: original, updated_at: Date.now() });
+        notify({
+          type: 'error',
+          title: 'Continue failed',
+          description: err instanceof Error ? err.message : String(err),
+        });
+        added = '';
+      }
+    } finally {
+      if (added.trim()) {
+        await db.messages.update(message.id, {
+          content: parseStructuredTags(joinContinuation(original, added)).cleanContent,
+          updated_at: Date.now(),
+        });
+      }
+      abortControllerRef.current = null;
+      setIsStreaming(false);
+      setStreamingMessageId(null);
+    }
+  };
+
+  /** Let the model draft your next message; it lands in the input box for you to edit and send. */
+  const handleImpersonate = async (draft: string, onText: (text: string) => void) => {
+    if (!activeChat || isStreaming) return;
+    const prep = await prepareChatGeneration(branchMessages);
+    if (!prep) return;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setIsStreaming(true);
+    let text = '';
+    try {
+      text = await streamChatCompletion({
+        baseUrl: prep.provider.base_url,
+        apiKey: prep.provider.api_key,
+        model: prep.provider.model,
+        messages: [
+          ...prep.messages,
+          { role: 'system', content: impersonateInstruction(activePersona.name, activePersona.bio, draft) },
+        ],
+        sampling: prep.sampling,
+        signal: controller.signal,
+        onToken: (_delta, fullText) => {
+          text = fullText;
+          onText(cleanImpersonation(fullText, activePersona.name));
+        },
+      });
+      onText(cleanImpersonation(text, activePersona.name));
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        if (text.trim()) onText(cleanImpersonation(text, activePersona.name));
+      } else {
+        onText(draft);
+        notify({
+          type: 'error',
+          title: 'Impersonate failed',
+          description: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      abortControllerRef.current = null;
+      setIsStreaming(false);
+    }
+  };
+
+  const handleSwipeMessage = async (message: ChatMessage, direction: -1 | 1) => {
+    if (!activeChat) return;
+    const { siblings, index } = getSiblingsForMessage(allChatMessages, message);
+    const target = siblings[index + direction];
+    if (!target) return;
+    const nextActiveChildren = {
+      ...activeChat.active_children,
+      [message.parent_id ?? ROOT_PARENT_KEY]: target.id,
+    };
+    // Swiping to another opening of a world chat that hasn't started: reset who is on stage.
+    const notStarted = allChatMessages.every((m) => m.parent_id === null);
+    const openingNpcs = sceneCard?.type === 'world' ? sceneCard.npcs : [];
+    await db.chats.update(activeChat.id, {
+      active_children: nextActiveChildren,
+      updated_at: Date.now(),
+      ...(message.parent_id === null && notStarted && openingNpcs.length > 0
+        ? { npc_scene_overrides: openingScenePresence(openingNpcs, target.content) }
+        : {}),
+    });
+  };
+
+  const handleEditMessage = async (messageId: string, newContent: string) => {
+    const prev = await db.messages.get(messageId);
+    const bannedEntries = parseBannedList(settings.advanced.banned_phrases);
+    const stillBanned = prev?.banned_hits
+      ? [...new Set(findBannedHits(newContent, bannedEntries).map((h) => h.match.toLowerCase()))]
+      : [];
+    await db.messages.update(messageId, {
+      content: newContent,
+      updated_at: Date.now(),
+      ...(prev?.banned_hits ? { banned_hits: stillBanned.length > 0 ? stillBanned : undefined } : {}),
+    });
+    notify({ type: 'success', title: 'Message updated' });
+  };
+
+  const handleForkFromMessage = async (messageId: string) => {
+    if (!activeChat) return;
+    const newChatId = `chat-${crypto.randomUUID().slice(0, 10)}`;
+    const now = Date.now();
+    const { clonedMessages, activeChildren, activeLeafId } = buildForkedChatMessages(
+      branchMessages,
+      messageId,
+      newChatId
+    );
+
+    const forkedChat: ChatSession = {
+      ...activeChat,
+      id: newChatId,
+      title: `${activeChat.title} (Fork)`,
+      active_children: activeChildren,
+      active_leaf_id: activeLeafId,
+      forked_from_chat_id: activeChat.id,
+      created_at: now,
+      updated_at: now,
+    };
+
+    const existingMems = await db.memories.where('chat_id').equals(activeChat.id).toArray();
+    const clonedMems = existingMems.map((m) => ({
+      ...m,
+      id: `mem-${crypto.randomUUID().slice(0, 10)}`,
+      chat_id: newChatId,
+    }));
+
+    await db.transaction('rw', [db.chats, db.messages, db.memories], async () => {
+      await db.chats.put(forkedChat);
+      if (clonedMessages.length > 0) await db.messages.bulkPut(clonedMessages);
+      if (clonedMems.length > 0) await db.memories.bulkPut(clonedMems);
+    });
+
+    setActiveChatId(newChatId);
+    notify({
+      type: 'success',
+      title: 'Forked conversation',
+      description: `Created "${forkedChat.title}" with ${clonedMessages.length} ${
+        clonedMessages.length === 1 ? 'message' : 'messages'
+      }.`,
+    });
+  };
+
+  const handleDeleteMessage = async (message: ChatMessage) => {
+    if (!activeChat) return;
+    const ok = await confirm({
+      title: 'Delete this message?',
+      description:
+        'Deleting this message will also remove any replies branching directly beneath it.',
+      confirmLabel: 'Delete Message',
+      destructive: true,
+    });
+    if (!ok) return;
+
+    // Collect message and all descendant IDs
+    const toDelete = new Set<string>([message.id]);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const m of allChatMessages) {
+        if (m.parent_id && toDelete.has(m.parent_id) && !toDelete.has(m.id)) {
+          toDelete.add(m.id);
+          added = true;
+        }
+      }
+    }
+
+    await db.messages.bulkDelete(Array.from(toDelete));
+    notify({ type: 'info', title: 'Message removed' });
+  };
+
+  const handleSaveSceneImage = async (message: ChatMessage) => {
+    if (!message.scene_image) return;
+    const rec = await db.mediaBlobs.get(message.scene_image.blob_id);
+    if (!rec?.blob) {
+      notify({ type: 'error', title: 'Image blob not found in local storage' });
+      return;
+    }
+    const ext = rec.mime_type.includes('jpeg') ? 'jpg' : 'png';
+    await saveBlobFile(rec.blob, `scene_${sanitizeFilename(activeCard?.name ?? 'story')}.${ext}`);
+  };
+
+  const handleRemoveSceneImage = async (messageId: string) => {
+    await db.messages.update(messageId, { scene_image: undefined, updated_at: Date.now() });
+  };
+
+  const handleToggleSpicyQuick = async () => {
+    if (!activeChat) {
+      await db.settings.put({ ...settings, global_spicy_mode: !settings.global_spicy_mode });
+      return;
+    }
+    const nextOverride = effectiveSpicy ? 'off' : 'on';
+    await db.chats.update(activeChat.id, { spicy_override: nextOverride });
+    notify({
+      type: 'info',
+      title: nextOverride === 'on' ? 'Spicy Mode enabled for this chat' : 'Switched to SFW Mode',
+      description:
+        nextOverride === 'on'
+          ? 'Routing text & scene imagery through your Spicy profiles.'
+          : 'Using your standard SFW text & image profiles.',
+    });
+  };
+
+  const handleExportCard = async (format: 'v2_png' | 'v3_png' | 'v3_json') => {
+    if (!activeCard) return;
+    try {
+      if (format === 'v2_png') await exportCardAsPng(activeCard, 'v2');
+      else if (format === 'v3_png') await exportCardAsPng(activeCard, 'v3');
+      else await exportCardAsJson(activeCard, 'v3');
+      notify({
+        type: 'success',
+        title: `Exported "${activeCard.name}" (${format.toUpperCase().replace('_', ' ')})`,
+      });
+    } catch (err) {
+      notify({
+        type: 'error',
+        title: 'Card export failed',
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleExportMarkdown = async () => {
+    if (!activeCard || !activeChat) return;
+    const md = exportChatToMarkdown(activeCard, activeChat, activePersona, branchMessages);
+    await saveTextFile(md, `${sanitizeFilename(activeChat.title)}.md`, 'text/markdown;charset=utf-8');
+    notify({ type: 'success', title: 'Story transcript exported as Markdown' });
+  };
+
+  // --- World roster: card NPCs are prewritten; chat NPCs were met during this chat. ---
+  const handleToggleNpcActive = async (npcId: string, source: 'card' | 'chat') => {
+    if (!sceneCard || !activeChat) return;
+    if (source === 'card') {
+      const npc = sceneCard.npcs.find((n) => n.id === npcId);
+      if (!npc) return;
+      const overrides = activeChat.npc_scene_overrides ?? {};
+      const current = overrides[npcId] ?? npc.active_in_scene;
+      await db.chats.update(activeChat.id, {
+        npc_scene_overrides: { ...overrides, [npcId]: !current },
+      });
+    } else {
+      await db.chats.update(activeChat.id, {
+        chat_npcs: (activeChat.chat_npcs ?? []).map((n) =>
+          n.id === npcId ? { ...n, active_in_scene: !n.active_in_scene } : n
+        ),
+      });
+    }
+  };
+
+  const handleAddNpc = async (draft: {
+    name: string;
+    short_description: string;
+    visual_tags: string;
+  }) => {
+    if (!activeChat) return;
+    const npc: WorldNpc = {
+      id: `npc-${crypto.randomUUID().slice(0, 8)}`,
+      name: draft.name,
+      short_description: draft.short_description,
+      visual_tags: draft.visual_tags,
+      active_in_scene: true,
+      created_at: Date.now(),
+    };
+    await db.chats.update(activeChat.id, {
+      chat_npcs: [...(activeChat.chat_npcs ?? []), npc],
+    });
+    notify({ type: 'success', title: `Added "${npc.name}" to this chat` });
+  };
+
+  const handleDeleteNpc = async (npc: WorldNpc) => {
+    if (!activeChat) return;
+    const ok = await confirm({
+      title: `Remove "${npc.name}" from this chat?`,
+      description: 'The NPC is only removed from this chat. The world card is not changed.',
+      confirmLabel: 'Remove NPC',
+      destructive: true,
+    });
+    if (!ok) return;
+    await db.chats.update(activeChat.id, {
+      chat_npcs: (activeChat.chat_npcs ?? []).filter((n) => n.id !== npc.id),
+    });
+  };
+
+  const handlePromoteNpcToCard = async (npc: WorldNpc) => {
+    if (!sceneCard || !activeChat) return;
+    const ok = await confirm({
+      title: `Add "${npc.name}" to the world card?`,
+      description:
+        'The NPC becomes a prewritten NPC on the card: it will appear in every chat and be included when the card is exported.',
+      confirmLabel: 'Add to Card',
+    });
+    if (!ok) return;
+    await db.transaction('rw', [db.cards, db.chats], async () => {
+      await db.cards.update(sceneCard.id, {
+        npcs: [...sceneCard.npcs, { ...npc }],
+        updated_at: Date.now(),
+      });
+      await db.chats.update(activeChat.id, {
+        chat_npcs: (activeChat.chat_npcs ?? []).filter((n) => n.id !== npc.id),
+      });
+    });
+    notify({ type: 'success', title: `"${npc.name}" is now part of ${sceneCard.name}` });
+  };
+
+  const handleAddLocation = async (draft: { name: string; description: string }) => {
+    if (!activeChat) return;
+    const loc: WorldLocation = {
+      id: `loc-${crypto.randomUUID().slice(0, 8)}`,
+      name: draft.name,
+      description: draft.description,
+      created_at: Date.now(),
+    };
+    await db.chats.update(activeChat.id, {
+      chat_locations: [...(activeChat.chat_locations ?? []), loc],
+    });
+  };
+
+  const handleDeleteLocation = async (loc: WorldLocation) => {
+    if (!activeChat) return;
+    await db.chats.update(activeChat.id, {
+      chat_locations: (activeChat.chat_locations ?? []).filter((l) => l.id !== loc.id),
+      current_location_id:
+        activeChat.current_location_id === loc.id ? undefined : activeChat.current_location_id,
+    });
+  };
+
+  const handlePromoteLocationToCard = async (loc: WorldLocation) => {
+    if (!sceneCard || !activeChat) return;
+    await db.transaction('rw', [db.cards, db.chats], async () => {
+      await db.cards.update(sceneCard.id, {
+        locations: [...(sceneCard.locations ?? []), { ...loc }],
+        updated_at: Date.now(),
+      });
+      await db.chats.update(activeChat.id, {
+        chat_locations: (activeChat.chat_locations ?? []).filter((l) => l.id !== loc.id),
+      });
+    });
+    notify({ type: 'success', title: `"${loc.name}" added to ${sceneCard.name}` });
+  };
+
+  const handleAddMemory = async (content: string, keywords: string[], pinned: boolean) => {
+    if (!activeChat) return;
+    const now = Date.now();
+    await db.memories.put({
+      id: `mem-${crypto.randomUUID().slice(0, 10)}`,
+      chat_id: activeChat.id,
+      content,
+      keywords,
+      pinned,
+      source: 'manual',
+      created_at: now,
+      updated_at: now,
+    });
+    notify({ type: 'success', title: 'Memory saved' });
+  };
+
+  const sidebarNode = (
+    <LibrarySidebar
+      cards={cards}
+      chats={chats}
+      activeCardId={activeCardId}
+      activeChatId={activeChatId}
+      onSelectCard={handleSelectCard}
+      onSelectChat={(id) => setActiveChatId(id)}
+      onNewChat={handleNewChat}
+      onDeleteChat={handleDeleteChat}
+      onDeleteCard={handleDeleteCardFromLibrary}
+      onCreateCard={(initialType) =>
+        setCardEditorState({ open: true, card: null, initialType })
+      }
+      onImportCard={handleImportCard}
+      onImportChat={() => setChatImportOpen(true)}
+      onOpenLorebooks={() => setLorebookManagerOpen(true)}
+      onOpenCardex={() => setCardexOpen(true)}
+      onCloseMobile={() => setLeftDrawerOpen(false)}
+    />
+  );
+
+  const inspectorNode = (
+    <RightInspector
+      activeTab={inspectorTab}
+      onChangeTab={setInspectorTab}
+      card={activeCard}
+      sceneCard={sceneCard}
+      allCards={cards}
+      chat={activeChat}
+      lorebooks={lorebooks}
+      memories={chatMemories}
+      branchLength={branchMessages.length}
+      matchedMemoryIds={assembledPreview.matchedMemoryIds}
+      matchedLoreIds={assembledPreview.matchedLoreIds}
+      effectiveSpicy={effectiveSpicy}
+      isExtractingMemory={isExtractingMemory}
+      isUpdatingSummary={isUpdatingSummary}
+      generatingNpcId={generatingNpcId}
+      onEditCard={() =>
+        activeCard &&
+        setCardEditorState({ open: true, card: activeCard, initialType: activeCard.type })
+      }
+      onExportCard={handleExportCard}
+      onToggleNpcActive={handleToggleNpcActive}
+      onAddNpc={handleAddNpc}
+      onDeleteNpc={handleDeleteNpc}
+      onPromoteNpc={handlePromoteNpcToCard}
+      onGenerateNpcPortrait={(npc, source) => {
+        if (!sceneCard || !activeChat) return;
+        void generatePortraitForNpc(
+          source === 'card'
+            ? { source: 'card', cardId: sceneCard.id }
+            : { source: 'chat', chatId: activeChat.id },
+          npc,
+          effectiveSpicy,
+          activeChat,
+          sceneCard
+        );
+      }}
+      onUploadNpcPortrait={(npc, source, dropped) => {
+        if (!sceneCard || !activeChat) return;
+        void uploadPortraitForNpc(
+          source === 'card' ? { source: 'card', cardId: sceneCard.id } : { source: 'chat', chatId: activeChat.id },
+          npc,
+          dropped
+        );
+      }}
+      onAddLocation={handleAddLocation}
+      onDeleteLocation={handleDeleteLocation}
+      onPromoteLocation={handlePromoteLocationToCard}
+      onOpenLorebooks={() => setLorebookManagerOpen(true)}
+      onUpdateChat={(patch) =>
+        activeChat && db.chats.update(activeChat.id, { ...patch, updated_at: Date.now() })
+      }
+      onAddMemory={handleAddMemory}
+      onUpdateMemory={(id, patch) =>
+        db.memories.update(id, { ...patch, updated_at: Date.now() })
+      }
+      onDeleteMemory={(id) => db.memories.delete(id)}
+      onRunMemoryExtractionNow={() =>
+        activeChat &&
+        activeCard &&
+        void runMemoryExtractionForChat(activeChat, branchMessages, activeCard, effectiveSpicy, true)
+      }
+      onRunSummaryNow={() =>
+        activeChat &&
+        activeCard &&
+        void runRollingSummaryForChat(activeChat, branchMessages, activeCard, effectiveSpicy, true)
+      }
+      onExportMarkdown={handleExportMarkdown}
+      persona={activePersona}
+      isUpdatingRelations={isUpdatingRelations}
+      onRunRelationsNow={() =>
+        activeChat &&
+        activeCard &&
+        void runCharacterStateForChat(activeChat, branchMessages, activeCard, effectiveSpicy, true)
+      }
+      onUpdateProgress={(text) => {
+        const target = sceneCard ?? activeCard;
+        if (!target) return;
+        void db.cards.update(target.id, {
+          persona_progress: { ...(target.persona_progress ?? {}), [activePersona.id]: text },
+        });
+      }}
+      generatingBackgroundId={generatingBackgroundId}
+      onGenerateBackground={(location, source) =>
+        sceneCard && activeChat && void generateLocationBackground(location, source, sceneCard, activeChat, effectiveSpicy)
+      }
+      onCloseMobile={() => setRightDrawerOpen(false)}
+    />
+  );
+
+  return (
+    <div className="flex h-dvh w-screen overflow-hidden bg-[#0B0B0D] text-[#ECEAE4]">
+      {/* Desktop Left Sidebar */}
+      <div className="hidden h-full w-[276px] shrink-0 lg:block">{sidebarNode}</div>
+
+      {/* Mobile Left Slide-Over Drawer */}
+      {leftDrawerOpen && (
+        <div className="fixed inset-0 z-40 flex lg:hidden">
+          <button
+            type="button"
+            aria-label="Close library backdrop"
+            onClick={() => setLeftDrawerOpen(false)}
+            className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+          />
+          <div className="relative z-10 h-full w-[290px] max-w-[85vw] shadow-2xl">
+            {sidebarNode}
+          </div>
+        </div>
+      )}
+
+      {/* Center Narrative Workspace */}
+      <ChatWorkspace
+        card={activeCard}
+        sceneCard={sceneCard}
+        groupCards={activeCast?.group ?? []}
+        chat={activeChat}
+        allChatMessages={allChatMessages}
+        branchMessages={branchMessages}
+        personas={personas}
+        activePersona={activePersona}
+        effectiveSpicy={effectiveSpicy}
+        spicyBlurImages={settings.spicy_blur_images}
+        activeModelName={activeTextProvider.model}
+        savedTextModels={settings.saved_text_models}
+        savedImageModels={settings.saved_image_models}
+        defaultImageModelLabel={(() => {
+          const base = resolveActiveImageProfile(settings, effectiveSpicy);
+          return getImageProfileModel(base) || base.backend;
+        })()}
+        onPickTextModel={(id) =>
+          activeChat && db.chats.update(activeChat.id, { text_model_id: id || undefined })
+        }
+        onPickImageModel={(id) =>
+          activeChat && db.chats.update(activeChat.id, { image_model_id: id || undefined })
+        }
+        estimatedTokens={assembledPreview.estimatedTokens}
+        contextBudget={activeSampling.context_budget}
+        matchedMemoryCount={assembledPreview.matchedMemoryIds.length}
+        prunedMessageCount={assembledPreview.prunedMessageCount}
+        isStreaming={isStreaming}
+        streamingMessageId={streamingMessageId}
+        visualizingMessageId={visualizingMessageId}
+        onSendMessage={handleSendMessage}
+        onStopStreaming={() => abortControllerRef.current?.abort()}
+        onSwipeMessage={handleSwipeMessage}
+        onEditMessage={handleEditMessage}
+        onRegenerateMessage={handleRegenerateMessage}
+        onResendMessage={handleResendMessage}
+        onContinueMessage={handleContinueMessage}
+        onImpersonate={handleImpersonate}
+        onForkFromMessage={handleForkFromMessage}
+        onDeleteMessage={handleDeleteMessage}
+        onVisualizeMessage={(msg, customPrompt) => void visualizeMessage(msg, customPrompt)}
+        onSaveSceneImage={handleSaveSceneImage}
+        onRemoveSceneImage={handleRemoveSceneImage}
+        onSwitchPersona={(personaId) => {
+          if (!activeChat) return;
+          void db.chats.update(activeChat.id, { persona_id: personaId });
+          // The card remembers this persona for its next chats.
+          const target = sceneCard ?? activeCard;
+          if (target) void db.cards.update(target.id, { preferred_persona_id: personaId });
+        }}
+        onToggleSpicyQuick={handleToggleSpicyQuick}
+        onOpenAuthorsNote={() => {
+          setInspectorTab('notes');
+          setRightDrawerOpen(true);
+        }}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenLeftDrawer={() => setLeftDrawerOpen(true)}
+        onOpenRightDrawer={() => setRightDrawerOpen(true)}
+        onRenameChat={(title) =>
+          activeChat && db.chats.update(activeChat.id, { title, updated_at: Date.now() })
+        }
+        backgroundBlobId={currentBackgroundBlobId}
+        messageStyle={(sceneCard ?? activeCard)?.message_style ?? 'prose'}
+      />
+
+      {/* Desktop Right Inspector */}
+      <div className="hidden h-full w-[328px] shrink-0 xl:block">{inspectorNode}</div>
+
+      {/* Mobile / Tablet Right Slide-Over Drawer */}
+      {rightDrawerOpen && (
+        <div className="fixed inset-0 z-40 flex justify-end xl:hidden">
+          <button
+            type="button"
+            aria-label="Close inspector backdrop"
+            onClick={() => setRightDrawerOpen(false)}
+            className="fixed inset-0 bg-black/70 backdrop-blur-xs"
+          />
+          <div className="relative z-10 h-full w-[336px] max-w-[90vw] shadow-2xl">
+            {inspectorNode}
+          </div>
+        </div>
+      )}
+
+      {/* Modals */}
+      {settingsOpen && (
+        <SettingsModal
+          settings={settings}
+          personas={personas}
+          onSaveSettings={async (next) => {
+            await db.settings.put(next);
+          }}
+          onClose={() => setSettingsOpen(false)}
+          onDatabaseRestored={() => {
+            setActiveCardId(null);
+            setActiveChatId(null);
+          }}
+        />
+      )}
+
+      {fileDragging && (
+        <div className="pointer-events-none fixed inset-2 z-[60] flex items-start justify-center rounded-2xl border-2 border-dashed border-[#D99B3E]/70 bg-[#0B0B0D]/40">
+          <div className="mt-6 rounded-lg border border-[#3A3A46] bg-[#15151B] px-4 py-2.5 text-center shadow-2xl">
+            <p className="text-sm font-semibold text-[#ECEAE4]">Drop to import</p>
+            <p className="text-[11px] text-[#9C988D]">Character cards (PNG, JSON, CHARX), chats (JSONL, TXT), lorebooks or a backup</p>
+          </div>
+        </div>
+      )}
+
+      {conflictReview && (
+        <PromptConflictReview
+          card={conflictReview.card}
+          conflicts={conflictReview.conflicts}
+          onDone={async (remove) => {
+            const { card } = conflictReview;
+            setConflictReview(null);
+            if (remove.length === 0) return;
+            const fresh = (await db.cards.get(card.id)) ?? card;
+            const cleaned = removeConflicts(fresh, remove);
+            await db.cards.put({ ...cleaned, updated_at: Date.now() });
+            notify({
+              type: 'success',
+              title: `Removed ${remove.length} conflicting instruction${remove.length > 1 ? 's' : ''}`,
+              description: `"${card.name}" now follows your Formatting Rules.`,
+            });
+          }}
+        />
+      )}
+
+      {chatImportOpen && (
+        <ChatImportModal
+          cards={cards}
+          personas={personas}
+          settings={settings}
+          initialFile={chatImportFile}
+          onClose={() => {
+            setChatImportOpen(false);
+            setChatImportFile(undefined);
+          }}
+          onImported={(chat, scanBatch) => {
+            setPendingChatId(chat.id);
+            if (scanBatch) void scanImportedChat(chat.id, scanBatch);
+          }}
+        />
+      )}
+
+      {cardexOpen && (
+        <CardexBrowserModal
+          allowNsfw={effectiveSpicy}
+          onImportFile={async (file, cover) => {
+            const { card } = await importCardFromFile(file, cover, chooseImportType);
+            void checkCardPromptConflicts(card);
+            return card.name;
+          }}
+          onClose={() => setCardexOpen(false)}
+        />
+      )}
+
+      {lorebookManagerOpen && (
+        <LorebookManagerModal
+          lorebooks={lorebooks}
+          activeCard={activeCard}
+          activeChat={activeChat}
+          settings={settings}
+          effectiveSpicy={effectiveSpicy}
+          initialFile={lorebookImportFile}
+          onClose={() => {
+            setLorebookManagerOpen(false);
+            setLorebookImportFile(undefined);
+          }}
+        />
+      )}
+
+      {cardEditorState.open && (
+        <CardEditorModal
+          initialCard={cardEditorState.card}
+          initialType={cardEditorState.initialType}
+          settings={settings}
+          effectiveSpicy={effectiveSpicy}
+          onSave={handleSaveCard}
+          onDelete={cardEditorState.card ? handleDeleteCard : undefined}
+          onClose={() => setCardEditorState({ open: false, card: null, initialType: 'character' })}
+        />
+      )}
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ToastProvider>
+      <StudioShell />
+    </ToastProvider>
+  );
+}

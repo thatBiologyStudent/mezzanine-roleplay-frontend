@@ -1,0 +1,124 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Fraunces", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-obsidian-950: #0B0B0D;
+  --color-obsidian-900: #111115;
+  --color-obsidian-850: #16161B;
+  --color-obsidian-800: #1C1C22;
+  --color-obsidian-700: #26262E;
+  --color-obsidian-600: #363642;
+
+  --color-ink-100: #ECEAE4;
+  --color-ink-200: #CFCBC0;
+  --color-ink-300: #9C988D;
+  --color-ink-400: #706D64;
+
+  --color-amber-accent: #D99B3E;
+  --color-amber-accent-hover: #E5AB52;
+  --color-crimson-spicy: #C83E4D;
+  --color-crimson-spicy-hover: #DC4F5F;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    background-color: var(--color-obsidian-950);
+    color: var(--color-ink-100);
+    letter-spacing: 0.008em;
+  }
+
+  h1,
+  h2,
+  .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #2B2B35 transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: #2B2B35;
+    border-radius: 3px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: #3E3E4C;
+  }
+
+  button,
+  [role="button"],
+  select,
+  summary {
+    cursor: pointer;
+  }
+
+  input[type="range"] {
+    accent-color: #D99B3E;
+  }
+
+  .spicy-range input[type="range"] {
+    accent-color: #C83E4D;
+  }
+}
+
+.safe-pt {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-pb {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Bottom padding that never drops below 0.75rem (desktop has no safe-area inset). */
+.safe-pb-3 {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+}
+
+.safe-pl {
+  padding-left: env(safe-area-inset-left, 0px);
+}
+
+.safe-pr {
+  padding-right: env(safe-area-inset-right, 0px);
+}
+
+/* Full-screen dialog overlays: keep the panel clear of the Android status and navigation bars.
+   Unlayered, so it wins over the p-3 / sm:p-6 utilities for top and bottom. */
+.modal-safe {
+  padding-top: max(0.75rem, env(safe-area-inset-top, 0px));
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 640px) {
+  .modal-safe {
+    padding-top: max(1.5rem, env(safe-area-inset-top, 0px));
+    padding-bottom: max(1.5rem, env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* Sync progress bar while the total is unknown. */
+@keyframes sync-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}

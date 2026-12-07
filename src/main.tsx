@@ -1,0 +1,22 @@
+import {createRoot} from 'react-dom/client';
+import App from './App.tsx';
+import './index.css';
+import { installAndroidBackHandler, installExternalLinkHandler, installTauriFetch } from './services/platform/tauri';
+import { db } from './db';
+import { sweepUnusedImages } from './services/media/imageCleanup';
+
+installTauriFetch();
+installAndroidBackHandler();
+installExternalLinkHandler();
+// No browser context menu (Refresh, Back, Print…) in the app. It stays in text fields for
+// cut/copy/paste and on selected text for copy. App components can still handle onContextMenu.
+document.addEventListener('contextmenu', (e) => {
+  const target = e.target as HTMLElement | null;
+  const editable = target?.closest('input, textarea, [contenteditable=""], [contenteditable="true"]');
+  const selected = (window.getSelection()?.toString() ?? '').trim().length > 0;
+  if (!editable && !selected) e.preventDefault();
+});
+
+createRoot(document.getElementById('root')!).render(<App />);
+// Images nothing uses any more (replaced or deleted before cleanup existed): sweep once settled.
+setTimeout(() => void sweepUnusedImages(db).catch(() => undefined), 20_000);

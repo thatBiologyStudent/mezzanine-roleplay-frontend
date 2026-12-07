@@ -1,0 +1,16 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+
+# Local-only
+Samples/
+.aistudio/
+.claude/
+*.jks
+*.keystore
+keystore.properties

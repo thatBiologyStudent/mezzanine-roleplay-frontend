@@ -1,0 +1,6 @@
+{
+  "name": "Mezzanine",
+  "description": "Local-first BYOK roleplay and interactive fiction studio with V2/V3 character cards, world mode, multi-branch narratives, memory automation, and image generation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

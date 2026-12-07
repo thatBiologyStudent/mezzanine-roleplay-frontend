@@ -1,0 +1,1573 @@
+import { useState } from 'react';
+import {
+  ArrowUpToLine,
+  BookMarked,
+  Brain,
+  Check,
+  CircleSlash,
+  Heart,
+  ListTodo,
+  RotateCcw,
+  Download,
+  Edit3,
+  FileText,
+  Flame,
+  Image as ImageIcon,
+  Loader2,
+  MapPin,
+  Pin,
+  PinOff,
+  Plus,
+  RefreshCw,
+  Trash2,
+  UserPlus,
+  Users,
+  X,
+  Upload,
+} from 'lucide-react';
+import type {
+  ChatSession,
+  StoryThread,
+  UserPersona,
+  Lorebook,
+  MemoryEntry,
+  SpicyOverride,
+  StoryCard,
+  WorldLocation,
+  WorldNpc,
+} from '../../types';
+import {
+  cardRelationKey,
+  getChatLocations,
+  getChatRoster,
+  isThreadForgotten,
+} from '../../services/llm/logic';
+import { useBlobUrl } from '../../hooks/useBlobUrl';
+import { AvatarImage } from '../ui/AvatarImage';
+import { FileDropTarget } from '../ui/FileDropTarget';
+import { DEFAULT_SUMMARY_WORDS, SUMMARY_WORDS_MAX, SUMMARY_WORDS_MIN } from '../../services/llm/client';
+
+export type InspectorTab = 'card' | 'story' | 'memory' | 'notes';
+
+interface RightInspectorProps {
+  activeTab: InspectorTab;
+  onChangeTab: (tab: InspectorTab) => void;
+  card: StoryCard | null;
+  /** The world card when one participates (group chats), otherwise the primary card. */
+  sceneCard: StoryCard | null;
+  allCards: StoryCard[];
+  chat: ChatSession | null;
+  lorebooks: Lorebook[];
+  memories: MemoryEntry[];
+  branchLength: number;
+  matchedMemoryIds: string[];
+  matchedLoreIds: string[];
+  effectiveSpicy: boolean;
+  isExtractingMemory: boolean;
+  isUpdatingSummary: boolean;
+  generatingNpcId: string | null;
+  onEditCard: () => void;
+  onExportCard: (format: 'v2_png' | 'v3_png' | 'v3_json') => void;
+  onToggleNpcActive: (npcId: string, source: 'card' | 'chat') => void;
+  onAddNpc: (draft: { name: string; short_description: string; visual_tags: string }) => void;
+  onDeleteNpc: (npc: WorldNpc) => void;
+  onPromoteNpc: (npc: WorldNpc) => void;
+  onGenerateNpcPortrait: (npc: WorldNpc, source: 'card' | 'chat') => void;
+  onUploadNpcPortrait: (npc: WorldNpc, source: 'card' | 'chat', dropped?: File) => void;
+  onAddLocation: (draft: { name: string; description: string }) => void;
+  onDeleteLocation: (loc: WorldLocation) => void;
+  onPromoteLocation: (loc: WorldLocation) => void;
+  onOpenLorebooks: () => void;
+  onUpdateChat: (patch: Partial<ChatSession>) => void;
+  onAddMemory: (content: string, keywords: string[], pinned: boolean) => void;
+  onUpdateMemory: (id: string, patch: Partial<MemoryEntry>) => void;
+  onDeleteMemory: (id: string) => void;
+  onRunMemoryExtractionNow: () => void;
+  onRunSummaryNow: () => void;
+  onExportMarkdown: () => void;
+  /** The persona you are playing in this chat. */
+  persona: UserPersona;
+  isUpdatingRelations: boolean;
+  onRunRelationsNow: () => void;
+  /** Your persona's progress note on the scene card. */
+  onUpdateProgress: (text: string) => void;
+  generatingBackgroundId: string | null;
+  onGenerateBackground: (location: WorldLocation, source: 'card' | 'chat') => void;
+  onCloseMobile?: () => void;
+}
+
+export function RightInspector({
+  activeTab,
+  onChangeTab,
+  card,
+  sceneCard,
+  allCards,
+  chat,
+  lorebooks,
+  memories,
+  branchLength,
+  matchedMemoryIds,
+  matchedLoreIds,
+  effectiveSpicy,
+  isExtractingMemory,
+  isUpdatingSummary,
+  generatingNpcId,
+  onEditCard,
+  onExportCard,
+  onToggleNpcActive,
+  onAddNpc,
+  onDeleteNpc,
+  onPromoteNpc,
+  onGenerateNpcPortrait,
+  onUploadNpcPortrait,
+  onAddLocation,
+  onDeleteLocation,
+  onPromoteLocation,
+  onOpenLorebooks,
+  onUpdateChat,
+  onAddMemory,
+  onUpdateMemory,
+  onDeleteMemory,
+  onRunMemoryExtractionNow,
+  onRunSummaryNow,
+  onExportMarkdown,
+  persona,
+  isUpdatingRelations,
+  onRunRelationsNow,
+  onUpdateProgress,
+  generatingBackgroundId,
+  onGenerateBackground,
+  onCloseMobile,
+}: RightInspectorProps) {
+  const [threadDraft, setThreadDraft] = useState('');
+  const [showClosedThreads, setShowClosedThreads] = useState(false);
+  const [addingNpc, setAddingNpc] = useState(false);
+  const [npcName, setNpcName] = useState('');
+  const [npcDesc, setNpcDesc] = useState('');
+  const [npcVisual, setNpcVisual] = useState('');
+
+  const [addingMem, setAddingMem] = useState(false);
+  const summaryWords = chat?.summary_max_words ?? DEFAULT_SUMMARY_WORDS;
+  const [memContent, setMemContent] = useState('');
+  const [memKeywords, setMemKeywords] = useState('');
+  const [memPinned, setMemPinned] = useState(false);
+  const [editingMemId, setEditingMemId] = useState<string | null>(null);
+  const [editMemContent, setEditMemContent] = useState('');
+  const [editMemKeywords, setEditMemKeywords] = useState('');
+
+  const [addingLoc, setAddingLoc] = useState(false);
+  const [locName, setLocName] = useState('');
+  const [locDesc, setLocDesc] = useState('');
+
+  const matchedSet = new Set(matchedMemoryIds);
+  const matchedLoreSet = new Set(matchedLoreIds);
+  const worldCard = sceneCard?.type === 'world' ? sceneCard : null;
+  const roster = worldCard ? getChatRoster(worldCard, chat) : [];
+  const locations = worldCard ? getChatLocations(worldCard, chat) : [];
+  const memberCards = (chat?.member_card_ids ?? [])
+    .filter((id) => id !== card?.id)
+    .map((id) => allCards.find((c) => c.id === id))
+    .filter((c): c is StoryCard => Boolean(c));
+  const castCards = card ? [card, ...memberCards] : [];
+  const castHasWorld = castCards.some((c) => c.type === 'world');
+  const addableCards = allCards.filter((c) => !castCards.some((m) => m.id === c.id));
+  const [memberPick, setMemberPick] = useState('');
+  const linkedIds = new Set([
+    ...castCards.flatMap((c) => c.linked_lorebook_ids ?? []),
+    ...(chat?.lorebook_ids ?? []),
+  ]);
+  const linkedBooks = lorebooks.filter((b) => linkedIds.has(b.id));
+  const allLoreEntries = [...castCards.flatMap((c) => c.lorebook), ...linkedBooks.flatMap((b) => b.entries)];
+
+  const handleSubmitLocation = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!locName.trim()) return;
+    onAddLocation({ name: locName.trim(), description: locDesc.trim() });
+    setLocName('');
+    setLocDesc('');
+    setAddingLoc(false);
+  };
+
+  const handleSubmitNpc = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!npcName.trim()) return;
+    onAddNpc({
+      name: npcName.trim(),
+      short_description: npcDesc.trim(),
+      visual_tags: npcVisual.trim(),
+    });
+    setNpcName('');
+    setNpcDesc('');
+    setNpcVisual('');
+    setAddingNpc(false);
+  };
+
+  const handleSubmitMemory = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!memContent.trim()) return;
+    const keys = memKeywords
+      .split(',')
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+    onAddMemory(memContent.trim(), keys, memPinned);
+    setMemContent('');
+    setMemKeywords('');
+    setMemPinned(false);
+    setAddingMem(false);
+  };
+
+  return (
+    <aside
+      aria-label="Story Inspector, Memories, and Author's Note"
+      className="flex h-full w-full flex-col border-l border-[#23232B] bg-[#101014] safe-pt safe-pb safe-pr"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-[#23232B] px-3 py-3">
+        <div
+          role="tablist"
+          aria-label="Inspector sections"
+          className="grid flex-1 grid-cols-4 gap-1 rounded-lg bg-[#16161C] p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'card'}
+            onClick={() => onChangeTab('card')}
+            className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              activeTab === 'card'
+                ? 'bg-[#252530] text-[#ECEAE4]'
+                : 'text-[#9C988D] hover:text-[#ECEAE4]'
+            }`}
+          >
+            {card?.type === 'world' ? 'World' : 'Card'}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'story'}
+            onClick={() => onChangeTab('story')}
+            className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              activeTab === 'story'
+                ? 'bg-[#252530] text-[#ECEAE4]'
+                : 'text-[#9C988D] hover:text-[#ECEAE4]'
+            }`}
+          >
+            Story
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'memory'}
+            onClick={() => onChangeTab('memory')}
+            className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              activeTab === 'memory'
+                ? 'bg-[#252530] text-[#ECEAE4]'
+                : 'text-[#9C988D] hover:text-[#ECEAE4]'
+            }`}
+          >
+            Memory
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'notes'}
+            onClick={() => onChangeTab('notes')}
+            className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+              activeTab === 'notes'
+                ? 'bg-[#252530] text-[#ECEAE4]'
+                : 'text-[#9C988D] hover:text-[#ECEAE4]'
+            }`}
+          >
+            Notes
+          </button>
+        </div>
+
+        {onCloseMobile && (
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label="Close inspector drawer"
+            className="rounded-lg p-1.5 text-[#9C988D] hover:bg-white/5 hover:text-[#ECEAE4] xl:hidden"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        )}
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-4 py-4">
+        {activeTab === 'card' && card && (
+          <div className="space-y-6">
+            <div className="flex items-start gap-3">
+              <AvatarImage
+                blobId={card.avatar_blob_id}
+                fallbackUrl={card.fallback_avatar_url}
+                name={card.name}
+                sizeClass="h-14 w-14"
+              />
+              <div className="min-w-0 flex-1">
+                <h2 className="font-display text-base font-semibold text-[#ECEAE4] truncate">
+                  {card.name}
+                </h2>
+                <p className="mt-0.5 text-xs text-[#9C988D]">
+                  {card.type === 'world' ? 'World / RPG Card' : 'Character Card'}
+                  {card.tags.length > 0 && ` · ${card.tags.slice(0, 3).join(' · ')}`}
+                </p>
+                <button
+                  type="button"
+                  onClick={onEditCard}
+                  className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-[#2C2C36] bg-[#18181F] px-2.5 py-1 text-xs font-medium text-[#ECEAE4] hover:bg-[#22222C]"
+                >
+                  <Edit3 className="h-3.5 w-3.5 text-[#D99B3E]" aria-hidden="true" />
+                  Edit Card & AI Assist
+                </button>
+              </div>
+            </div>
+
+            {chat && (
+              <div className="rounded-lg border border-[#24242E] bg-[#121217] p-3">
+                <div className="mb-2 flex items-center justify-between">
+                  <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+                    <Users className="h-3.5 w-3.5 text-[#D99B3E]" aria-hidden="true" />
+                    Chat Members ({castCards.length})
+                  </h3>
+                  {castCards.length > 1 && <span className="text-[11px] text-[#9C988D]">Group chat</span>}
+                </div>
+                <ul className="space-y-1.5">
+                  {castCards.map((member) => (
+                    <li key={member.id} className="flex items-center gap-2">
+                      <AvatarImage
+                        blobId={member.avatar_blob_id}
+                        fallbackUrl={member.fallback_avatar_url}
+                        name={member.name}
+                        sizeClass="h-7 w-7"
+                      />
+                      <span className="min-w-0 flex-1 truncate text-xs text-[#ECEAE4]">{member.name}</span>
+                      <span className="text-[10px] uppercase tracking-wide text-[#706D64]">
+                        {member.type === 'world' ? 'World' : 'Character'}
+                        {member.id === card.id ? ' · host' : ''}
+                      </span>
+                      {member.id !== card.id && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateChat({
+                              member_card_ids: (chat.member_card_ids ?? []).filter((id) => id !== member.id),
+                            })
+                          }
+                          aria-label={`Remove ${member.name} from this chat`}
+                          className="rounded p-0.5 text-[#706D64] hover:text-[#E36574]"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+                {addableCards.length > 0 && (
+                  <div className="mt-2.5 flex items-center gap-1.5">
+                    <select
+                      value={memberPick}
+                      onChange={(e) => setMemberPick(e.target.value)}
+                      aria-label="Add a card to this chat"
+                      className="min-w-0 flex-1 rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                    >
+                      <option value="">Add character or world…</option>
+                      {addableCards.map((c) => (
+                        <option key={c.id} value={c.id} disabled={c.type === 'world' && castHasWorld}>
+                          {c.name} ({c.type === 'world' ? 'world' : 'character'})
+                          {c.type === 'world' && castHasWorld ? ' · one world per chat' : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!memberPick}
+                      onClick={() => {
+                        const picked = allCards.find((c) => c.id === memberPick);
+                        if (!picked || (picked.type === 'world' && castHasWorld)) return;
+                        onUpdateChat({ member_card_ids: [...(chat.member_card_ids ?? []), picked.id] });
+                        setMemberPick('');
+                      }}
+                      className="rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#0B0B0D] hover:bg-[#E5AB52] disabled:opacity-40"
+                    >
+                      Add
+                    </button>
+                  </div>
+                )}
+                <p className="mt-2 text-[11px] leading-relaxed text-[#706D64]">
+                  Mix characters and up to one world. Replies use speaker sections with portraits.
+                </p>
+              </div>
+            )}
+
+            {card.description && (
+              <div>
+                <h3 className="text-xs font-semibold text-[#CFCBC0]">
+                  {card.type === 'world' ? 'World Premise' : 'Description'}
+                </h3>
+                <p className="mt-1.5 text-xs leading-relaxed text-[#9C988D]">
+                  {card.description}
+                </p>
+              </div>
+            )}
+
+            {card.visual_tags && (
+              <div>
+                <h3 className="text-xs font-semibold text-[#CFCBC0]">Visual Tags</h3>
+                <p className="mt-1 font-mono text-[11px] leading-relaxed text-[#9C988D]">
+                  {card.visual_tags}
+                </p>
+              </div>
+            )}
+
+            {worldCard && (
+              <div className="border-t border-[#23232B] pt-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <Users className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
+                    <h3 className="text-xs font-semibold text-[#ECEAE4]">
+                      NPC Roster ({roster.length})
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAddingNpc((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[#D99B3E] hover:bg-[#1C1C22]"
+                  >
+                    <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Add to Chat
+                  </button>
+                </div>
+
+                {addingNpc && (
+                  <form
+                    onSubmit={handleSubmitNpc}
+                    className="mb-3 space-y-2 rounded-lg border border-[#2A2A34] bg-[#14141A] p-3"
+                  >
+                    <input
+                      type="text"
+                      value={npcName}
+                      onChange={(e) => setNpcName(e.target.value)}
+                      placeholder="NPC Name"
+                      required
+                      className="w-full rounded-md border border-[#2B2B35] bg-[#0D0D11] px-2.5 py-1.5 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                    />
+                    <textarea
+                      value={npcDesc}
+                      onChange={(e) => setNpcDesc(e.target.value)}
+                      placeholder="Short role & demeanor"
+                      rows={2}
+                      className="w-full rounded-md border border-[#2B2B35] bg-[#0D0D11] px-2.5 py-1.5 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={npcVisual}
+                      onChange={(e) => setNpcVisual(e.target.value)}
+                      placeholder="Visual tags for portrait generation"
+                      className="w-full rounded-md border border-[#2B2B35] bg-[#0D0D11] px-2.5 py-1.5 font-mono text-[11px] text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                    />
+                    <p className="text-[11px] text-[#706D64]">
+                      Added to this chat only. Prewritten NPCs are edited in the Card Editor.
+                    </p>
+                    <div className="flex justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setAddingNpc(false)}
+                        className="rounded-md px-2.5 py-1 text-xs text-[#9C988D] hover:bg-white/5"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#0B0B0D] hover:bg-[#E5AB52]"
+                      >
+                        Save NPC
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {roster.length === 0 ? (
+                  <p className="text-xs leading-relaxed text-[#706D64]">
+                    No NPCs yet. Characters the AI introduces join this chat automatically; they
+                    are not written to the world card.
+                  </p>
+                ) : (
+                  <ul className="space-y-2.5">
+                    {roster.map(({ npc, source, active }) => (
+                      <li
+                        key={npc.id}
+                        className="rounded-lg border border-[#24242E] bg-[#141419] p-2.5"
+                      >
+                        <div className="flex items-start gap-2.5">
+                          <FileDropTarget onFile={(f) => onUploadNpcPortrait(npc, source, f)} className="shrink-0">
+                            <AvatarImage
+                              blobId={npc.avatar_blob_id}
+                              fallbackUrl={npc.fallback_avatar_url}
+                              name={npc.name}
+                              sizeClass="h-10 w-10"
+                            />
+                          </FileDropTarget>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <span className="truncate text-xs font-semibold text-[#ECEAE4]">
+                                  {npc.name}
+                                </span>
+                                <span
+                                  title={
+                                    source === 'card'
+                                      ? 'Prewritten on the world card (exported with it)'
+                                      : 'Met in this chat (not exported with the card)'
+                                  }
+                                  className={`shrink-0 rounded px-1 py-px text-[9px] font-semibold uppercase tracking-wide ${
+                                    source === 'card'
+                                      ? 'bg-[#22222B] text-[#9C988D]'
+                                      : 'bg-[#1E2A22] text-[#8FB59A]'
+                                  }`}
+                                >
+                                  {source === 'card' ? 'Card' : 'Chat'}
+                                </span>
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onToggleNpcActive(npc.id, source)}
+                                className={`shrink-0 text-[11px] font-medium ${
+                                  active
+                                    ? 'text-[#D99B3E]'
+                                    : 'text-[#706D64] hover:text-[#CFCBC0]'
+                                }`}
+                              >
+                                {active ? 'In Scene' : 'Offstage'}
+                              </button>
+                            </div>
+                            {npc.short_description && (
+                              <p className="mt-1 text-[11px] leading-relaxed text-[#9C988D]">
+                                {npc.short_description}
+                              </p>
+                            )}
+                            {chat?.npc_relations?.[npc.id]?.note && (
+                              <p className="mt-1 flex gap-1 text-[11px] leading-relaxed text-[#C7A3B0]">
+                                <Heart className="mt-0.5 h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>{chat.npc_relations[npc.id].note}</span>
+                              </p>
+                            )}
+                            <div className="mt-2 flex items-center gap-3">
+                              <button
+                                type="button"
+                                disabled={generatingNpcId === npc.id}
+                                onClick={() => onGenerateNpcPortrait(npc, source)}
+                                className="inline-flex items-center gap-1 text-[11px] text-[#CFCBC0] hover:text-[#D99B3E] disabled:opacity-50"
+                              >
+                                {generatingNpcId === npc.id ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <ImageIcon className="h-3 w-3" />
+                                )}
+                                Generate
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onUploadNpcPortrait(npc, source)}
+                                aria-label={`Upload a portrait for ${npc.name}`}
+                                className="inline-flex items-center gap-1 text-[11px] text-[#CFCBC0] hover:text-[#D99B3E]"
+                              >
+                                <Upload className="h-3 w-3" />
+                                Upload
+                              </button>
+                              {source === 'chat' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => onPromoteNpc(npc)}
+                                    title="Make this a prewritten NPC on the world card"
+                                    className="inline-flex items-center gap-1 text-[11px] text-[#CFCBC0] hover:text-[#D99B3E]"
+                                  >
+                                    <ArrowUpToLine className="h-3 w-3" />
+                                    Add to Card
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onDeleteNpc(npc)}
+                                    aria-label={`Remove NPC ${npc.name} from this chat`}
+                                    className="ml-auto text-[#706D64] hover:text-[#E36574]"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            {worldCard && (
+              <div className="border-t border-[#23232B] pt-4">
+                <div className="mb-3 flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <MapPin className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
+                    <h3 className="text-xs font-semibold text-[#ECEAE4]">
+                      Locations ({locations.length})
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAddingLoc((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[#D99B3E] hover:bg-[#1C1C22]"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Add to Chat
+                  </button>
+                </div>
+
+                {chat && locations.length > 0 && (
+                  <label className="mb-3 block">
+                    <span className="text-[11px] text-[#9C988D]">Current location</span>
+                    <select
+                      value={chat.current_location_id ?? ''}
+                      onChange={(e) =>
+                        onUpdateChat({ current_location_id: e.target.value || undefined })
+                      }
+                      className="mt-1 w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                    >
+                      <option value="">(not set)</option>
+                      {locations.map(({ location }) => (
+                        <option key={location.id} value={location.id}>
+                          {location.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {addingLoc && (
+                  <form
+                    onSubmit={handleSubmitLocation}
+                    className="mb-3 space-y-2 rounded-lg border border-[#2A2A34] bg-[#14141A] p-3"
+                  >
+                    <input
+                      type="text"
+                      value={locName}
+                      onChange={(e) => setLocName(e.target.value)}
+                      placeholder="Location name"
+                      required
+                      className="w-full rounded-md border border-[#2B2B35] bg-[#0D0D11] px-2.5 py-1.5 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                    />
+                    <textarea
+                      value={locDesc}
+                      onChange={(e) => setLocDesc(e.target.value)}
+                      placeholder="What it looks like, who is there, what matters about it"
+                      rows={2}
+                      className="w-full rounded-md border border-[#2B2B35] bg-[#0D0D11] px-2.5 py-1.5 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                    />
+                    <div className="flex justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setAddingLoc(false)}
+                        className="rounded-md px-2.5 py-1 text-xs text-[#9C988D] hover:bg-white/5"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#0B0B0D] hover:bg-[#E5AB52]"
+                      >
+                        Save Location
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {locations.length === 0 ? (
+                  <p className="text-xs leading-relaxed text-[#706D64]">
+                    No locations yet. Add prewritten ones in the Card Editor; places the AI
+                    discovers appear here for this chat.
+                  </p>
+                ) : (
+                  <ul className="space-y-2">
+                    {locations.map(({ location, source }) => (
+                      <li
+                        key={location.id}
+                        className={`rounded-lg border p-2.5 ${
+                          chat?.current_location_id === location.id
+                            ? 'border-[#D99B3E]/50 bg-[#1A1610]'
+                            : 'border-[#24242E] bg-[#141419]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-xs font-semibold text-[#ECEAE4]">
+                            {location.name}
+                          </span>
+                          <span
+                            className={`shrink-0 rounded px-1 py-px text-[9px] font-semibold uppercase tracking-wide ${
+                              source === 'card'
+                                ? 'bg-[#22222B] text-[#9C988D]'
+                                : 'bg-[#1E2A22] text-[#8FB59A]'
+                            }`}
+                          >
+                            {source === 'card' ? 'Card' : 'Discovered'}
+                          </span>
+                        </div>
+                        {location.description && (
+                          <p className="mt-1 text-[11px] leading-relaxed text-[#9C988D]">
+                            {location.description}
+                          </p>
+                        )}
+                        <div className="mt-1.5 flex items-center gap-2">
+                          <BackdropThumb blobId={location.background_blob_id} name={location.name} />
+                          <button
+                            type="button"
+                            disabled={generatingBackgroundId !== null}
+                            onClick={() => onGenerateBackground(location, source)}
+                            className="inline-flex items-center gap-1 text-[11px] text-[#CFCBC0] hover:text-[#D99B3E] disabled:opacity-50"
+                          >
+                            {generatingBackgroundId === location.id ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <ImageIcon className="h-3 w-3" />
+                            )}
+                            {location.background_blob_id ? 'New backdrop' : 'Generate backdrop'}
+                          </button>
+                        </div>
+                        {source === 'chat' && (
+                          <div className="mt-1.5 flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => onPromoteLocation(location)}
+                              className="inline-flex items-center gap-1 text-[11px] text-[#CFCBC0] hover:text-[#D99B3E]"
+                            >
+                              <ArrowUpToLine className="h-3 w-3" />
+                              Add to Card
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDeleteLocation(location)}
+                              aria-label={`Remove location ${location.name}`}
+                              className="ml-auto text-[#706D64] hover:text-[#E36574]"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
+
+            <div className="border-t border-[#23232B] pt-4">
+              <div className="mb-2 flex items-center justify-between">
+                <h3 className="text-xs font-semibold text-[#CFCBC0]">
+                  Lorebook ({allLoreEntries.length})
+                </h3>
+                <span className="font-mono text-[11px] text-[#706D64] tabular-nums">
+                  {matchedLoreIds.length} active
+                </span>
+              </div>
+              {linkedBooks.length > 0 && (
+                <p className="mb-2 text-[11px] text-[#9C988D]">
+                  Linked: {linkedBooks.map((b) => b.name).join(' · ')}
+                </p>
+              )}
+              {allLoreEntries.length === 0 ? (
+                <p className="text-xs text-[#706D64]">
+                  No lore yet. Write entries or let the AI draft them in the Lorebook Manager.
+                </p>
+              ) : (
+                <ul className="max-h-64 space-y-2 overflow-y-auto pr-1">
+                  {allLoreEntries.map((entry) => {
+                    const active = matchedLoreSet.has(entry.id);
+                    return (
+                      <li
+                        key={entry.id}
+                        className="border-b border-[#1E1E26] pb-2 last:border-b-0"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-xs font-medium text-[#ECEAE4]">
+                            {entry.name || entry.keys[0] || 'Entry'}
+                          </span>
+                          <span
+                            className={`text-[11px] ${
+                              active ? 'text-[#D99B3E]' : 'text-[#706D64]'
+                            }`}
+                          >
+                            {!entry.enabled
+                              ? 'Disabled'
+                              : entry.constant
+                                ? 'Constant'
+                                : active
+                                  ? 'Triggered'
+                                  : 'Idle'}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-[#706D64]">
+                          {entry.keys.join(' · ')}
+                        </p>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              <button
+                type="button"
+                onClick={onOpenLorebooks}
+                className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg border border-[#2C2C36] bg-[#16161C] px-3 py-1.5 text-xs font-medium text-[#ECEAE4] hover:bg-[#202029]"
+              >
+                <BookMarked className="h-3.5 w-3.5 text-[#D99B3E]" aria-hidden="true" />
+                Open Lorebook Manager
+              </button>
+            </div>
+
+            <div className="border-t border-[#23232B] pt-4">
+              <h3 className="mb-2 text-xs font-semibold text-[#CFCBC0]">
+                Export Interoperable Card
+              </h3>
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onExportCard('v2_png')}
+                  className="flex items-center justify-center gap-1 rounded-md border border-[#2A2A34] bg-[#16161C] px-2 py-1.5 text-[11px] font-medium text-[#CFCBC0] hover:bg-[#202029] hover:text-[#ECEAE4]"
+                >
+                  <Download className="h-3 w-3" />
+                  V2 PNG
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onExportCard('v3_png')}
+                  className="flex items-center justify-center gap-1 rounded-md border border-[#2A2A34] bg-[#16161C] px-2 py-1.5 text-[11px] font-medium text-[#CFCBC0] hover:bg-[#202029] hover:text-[#ECEAE4]"
+                >
+                  <Download className="h-3 w-3" />
+                  V3 PNG
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onExportCard('v3_json')}
+                  className="flex items-center justify-center gap-1 rounded-md border border-[#2A2A34] bg-[#16161C] px-2 py-1.5 text-[11px] font-medium text-[#CFCBC0] hover:bg-[#202029] hover:text-[#ECEAE4]"
+                >
+                  <Download className="h-3 w-3" />
+                  JSON
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'story' && chat && (
+          <div className="space-y-5">
+            {(() => {
+              const threads = chat.threads ?? [];
+              const open = threads.filter((t) => t.status === 'open');
+              const closed = threads.filter((t) => t.status !== 'open');
+              const setThreads = (next: StoryThread[]) => onUpdateChat({ threads: next });
+              const patchThread = (id: string, patch: Partial<StoryThread>) =>
+                setThreads(threads.map((t) => (t.id === id ? { ...t, ...patch, updated_at: Date.now() } : t)));
+              const row = (t: StoryThread) => {
+                const forgotten = isThreadForgotten(t, branchLength);
+                return (
+                  <li key={t.id} className="rounded-lg border border-[#24242E] bg-[#141419] p-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <span
+                        className={`min-w-0 text-xs ${t.status === 'open' ? 'text-[#ECEAE4]' : 'text-[#706D64] line-through'}`}
+                      >
+                        {t.title}
+                      </span>
+                      <span
+                        className={`shrink-0 rounded px-1 py-px text-[9px] font-semibold uppercase tracking-wide ${
+                          t.status === 'resolved'
+                            ? 'bg-[#1E2A22] text-[#8FB59A]'
+                            : t.status === 'dropped'
+                              ? 'bg-[#22222B] text-[#706D64]'
+                              : t.pinned
+                                ? 'bg-[#2A2013] text-[#D99B3E]'
+                                : forgotten
+                                  ? 'bg-[#2A1A1D] text-[#E39AA4]'
+                                  : 'bg-[#1C2230] text-[#9DB4E0]'
+                        }`}
+                      >
+                        {t.status === 'open' ? (t.pinned ? 'Pinned' : forgotten ? 'Forgotten' : 'Open') : t.status}
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex items-center gap-3 text-[11px]">
+                      {t.status === 'open' ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => patchThread(t.id, { pinned: !t.pinned, touched_at_msg: branchLength })}
+                            title="Pinned threads are brought back into the story soon"
+                            className="inline-flex items-center gap-1 text-[#CFCBC0] hover:text-[#D99B3E]"
+                          >
+                            {t.pinned ? <PinOff className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
+                            {t.pinned ? 'Unpin' : 'Pin'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => patchThread(t.id, { status: 'resolved', pinned: false })}
+                            className="inline-flex items-center gap-1 text-[#CFCBC0] hover:text-[#8FB59A]"
+                          >
+                            <Check className="h-3 w-3" />
+                            Resolve
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => patchThread(t.id, { status: 'dropped', pinned: false })}
+                            title="Drop: the AI stops tracking it"
+                            className="inline-flex items-center gap-1 text-[#CFCBC0] hover:text-[#E36574]"
+                          >
+                            <CircleSlash className="h-3 w-3" />
+                            Drop
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => patchThread(t.id, { status: 'open', touched_at_msg: branchLength })}
+                          className="inline-flex items-center gap-1 text-[#CFCBC0] hover:text-[#D99B3E]"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Reopen
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setThreads(threads.filter((x) => x.id !== t.id))}
+                        aria-label={`Delete thread ${t.title}`}
+                        className="ml-auto text-[#706D64] hover:text-[#E36574]"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </li>
+                );
+              };
+              return (
+                <div className="space-y-3">
+                  <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+                    <ListTodo className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
+                    Story Threads ({open.length} open)
+                  </h3>
+                  <p className="text-[11px] leading-relaxed text-[#706D64]">
+                    Plot hooks the AI opens and settles on its own. Open ones stay in the prompt; pin one to have it
+                    woven back in. Threads untouched for a while show as forgotten.
+                  </p>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const title = threadDraft.trim();
+                      if (!title) return;
+                      const now = Date.now();
+                      setThreads([
+                        ...threads,
+                        {
+                          id: `thr-${crypto.randomUUID().slice(0, 8)}`,
+                          title,
+                          status: 'open',
+                          touched_at_msg: branchLength,
+                          created_at: now,
+                          updated_at: now,
+                        },
+                      ]);
+                      setThreadDraft('');
+                    }}
+                    className="flex gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      value={threadDraft}
+                      onChange={(e) => setThreadDraft(e.target.value)}
+                      placeholder="Add a thread, e.g. Find the lighthouse key"
+                      aria-label="New story thread"
+                      className="min-w-0 flex-1 rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!threadDraft.trim()}
+                      className="rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#0B0B0D] hover:bg-[#E5AB52] disabled:opacity-40"
+                    >
+                      Add
+                    </button>
+                  </form>
+                  {open.length === 0 ? (
+                    <p className="text-xs text-[#706D64]">No open threads yet.</p>
+                  ) : (
+                    <ul className="space-y-2">{open.map(row)}</ul>
+                  )}
+                  {closed.length > 0 && (
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => setShowClosedThreads((v) => !v)}
+                        className="text-[11px] text-[#9C988D] hover:text-[#ECEAE4]"
+                      >
+                        {showClosedThreads ? 'Hide' : 'Show'} resolved & dropped ({closed.length})
+                      </button>
+                      {showClosedThreads && <ul className="mt-2 space-y-2">{closed.map(row)}</ul>}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="space-y-2 border-t border-[#23232B] pt-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+                  <Heart className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
+                  How People See {persona.name}
+                </h3>
+                <button
+                  type="button"
+                  disabled={isUpdatingRelations}
+                  onClick={onRunRelationsNow}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-[#D99B3E] hover:bg-[#1C1C22] disabled:opacity-50"
+                >
+                  {isUpdatingRelations ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                  Update now
+                </button>
+              </div>
+              <p className="text-[11px] leading-relaxed text-[#706D64]">
+                Private notes on trust, grudges and debts. Updated with each memory scan; a note is only sent to
+                the AI while that person is in the scene. You can edit them.
+              </p>
+              {(() => {
+                const people = [
+                  ...castCards
+                    .filter((c) => c.type === 'character')
+                    .map((c) => ({ key: cardRelationKey(c.id), name: c.name })),
+                  ...roster.map((r) => ({ key: r.npc.id, name: r.npc.name })),
+                ].filter((p) => chat.npc_relations?.[p.key] || castCards.some((c) => cardRelationKey(c.id) === p.key));
+                if (people.length === 0) {
+                  return <p className="text-xs text-[#706D64]">No impressions yet. They form as you play.</p>;
+                }
+                return (
+                  <ul className="space-y-2">
+                    {people.map((p) => (
+                      <li key={p.key}>
+                        <label className="block">
+                          <span className="text-[11px] font-semibold text-[#CFCBC0]">{p.name}</span>
+                          <textarea
+                            rows={2}
+                            value={chat.npc_relations?.[p.key]?.note ?? ''}
+                            onChange={(e) =>
+                              onUpdateChat({
+                                npc_relations: {
+                                  ...(chat.npc_relations ?? {}),
+                                  [p.key]: { note: e.target.value, updated_at: Date.now() },
+                                },
+                              })
+                            }
+                            placeholder={`How ${p.name} sees ${persona.name}…`}
+                            className="mt-1 w-full rounded-md border border-[#2A2A34] bg-[#141419] p-2 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#6B6860] focus:border-[#D99B3E] focus:outline-none"
+                          />
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+                );
+              })()}
+            </div>
+
+            {sceneCard && (
+              <div className="space-y-2 border-t border-[#23232B] pt-4">
+                <label htmlFor="persona-progress" className="block text-xs font-semibold text-[#ECEAE4]">
+                  {persona.name}&apos;s Progress in {sceneCard.name}
+                </label>
+                <p className="text-[11px] leading-relaxed text-[#706D64]">
+                  Kept per persona on this {sceneCard.type === 'world' ? 'world' : 'card'} and carried into new
+                  chats. New chats with this card start as the persona you last played.
+                </p>
+                <textarea
+                  id="persona-progress"
+                  rows={4}
+                  value={sceneCard.persona_progress?.[persona.id] ?? ''}
+                  onChange={(e) => onUpdateProgress(e.target.value)}
+                  placeholder="Standing, achievements, allies, goals… (filled in automatically as you play)"
+                  className="w-full rounded-lg border border-[#262630] bg-[#141419] p-2.5 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#706D64] focus:border-[#D99B3E] focus:outline-none"
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === 'memory' && chat && (
+          <div className="space-y-5">
+            <div className="space-y-3 border-b border-[#23232B] pb-4">
+              <div className="flex items-center justify-between">
+                <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+                  <Brain className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
+                  Memory & Summary Engine
+                </h3>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <label className="block">
+                  <span className="block text-[11px] text-[#9C988D]">Scan Depth</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={40}
+                    value={chat.scan_depth}
+                    onChange={(e) =>
+                      onUpdateChat({ scan_depth: Math.max(1, Number(e.target.value) || 1) })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
+                  />
+                </label>
+                <label className="block">
+                  <span className="block text-[11px] text-[#9C988D]" title="Automatic memory scan every X messages (0 = off)">Auto-scan / X</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    value={chat.memory_interval}
+                    onChange={(e) =>
+                      onUpdateChat({ memory_interval: Math.max(0, Number(e.target.value) || 0) })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
+                  />
+                </label>
+                <label className="block">
+                  <span className="block text-[11px] text-[#9C988D]" title="Automatic summary every Y messages (0 = off)">Summary / Y</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={60}
+                    value={chat.summary_interval}
+                    onChange={(e) =>
+                      onUpdateChat({ summary_interval: Math.max(0, Number(e.target.value) || 0) })
+                    }
+                    className="mt-1 w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
+                  />
+                </label>
+              </div>
+
+              <p className="text-[11px] leading-relaxed text-[#706D64]">
+                {(() => {
+                  const remaining = (interval: number, last: number) => {
+                    const base = last > branchLength ? 0 : last;
+                    return Math.max(0, interval - (branchLength - base));
+                  };
+                  const memPart =
+                    chat.memory_interval > 0
+                      ? `Memory scan in ${remaining(chat.memory_interval, chat.last_memory_msg_count)} msg`
+                      : 'Memory scan off';
+                  const sumPart =
+                    chat.summary_interval > 0
+                      ? `summary in ${remaining(chat.summary_interval, chat.last_summary_msg_count)} msg`
+                      : 'summary off';
+                  return `${memPart} · ${sumPart}. Runs automatically after replies.`;
+                })()}
+              </p>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={isExtractingMemory}
+                  onClick={onRunMemoryExtractionNow}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#2C2C36] bg-[#17171D] px-2.5 py-1.5 text-xs font-medium text-[#ECEAE4] hover:bg-[#22222B] disabled:opacity-50"
+                >
+                  {isExtractingMemory ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5 text-[#D99B3E]" />
+                  )}
+                  Extract Now
+                </button>
+                <button
+                  type="button"
+                  disabled={isUpdatingSummary}
+                  onClick={onRunSummaryNow}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#2C2C36] bg-[#17171D] px-2.5 py-1.5 text-xs font-medium text-[#ECEAE4] hover:bg-[#22222B] disabled:opacity-50"
+                >
+                  {isUpdatingSummary ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <FileText className="h-3.5 w-3.5 text-[#D99B3E]" />
+                  )}
+                  Summarize
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1.5 border-b border-[#23232B] pb-4">
+              <label
+                htmlFor="rolling-summary-input"
+                className="block text-xs font-semibold text-[#CFCBC0]"
+              >
+                Rolling Story Summary
+              </label>
+              <textarea
+                id="rolling-summary-input"
+                value={chat.rolling_summary}
+                onChange={(e) => onUpdateChat({ rolling_summary: e.target.value })}
+                rows={4}
+                placeholder="Story So Far summary — always injected into the prompt when present…"
+                className="w-full rounded-lg border border-[#262630] bg-[#141419] p-2.5 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#706D64] focus:border-[#D99B3E] focus:outline-none"
+              />
+              <div className="flex items-center justify-between text-[11px] text-[#706D64]">
+                <span>{chat.rolling_summary.trim() ? `${chat.rolling_summary.trim().split(/\s+/).length} words` : 'No summary yet'}</span>
+                <span>About {Math.round((summaryWords * 1.35) / 100) * 100} tokens in every prompt at full length</span>
+              </div>
+              <label htmlFor="summary-length" className="flex items-center gap-2.5 pt-1 text-xs text-[#CFCBC0]">
+                <span className="shrink-0">Length</span>
+                <input
+                  id="summary-length"
+                  type="range"
+                  min={SUMMARY_WORDS_MIN}
+                  max={SUMMARY_WORDS_MAX}
+                  step={100}
+                  value={summaryWords}
+                  onChange={(e) => onUpdateChat({ summary_max_words: Number(e.target.value) })}
+                  className="min-w-0 flex-1 accent-[#D99B3E]"
+                />
+                <span className="w-[76px] shrink-0 text-right tabular-nums">up to {summaryWords.toLocaleString()} words</span>
+              </label>
+              <p className="text-[11px] leading-relaxed text-[#706D64]">
+                The summary keeps events in order and gets longer as the story does. Past this length the oldest parts are
+                condensed first. Takes effect at the next update.
+              </p>
+            </div>
+
+            <div>
+              <div className="mb-2.5 flex items-center justify-between">
+                <span className="text-xs font-semibold text-[#ECEAE4]">
+                  Memories ({memories.length})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAddingMem((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-[#D99B3E] hover:bg-[#1C1C22]"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Add Memory
+                </button>
+              </div>
+
+              {addingMem && (
+                <form
+                  onSubmit={handleSubmitMemory}
+                  className="mb-3 space-y-2 rounded-lg border border-[#2C2C36] bg-[#14141A] p-3"
+                >
+                  <textarea
+                    value={memContent}
+                    onChange={(e) => setMemContent(e.target.value)}
+                    placeholder="Key plot fact, relationship shift, or inventory item…"
+                    rows={3}
+                    required
+                    aria-label="New memory content"
+                    className="w-full rounded-md border border-[#2A2A34] bg-[#0D0D11] p-2 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={memKeywords}
+                    onChange={(e) => setMemKeywords(e.target.value)}
+                    placeholder="Trigger keywords (comma-separated)"
+                    aria-label="Memory trigger keywords"
+                    className="w-full rounded-md border border-[#2A2A34] bg-[#0D0D11] px-2.5 py-1.5 font-mono text-[11px] text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                  />
+                  <label className="flex items-center gap-2 text-xs text-[#CFCBC0]">
+                    <input
+                      type="checkbox"
+                      checked={memPinned}
+                      onChange={(e) => setMemPinned(e.target.checked)}
+                      className="rounded border-[#343442] bg-[#0D0D11]"
+                    />
+                    Pin memory (always inject into prompt)
+                  </label>
+                  <div className="flex justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setAddingMem(false)}
+                      className="rounded-md px-2.5 py-1 text-xs text-[#9C988D] hover:bg-white/5"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="rounded-md bg-[#D99B3E] px-3 py-1 text-xs font-semibold text-[#0B0B0D] hover:bg-[#E5AB52]"
+                    >
+                      Save Memory
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {memories.length === 0 ? (
+                <p className="text-xs leading-relaxed text-[#706D64]">
+                  No memories yet. Memories are extracted automatically every {chat.memory_interval}{' '}
+                  messages or can be added manually above.
+                </p>
+              ) : (
+                <ul className="space-y-2.5">
+                  {memories.map((mem) => {
+                    const isMatched = matchedSet.has(mem.id);
+                    const isEditingThis = editingMemId === mem.id;
+                    return (
+                      <li
+                        key={mem.id}
+                        className="rounded-lg border border-[#23232C] bg-[#141419] p-3"
+                      >
+                        {isEditingThis ? (
+                          <div className="space-y-2">
+                            <textarea
+                              value={editMemContent}
+                              onChange={(e) => setEditMemContent(e.target.value)}
+                              rows={3}
+                              className="w-full rounded-md border border-[#2E2E38] bg-[#0D0D11] p-2 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                            />
+                            <input
+                              type="text"
+                              value={editMemKeywords}
+                              onChange={(e) => setEditMemKeywords(e.target.value)}
+                              className="w-full rounded-md border border-[#2E2E38] bg-[#0D0D11] px-2 py-1 font-mono text-[11px] text-[#ECEAE4]"
+                            />
+                            <div className="flex justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditingMemId(null)}
+                                className="rounded px-2 py-1 text-xs text-[#9C988D] hover:bg-white/5"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onUpdateMemory(mem.id, {
+                                    content: editMemContent.trim(),
+                                    keywords: editMemKeywords
+                                      .split(',')
+                                      .map((k) => k.trim().toLowerCase())
+                                      .filter(Boolean),
+                                  });
+                                  setEditingMemId(null);
+                                }}
+                                className="rounded bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#0B0B0D]"
+                              >
+                                Save
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
+                              <span
+                                className={
+                                  mem.pinned
+                                    ? 'font-medium text-[#D99B3E]'
+                                    : isMatched
+                                      ? 'font-medium text-emerald-400'
+                                      : 'text-[#706D64]'
+                                }
+                              >
+                                {mem.pinned
+                                  ? 'Pinned · Always Active'
+                                  : isMatched
+                                    ? 'Matched in Scan Window'
+                                    : 'Dormant'}
+                              </span>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => onUpdateMemory(mem.id, { pinned: !mem.pinned })}
+                                  aria-label={mem.pinned ? 'Unpin memory' : 'Pin memory'}
+                                  className="rounded p-1 text-[#9C988D] hover:bg-white/5 hover:text-[#D99B3E]"
+                                >
+                                  {mem.pinned ? (
+                                    <PinOff className="h-3.5 w-3.5 text-[#D99B3E]" />
+                                  ) : (
+                                    <Pin className="h-3.5 w-3.5" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingMemId(mem.id);
+                                    setEditMemContent(mem.content);
+                                    setEditMemKeywords(mem.keywords.join(', '));
+                                  }}
+                                  aria-label="Edit memory"
+                                  className="rounded p-1 text-[#9C988D] hover:bg-white/5 hover:text-[#ECEAE4]"
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => onDeleteMemory(mem.id)}
+                                  aria-label="Delete memory"
+                                  className="rounded p-1 text-[#706D64] hover:bg-white/5 hover:text-[#E36574]"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <p className="text-xs leading-relaxed text-[#E2DFD6]">{mem.content}</p>
+                            {mem.keywords.length > 0 && (
+                              <p className="mt-1.5 font-mono text-[11px] text-[#706D64]">
+                                {mem.keywords.join(' · ')}
+                              </p>
+                            )}
+                          </>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'notes' && chat && (
+          <div className="space-y-5">
+            <div className="space-y-2">
+              <label
+                htmlFor="authors-note-textarea"
+                className="block text-xs font-semibold text-[#ECEAE4]"
+              >
+                Author&apos;s Note
+              </label>
+              <p className="text-[11px] leading-relaxed text-[#9C988D]">
+                Injected silently into the message list at depth N turns from the bottom to guide
+                pacing, atmosphere, or immediate plot beats.
+              </p>
+              <textarea
+                id="authors-note-textarea"
+                value={chat.authors_note}
+                onChange={(e) => onUpdateChat({ authors_note: e.target.value })}
+                rows={5}
+                placeholder="e.g., Maintain slow-burn tension; let rain intensify outside the skylight…"
+                className="w-full rounded-lg border border-[#262630] bg-[#141419] p-2.5 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#706D64] focus:border-[#D99B3E] focus:outline-none"
+              />
+              <label className="flex items-center justify-between pt-1">
+                <span className="text-xs text-[#CFCBC0]">Injection Depth (turns from bottom)</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  value={chat.authors_note_depth}
+                  onChange={(e) =>
+                    onUpdateChat({
+                      authors_note_depth: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                  className="w-16 rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 text-right font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
+                />
+              </label>
+            </div>
+
+            <div className="space-y-2 border-t border-[#23232B] pt-4">
+              <h3 className="text-xs font-semibold text-[#ECEAE4]">
+                Auto-Visualize Scenes
+              </h3>
+              <label className="flex items-center justify-between gap-3">
+                <span className="text-xs text-[#9C988D]">
+                  Generate every N assistant replies (0 = manual)
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  value={chat.auto_visualize_every}
+                  onChange={(e) =>
+                    onUpdateChat({
+                      auto_visualize_every: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                  className="w-16 rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 text-right font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
+                />
+              </label>
+            </div>
+
+            {worldCard && (
+              <div className="space-y-2 border-t border-[#23232B] pt-4">
+                <h3 className="text-xs font-semibold text-[#ECEAE4]">Scene Backdrops</h3>
+                <label className="flex items-center justify-between gap-3 text-xs text-[#9C988D]">
+                  Show the current location behind the chat
+                  <input
+                    type="checkbox"
+                    checked={chat.show_backgrounds !== false}
+                    onChange={(e) => onUpdateChat({ show_backgrounds: e.target.checked })}
+                  />
+                </label>
+                <label className="flex items-center justify-between gap-3 text-xs text-[#9C988D]">
+                  Generate a backdrop when entering a place without one
+                  <input
+                    type="checkbox"
+                    checked={Boolean(chat.auto_backgrounds)}
+                    onChange={(e) => onUpdateChat({ auto_backgrounds: e.target.checked })}
+                  />
+                </label>
+                <p className="text-[11px] leading-relaxed text-[#706D64]">
+                  Each location gets one backdrop (uses your image model). Make or redo them under World →
+                  Locations.
+                </p>
+              </div>
+            )}
+
+            <div className="space-y-2.5 border-t border-[#23232B] pt-4">
+              <div className="flex items-center justify-between">
+                <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+                  <Flame
+                    className={`h-3.5 w-3.5 ${effectiveSpicy ? 'text-[#E36574]' : 'text-[#9C988D]'}`}
+                    aria-hidden="true"
+                  />
+                  Per-Chat Spicy Mode
+                </h3>
+                <span
+                  className={`text-[11px] font-medium ${
+                    effectiveSpicy ? 'text-[#E36574]' : 'text-[#9C988D]'
+                  }`}
+                >
+                  {effectiveSpicy ? 'Spicy Active' : 'SFW Active'}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1 rounded-lg bg-[#16161C] p-0.5">
+                {(['inherit', 'on', 'off'] as SpicyOverride[]).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => onUpdateChat({ spicy_override: mode })}
+                    className={`rounded-md px-2 py-1.5 text-[11px] font-medium transition-colors ${
+                      chat.spicy_override === mode
+                        ? mode === 'on'
+                          ? 'bg-[#C83E4D] text-white'
+                          : 'bg-[#252530] text-[#ECEAE4]'
+                        : 'text-[#9C988D] hover:text-[#ECEAE4]'
+                    }`}
+                  >
+                    {mode === 'inherit' ? 'Inherit' : mode === 'on' ? 'Force On' : 'Force Off'}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[11px] leading-relaxed text-[#706D64]">
+                Switches both Text and Image generation to your Spicy Mode profiles without
+                altering SFW defaults.
+              </p>
+            </div>
+
+            <div className="border-t border-[#23232B] pt-4">
+              <h3 className="mb-2 text-xs font-semibold text-[#CFCBC0]">Transcript</h3>
+              <button
+                type="button"
+                onClick={onExportMarkdown}
+                className="flex w-full items-center justify-center gap-2 rounded-lg border border-[#2C2C36] bg-[#16161C] px-3 py-2 text-xs font-medium text-[#ECEAE4] hover:bg-[#202029]"
+              >
+                <Download className="h-3.5 w-3.5 text-[#D99B3E]" aria-hidden="true" />
+                Export Story as Markdown (.md)
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}
+
+function BackdropThumb({ blobId, name }: { blobId?: string; name: string }) {
+  const url = useBlobUrl(blobId);
+  if (!url) return null;
+  return <img src={url} alt={`${name} backdrop`} className="h-8 w-14 rounded border border-[#2B2B35] object-cover" />;
+}

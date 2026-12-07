@@ -1,0 +1,371 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  firstSentence,
+  keywordHit,
+  locationKeywords,
+  npcKeywords,
+  openingScenePresence,
+  assemblePromptMessages,
+  buildForkedChatMessages,
+  FORMATTING_REMINDER,
+  unwrapAsteriskNarration,
+  getActiveBranchMessages,
+  getSiblingsForMessage,
+  matchMemories,
+  parseAndStripNewNpcTags,
+  parseStructuredTags,
+  ROOT_PARENT_KEY,
+  splitSpeakerSegments,
+  stripStructuredTagsForDisplay,
+} from './logic';
+import { DEFAULT_ADVANCED_SETTINGS } from './promptDefaults';
+import { injectComfyWorkflowParams } from '../image';
+import { DEFAULT_COMFY_WORKFLOW } from '../../db';
+import type { ChatMessage, ChatSession, MemoryEntry, StoryCard, UserPersona } from '../../types';
+
+test('parseAndStripNewNpcTags extracts multiple NPCs and cleanly strips tags from prose', () => {
+  const prose = `The tavern door groans open as a lantern-keeper steps inside.\n\n"Storm's coming," she warns.\n\n<new_npc name="Maren Voss" desc="Stern harbor lantern-keeper with a scarred brow" visual="woman 40s, oilskin coat, brass lantern, dark sea mist" />\n<new_npc desc="Mute dockside courier" name='Pip' visual='young courier, wool cap, satchel' />`;
+
+  const { cleanContent, spawnedNpcs } = parseAndStripNewNpcTags(prose);
+  assert.equal(spawnedNpcs.length, 2);
+  assert.equal(spawnedNpcs[0].name, 'Maren Voss');
+  assert.equal(spawnedNpcs[0].desc, 'Stern harbor lantern-keeper with a scarred brow');
+  assert.equal(spawnedNpcs[0].visual, 'woman 40s, oilskin coat, brass lantern, dark sea mist');
+  assert.equal(spawnedNpcs[1].name, 'Pip');
+  assert.equal(cleanContent.includes('<new_npc'), false);
+  assert.ok(cleanContent.includes('"Storm\'s coming," she warns.'));
+});
+
+test('multi-branch chat tree traversal, sibling swiping, and forking preserve lineage', () => {
+  const msgs: ChatMessage[] = [
+    { id: 'm1', chat_id: 'c1', parent_id: null, role: 'assistant', content: 'Greeting', created_at: 1, updated_at: 1 },
+    { id: 'm2', chat_id: 'c1', parent_id: 'm1', role: 'user', content: 'Hello', created_at: 2, updated_at: 2 },
+    { id: 'm3a', chat_id: 'c1', parent_id: 'm2', role: 'assistant', content: 'Reply A', created_at: 3, updated_at: 3 },
+    { id: 'm3b', chat_id: 'c1', parent_id: 'm2', role: 'assistant', content: 'Reply B', created_at: 4, updated_at: 4 },
+  ];
+
+  const branchA = getActiveBranchMessages(msgs, { [ROOT_PARENT_KEY]: 'm1', m1: 'm2', m2: 'm3a' });
+  assert.deepEqual(branchA.map((m) => m.id), ['m1', 'm2', 'm3a']);
+
+  const { siblings, index } = getSiblingsForMessage(msgs, msgs[3]);
+  assert.equal(siblings.length, 2);
+  assert.equal(index, 1);
+
+  let counter = 0;
+  const forked = buildForkedChatMessages(branchA, 'm2', 'c2', () => `fork-${++counter}`);
+  assert.equal(forked.clonedMessages.length, 2);
+  assert.equal(forked.clonedMessages[0].parent_id, null);
+  assert.equal(forked.clonedMessages[1].parent_id, 'fork-1');
+  assert.equal(forked.activeLeafId, 'fork-2');
+});
+
+test('matchMemories respects per-chat scan_depth and always includes pinned memories', () => {
+  const msgs: ChatMessage[] = [
+    { id: '1', chat_id: 'c1', parent_id: null, role: 'user', content: 'We found a silver dagger in the cellar.', created_at: 1, updated_at: 1 },
+    { id: '2', chat_id: 'c1', parent_id: '1', role: 'assistant', content: 'The weather clears over the harbor.', created_at: 2, updated_at: 2 },
+    { id: '3', chat_id: 'c1', parent_id: '2', role: 'user', content: 'Let us inspect the brass compass.', created_at: 3, updated_at: 3 },
+  ];
+  const memories: MemoryEntry[] = [
+    { id: 'mem-dagger', chat_id: 'c1', content: 'Player owns silver dagger', keywords: ['dagger', 'cellar'], pinned: false, source: 'auto', created_at: 1, updated_at: 1 },
+    { id: 'mem-compass', chat_id: 'c1', content: 'Compass points to drowned vault', keywords: ['compass'], pinned: false, source: 'auto', created_at: 2, updated_at: 2 },
+    { id: 'mem-pinned', chat_id: 'c1', content: 'Always remember the harbor curfew', keywords: ['unrelated'], pinned: true, source: 'manual', created_at: 3, updated_at: 3 },
+  ];
+
+  // scan_depth = 2 only sees messages 2 and 3 (so dagger is outside window, compass & pinned match)
+  const shallow = matchMemories(memories, msgs, 2);
+  assert.deepEqual(shallow.map((m) => m.id).sort(), ['mem-compass', 'mem-pinned']);
+
+  // scan_depth = 5 sees all messages
+  const deep = matchMemories(memories, msgs, 5);
+  assert.equal(deep.length, 3);
+});
+
+test('assemblePromptMessages injects Rolling Summary, Author Note at depth N, World NPCs, and Spicy appendix', () => {
+  const card: StoryCard = {
+    id: 'w1',
+    type: 'world',
+    name: 'Ashfall',
+    description: 'Cliffs',
+    personality: 'Grounded',
+    scenario: 'Tavern',
+    first_message: 'Opening',
+    mes_example: '',
+    system_prompt: 'GM style',
+    visual_tags: 'cliffs',
+    lorebook: [],
+    npcs: [
+      { id: 'n1', name: 'Kaelen', short_description: 'Cartographer', visual_tags: 'compass', active_in_scene: true, created_at: 1 },
+    ],
+    tags: [],
+    created_at: 1,
+    updated_at: 1,
+  };
+  const chat: ChatSession = {
+    id: 'c1',
+    card_id: 'w1',
+    title: 'Test',
+    persona_id: 'p1',
+    active_leaf_id: 'm3',
+    active_children: {},
+    authors_note: 'Build suspense gradually.',
+    authors_note_depth: 1,
+    scan_depth: 4,
+    memory_interval: 8,
+    summary_interval: 12,
+    last_memory_msg_count: 0,
+    last_summary_msg_count: 0,
+    rolling_summary: 'Hero arrived before slack tide.',
+    auto_visualize_every: 0,
+    spicy_override: 'on',
+    created_at: 1,
+    updated_at: 1,
+  };
+  const persona: UserPersona = { id: 'p1', name: 'Rowan', bio: 'Courier', created_at: 1 };
+  const branch: ChatMessage[] = [
+    { id: 'm1', chat_id: 'c1', parent_id: null, role: 'assistant', content: 'Bell tolls.', created_at: 1, updated_at: 1 },
+    { id: 'm2', chat_id: 'c1', parent_id: 'm1', role: 'user', content: 'I check the chart.', created_at: 2, updated_at: 2 },
+    { id: 'm3', chat_id: 'c1', parent_id: 'm2', role: 'assistant', content: 'Kaelen nods.', created_at: 3, updated_at: 3 },
+  ];
+
+  const result = assemblePromptMessages({
+    card,
+    chat,
+    branchMessages: branch,
+    memories: [],
+    persona,
+    contextBudget: 4096,
+    maxTokens: 512,
+    spicyAppendix: 'Explicit mature prose allowed.',
+  });
+
+  // System prompt contains rolling summary, active NPC, <new_npc> rule, and spicy appendix
+  const sys = result.messages[0].content;
+  assert.ok(sys.includes('Hero arrived before slack tide.'));
+  assert.ok(sys.includes('Kaelen: Cartographer'));
+  assert.ok(sys.includes('<new_npc'));
+  assert.ok(sys.includes('Explicit mature prose allowed.'));
+
+  // Author's note injected at depth 1 from bottom of the history; the formatting reminder comes last.
+  const noteMsg = result.messages[result.messages.length - 3];
+  assert.equal(noteMsg.role, 'system');
+  assert.ok(noteMsg.content.includes('Build suspense gradually.'));
+  assert.equal(result.messages[result.messages.length - 2].content, 'Kaelen nods.');
+  const last = result.messages[result.messages.length - 1];
+  assert.equal(last.role, 'system');
+  assert.ok(last.content.includes(FORMATTING_REMINDER));
+});
+
+test('injectComfyWorkflowParams injects positive prompt, negative prompt, and seed into mapped nodes', () => {
+  const injected = injectComfyWorkflowParams(
+    DEFAULT_COMFY_WORKFLOW,
+    {
+      positive_node_id: '6',
+      positive_field: 'text',
+      negative_node_id: '7',
+      negative_field: 'text',
+      seed_node_id: '3',
+      seed_field: 'seed',
+    },
+    'moonlit archive, brass spectacles',
+    'blurry, watermark',
+    987654
+  ) as Record<string, { inputs: Record<string, unknown> }>;
+
+  assert.equal(injected['6'].inputs.text, 'moonlit archive, brass spectacles');
+  assert.equal(injected['7'].inputs.text, 'blurry, watermark');
+  assert.equal(injected['3'].inputs.seed, 987654);
+});
+
+test('parseStructuredTags extracts NPCs, locations and an AI scene image request', () => {
+  const raw = [
+    '[Narrator]',
+    'The gate groans open.',
+    '<new_npc name="Maren Voss" desc="Harbor lantern-keeper" visual="woman 40s, oilskin coat" />',
+    '<new_location name="Salt Wharf" desc="Fog-choked docks lined with rotting pilings" />',
+    '<scene_image prompt="lantern-lit wharf in heavy fog, a woman raising a brass lantern" />',
+  ].join('\n');
+  const parsed = parseStructuredTags(raw);
+  assert.equal(parsed.spawnedNpcs[0].name, 'Maren Voss');
+  assert.equal(parsed.spawnedLocations[0].name, 'Salt Wharf');
+  assert.ok(parsed.sceneImagePrompt?.includes('lantern-lit wharf'));
+  assert.equal(/<(new_npc|new_location|scene_image)/.test(parsed.cleanContent), false);
+  assert.ok(parsed.cleanContent.startsWith('[Narrator]'));
+});
+
+test('stripStructuredTagsForDisplay hides half-streamed tags', () => {
+  assert.equal(stripStructuredTagsForDisplay('He nods.\n<new_npc name="Pi'), 'He nods.');
+  assert.equal(stripStructuredTagsForDisplay('He nods.\n<sce'), 'He nods.');
+  assert.equal(stripStructuredTagsForDisplay('a < b and c'), 'a < b and c');
+});
+
+test('splitSpeakerSegments groups text under [Name] markers', () => {
+  const segs = splitSpeakerSegments(
+    'Rain hammers the roof.\n\n[Narrator]\nThe door opens.\n\n[Kaelen Orlov]\n"We leave at dawn." *If we live that long.*'
+  );
+  assert.equal(segs.length, 3);
+  assert.equal(segs[0].speaker, null);
+  assert.equal(segs[1].speaker, 'Narrator');
+  assert.equal(segs[2].speaker, 'Kaelen Orlov');
+  assert.ok(segs[2].text.startsWith('"We leave'));
+});
+
+test('prompt assembly: chat NPCs/locations included, summary always present, block order respected', () => {
+  const card: StoryCard = {
+    id: 'w1', type: 'world', name: 'Ashfall', description: 'Cliffs.', personality: '', scenario: '',
+    first_message: '', mes_example: '', system_prompt: '', visual_tags: '', lorebook: [
+      { id: 'l1', keys: [], content: 'The bells never stop.', enabled: true, constant: true },
+    ],
+    npcs: [{ id: 'n1', name: 'Kaelen', short_description: 'Cartographer', visual_tags: '', active_in_scene: true, created_at: 0 }],
+    locations: [{ id: 'loc1', name: 'Lantern Steps', description: 'Stairs.', created_at: 0 }],
+    tags: [], created_at: 0, updated_at: 0,
+  };
+  const chat = {
+    id: 'c1', card_id: 'w1', title: 't', persona_id: 'p', active_leaf_id: null, active_children: {},
+    authors_note: '', authors_note_depth: 2, scan_depth: 4, memory_interval: 8, summary_interval: 12,
+    last_memory_msg_count: 0, last_summary_msg_count: 0, rolling_summary: 'They met at the tavern.',
+    auto_visualize_every: 0, spicy_override: 'inherit', created_at: 0, updated_at: 0,
+    chat_npcs: [{ id: 'n2', name: 'Maren', short_description: 'Lantern-keeper', visual_tags: '', active_in_scene: false, created_at: 0 }],
+    chat_locations: [{ id: 'loc2', name: 'Salt Wharf', description: 'Docks.', created_at: 0 }],
+    npc_scene_overrides: { n1: false },
+  } as ChatSession;
+  const persona: UserPersona = { id: 'p', name: 'Rowan', bio: '', created_at: 0 };
+  const advanced = {
+    ...DEFAULT_ADVANCED_SETTINGS,
+    // Even an explicitly disabled summary block must still be injected.
+    block_order: DEFAULT_ADVANCED_SETTINGS.block_order.map((b) => (b.id === 'summary' ? { ...b, enabled: false } : b)),
+    post_history_instructions: 'Stay in present tense.',
+  };
+  const res = assemblePromptMessages({
+    card, chat, branchMessages: [], memories: [], persona, contextBudget: 8000, maxTokens: 400, advanced,
+  });
+  const sys = res.messages[0].content;
+  assert.ok(sys.includes('They met at the tavern.'));
+  assert.ok(sys.includes('Salt Wharf'));
+  assert.ok(sys.includes('Lantern Steps'));
+  assert.ok(sys.includes('## Elsewhere (not in the current scene)'));
+  assert.ok(sys.includes('- Kaelen: Cartographer'));
+  assert.ok(sys.includes('- Maren: Lantern-keeper'));
+  assert.ok(sys.includes('The bells never stop.'));
+  assert.ok(sys.indexOf('## Formatting Rules') > sys.indexOf('## World Premise'));
+  assert.ok(res.messages[res.messages.length - 1].content.startsWith('Stay in present tense.'));
+});
+
+test('custom prompts: the card replaces the app formatting rules and final instructions', () => {
+  const card: StoryCard = {
+    id: 'b', type: 'character', name: 'Brian', description: 'A survivor.', personality: '', scenario: '',
+    first_message: '', mes_example: '', system_prompt: 'Text messages only, as {{char}}.', visual_tags: '', lorebook: [],
+    npcs: [], tags: [], created_at: 0, updated_at: 0,
+    post_history_instructions: 'REMINDER: never write for {{user}}.', custom_prompts: true,
+  };
+  const chat = {
+    id: 'c', card_id: 'b', title: 't', persona_id: 'p', active_leaf_id: null, active_children: {},
+    authors_note: '', authors_note_depth: 2, scan_depth: 4, memory_interval: 8, summary_interval: 12,
+    last_memory_msg_count: 0, last_summary_msg_count: 0, rolling_summary: '', auto_visualize_every: 0,
+    spicy_override: 'inherit', created_at: 0, updated_at: 0,
+  } as ChatSession;
+  const persona: UserPersona = { id: 'p', name: 'Rowan', bio: '', created_at: 0 };
+  const advanced = {
+    ...DEFAULT_ADVANCED_SETTINGS,
+    formatting_rules: 'Use *asterisks* for actions.',
+    prose_rules: 'Vivid prose.',
+    post_history_instructions: 'Stay in present tense.',
+  };
+  const run = (c: StoryCard) =>
+    assemblePromptMessages({ card: c, chat, branchMessages: [], memories: [], persona, contextBudget: 8000, maxTokens: 400, advanced }).messages;
+
+  const custom = run(card);
+  assert.ok(custom[0].content.startsWith('Text messages only, as Brian.'));
+  assert.ok(!custom[0].content.includes('## Formatting Rules'));
+  assert.ok(!custom[0].content.includes('## Prose Rules'));
+  assert.ok(custom[custom.length - 1].content.startsWith('REMINDER: never write for Rowan.'));
+  // The app's reply length still applies; the app's formatting reminder does not.
+  assert.ok(custom[custom.length - 1].content.includes('Length: write about'));
+  assert.ok(!custom[custom.length - 1].content.includes('Formatting Rules'));
+
+  const off = run({ ...card, custom_prompts: false });
+  assert.ok(off[0].content.includes('## Formatting Rules'));
+  assert.ok(off[off.length - 1].content.startsWith('Stay in present tense.'));
+  assert.ok(off[off.length - 1].content.includes(FORMATTING_REMINDER));
+  // The card's final instructions still apply, before the app's formatting reminder.
+  const last = off[off.length - 1].content;
+  assert.ok(last.includes('REMINDER: never write for Rowan.'));
+  assert.ok(last.indexOf('REMINDER: never write') < last.indexOf(FORMATTING_REMINDER));
+});
+
+test('unwrapAsteriskNarration fixes replies wrapped in asterisks, leaves real thoughts', () => {
+  assert.equal(
+    unwrapAsteriskNarration('*She sets the folder down.*\n\n"Goodnight."\n\n*She turns toward the lane.*'),
+    'She sets the folder down.\n\n"Goodnight."\n\nShe turns toward the lane.'
+  );
+  assert.equal(
+    unwrapAsteriskNarration('*She sets the folder down.\n\n"Goodnight," she says.\n\nShe turns away.*'),
+    'She sets the folder down.\n\n"Goodnight," she says.\n\nShe turns away.'
+  );
+  assert.equal(
+    unwrapAsteriskNarration('[Rosanne Weeks]\n*She smiles.*\n*She waves.*\n<move_to name="Lane" />'),
+    '[Rosanne Weeks]\nShe smiles.\nShe waves.\n<move_to name="Lane" />'
+  );
+  const normal = 'She sets the folder down.\n\n*He has no idea.*\n\n"Goodnight."\n\nShe turns away.';
+  assert.equal(unwrapAsteriskNarration(normal), normal);
+  const inline = '*She smiles.* "Hi." *She waves.*\n\n*She leaves.* "Bye."';
+  assert.equal(unwrapAsteriskNarration(inline), inline);
+});
+
+test('group chat assembly: world scene + character members, responder and regeneration feedback', () => {
+  const base = {
+    personality: '', scenario: '', first_message: '', mes_example: '', system_prompt: '', visual_tags: '',
+    npcs: [], tags: [], created_at: 0, updated_at: 0,
+  };
+  const world: StoryCard = { ...base, id: 'w', type: 'world', name: 'Ashfall', description: 'Cliffs.', lorebook: [] };
+  const aria: StoryCard = {
+    ...base, id: 'a', type: 'character', name: 'Aria Vance', description: 'An archivist.',
+    lorebook: [{ id: 'la', keys: [], content: 'Aria owns a brass key.', enabled: true, constant: true }],
+  };
+  const chat = {
+    id: 'c', card_id: 'a', title: 't', persona_id: 'p', active_leaf_id: null, active_children: {},
+    authors_note: '', authors_note_depth: 2, scan_depth: 4, memory_interval: 8, summary_interval: 12,
+    last_memory_msg_count: 0, last_summary_msg_count: 0, rolling_summary: '', auto_visualize_every: 0,
+    spicy_override: 'inherit', created_at: 0, updated_at: 0, member_card_ids: ['w'],
+  } as ChatSession;
+  const persona: UserPersona = { id: 'p', name: 'Rowan', bio: '', created_at: 0 };
+  const res = assemblePromptMessages({
+    card: world, groupCards: [aria], chat, branchMessages: [], memories: [], persona,
+    contextBudget: 8000, maxTokens: 400, respondAs: 'Aria Vance', regenReason: 'Too long; she spoke for me.',
+  });
+  const sys = res.messages[0].content;
+  assert.ok(sys.includes('## World Premise'));
+  assert.ok(sys.includes('## Character: Aria Vance'));
+  assert.ok(sys.includes('Aria owns a brass key.'));
+  assert.ok(sys.includes('[Narrator]') || sys.includes('square brackets'));
+  const tail = res.messages.slice(-2).map((m) => m.content).join('\n');
+  assert.ok(tail.includes('write it as Aria Vance'));
+  assert.ok(tail.includes('Too long; she spoke for me.'));
+});
+
+test('NPC and location keywords: name parts, place words and own keywords, whole words only', () => {
+  assert.deepEqual(npcKeywords({ name: 'Dr. Julian Ward' }), ['Dr. Julian Ward', 'julian', 'ward']);
+  assert.ok(keywordHit(npcKeywords({ name: 'Lyndon Hunt' }), 'I saw Hunt at the library.'));
+  assert.ok(keywordHit(npcKeywords({ name: 'Izabelle Wilde', keywords: ['Izzy'] }), 'Izzy waved.'));
+  assert.ok(!keywordHit(npcKeywords({ name: 'Aron Rhodes' }), 'A rhododendron grows there.'));
+  assert.deepEqual(locationKeywords({ name: 'Gas Station & Corner Grocer' }), ['Gas Station & Corner Grocer', 'Station', 'Grocer']);
+  assert.deepEqual(locationKeywords({ name: "Anchor's Rest" }), ["Anchor's Rest", 'Rest']);
+  const pub = { name: "Anchor's Rest", keywords: ['bar', 'the pub'] };
+  assert.ok(keywordHit(locationKeywords(pub), 'Meet me at the bar later.'));
+  assert.ok(keywordHit(locationKeywords(pub), 'Two bars in town.'));
+  assert.ok(!keywordHit(locationKeywords(pub), 'He leaned on the barn door.'));
+  assert.ok(keywordHit(locationKeywords(pub), "We'll go to Anchor's Rest."));
+});
+
+test('first sentence keeps the short form of an entry', () => {
+  assert.equal(firstSentence('Lyndon Hunt is the head librarian. He hides things.'), 'Lyndon Hunt is the head librarian.');
+  assert.ok(firstSentence('word '.repeat(80)).endsWith('…'));
+});
+
+test('presence ignores people only named in dialogue or thoughts', () => {
+  const npcs = ['Rosanne Weeks', 'Phil Rothwell', 'Aron Rhodes'].map((name, i) => ({
+    id: `n${i}`, name, short_description: '', visual_tags: '', active_in_scene: true, created_at: 0,
+  }));
+  const greeting = '[Narrator]\nRosanne knocked.\n[Rosanne Weeks]\n"Phil Rothwell was by the steps. Aron\'s trawler is out."\n*Phil again.*';
+  assert.deepEqual(openingScenePresence(npcs, greeting), { n0: true, n1: false, n2: false });
+});
