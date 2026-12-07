@@ -56,6 +56,7 @@ import {
 import { conflictFields, findPromptConflicts, removeConflicts, type PromptConflict } from './services/llm/promptConflicts';
 import { PromptConflictReview } from './components/modals/PromptConflictReview';
 import { recordSentPrompt } from './services/llm/promptLog';
+import { UpdateBanner } from './components/ui/UpdateBanner';
 import {
   getImageProfileModel,
   isEffectiveSpicyMode,
@@ -2461,6 +2462,7 @@ export default function App() {
   return (
     <ToastProvider>
       <StudioShell />
+      <UpdateBanner />
     </ToastProvider>
   );
 }
