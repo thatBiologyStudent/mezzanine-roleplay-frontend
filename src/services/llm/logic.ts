@@ -733,6 +733,55 @@ export function getChatLocations(
   ];
 }
 
+/** Lowercase, "&" → "and", no leading "the", no punctuation: "The Pier & Breakwater" → "pier and breakwater". */
+function normalizeLocationName(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/['’]/g, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^the /, '');
+}
+
+/**
+ * The known location a model meant: exact first, then ignoring case, "the" and punctuation,
+ * then a unique name that contains the other ("the pier" → "The Pier & Breakwater").
+ */
+export function findLocationByName<T extends { location: WorldLocation }>(name: string, locations: T[]): T | null {
+  const key = normalizeLocationName(name);
+  if (!key) return null;
+  const exact = locations.find((l) => normalizeLocationName(l.location.name) === key);
+  if (exact) return exact;
+  if (key.length < 4) return null;
+  const partial = locations.filter((l) => {
+    const other = normalizeLocationName(l.location.name);
+    return other.length >= 4 && (other.includes(key) || key.includes(other));
+  });
+  return partial.length === 1 ? partial[0] : null;
+}
+
+/**
+ * World chats: a reminder right before the reply of where the scene is and how to report a
+ * move. The full rules sit far up the prompt, and models rarely act on them from there.
+ */
+export function locationReminder(currentName: string | null, hasKnownLocations: boolean): string {
+  const where = currentName
+    ? `The scene is currently at: ${currentName}.`
+    : hasKnownLocations
+      ? 'No current location is set yet. In this reply, end with <move_to name="Exact Location Name" /> for the known location the scene is in.'
+      : 'No location is set yet.';
+  const lines = [where];
+  if (hasKnownLocations) {
+    lines.push('If this reply moves the scene to another place from Known Locations, end it with <move_to name="Exact Location Name" />.');
+  }
+  lines.push(
+    'If it moves to a named place that is not among the Known Locations, end it with <new_location name="Location Name" desc="1-2 sentence description" /> instead.'
+  );
+  return lines.join(' ');
+}
+
 export function matchMemories(
   memories: MemoryEntry[],
   branchMessages: ChatMessage[],
@@ -1078,6 +1127,16 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
   // Then a short formatting reminder: models copy the style of the opening message and earlier
   // replies over a rule thousands of tokens up, so the rule is repeated right before the reply.
   const sinceImage = repliesSinceSceneImage(branchMessages);
+  const worldLocations = isWorld ? getChatLocations(card, chat) : [];
+  const locationReminderText =
+    isWorld &&
+    Boolean(adv.world_location_instruction.trim()) &&
+    adv.block_order.some((b) => b.id === 'tag_rules' && b.enabled)
+      ? locationReminder(
+          worldLocations.find((l) => l.location.id === chat.current_location_id)?.location.name ?? null,
+          worldLocations.length > 0
+        )
+      : '';
   const sceneImageDue =
     allowSceneImages &&
     Boolean(adv.scene_image_instruction.trim()) &&
@@ -1093,6 +1152,7 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
     cardTakesOver ? card.post_history_instructions?.trim() ?? '' : adv.post_history_instructions.trim(),
     !cardTakesOver && cardPromptsApply ? card.post_history_instructions?.trim() ?? '' : '',
     sceneImageDue ? sceneImageReminder(sinceImage) : '',
+    locationReminderText,
     formattingActive ? `${FORMATTING_REMINDER}\n${adv.formatting_rules.trim()}` : '',
     responseLengthInstruction(adv),
     bannedPromptSection(parseBannedList(adv.banned_phrases)),

@@ -13,7 +13,7 @@ interface TaskModelSelectProps {
   className?: string;
 }
 
-/** Compact "which model runs this" picker for AI helpers. Defaults to Settings â†’ Default Models. */
+/** Compact "which model runs this" picker for AI helpers. Defaults to Settings → Default Models. */
 export function TaskModelSelect({ settings, task, spicy, chat, value, onChange, className }: TaskModelSelectProps) {
   const fallback = resolveTaskTextModel(settings, task, spicy, chat);
   return (
@@ -26,7 +26,7 @@ export function TaskModelSelect({ settings, task, spicy, chat, value, onChange, 
         aria-label="Model for this task"
         className="min-w-0 flex-1 truncate rounded-md border border-[#2A2A34] bg-[#0E0E12] px-2 py-1 text-[11px] text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
       >
-        <option value="">Default Â· {fallback.label}</option>
+        <option value="">Default · {fallback.label}</option>
         {settings.saved_text_models.map((m) => (
           <option key={m.id} value={m.id}>
             {savedModelLabel(m, settings)}

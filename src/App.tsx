@@ -35,6 +35,7 @@ import {
   flattenSpeakerMarkers,
   getActiveBranchMessages,
   getChatLocations,
+  findLocationByName,
   findKnownNpc,
   getChatRoster,
   computeScenePresence,
@@ -1378,6 +1379,7 @@ function StudioShell() {
       const spawnedNames: string[] = [];
       const spawnedLocationNames: string[] = [];
       let freshChat = (await db.chats.get(chat.id)) ?? chat;
+      let movedToKnown: string | null = null;
 
       // World Mode: AI-introduced NPCs and locations belong to this chat, never to the card.
       if (card.type === 'world' && (spawnedNpcs.length > 0 || spawnedLocations.length > 0)) {
@@ -1410,16 +1412,17 @@ function StudioShell() {
           spawnedNames.push(spawned.name);
         }
 
-        const knownLocNames = new Set(
-          [...(freshCard.locations ?? []), ...(freshChat.chat_locations ?? [])].map((l) =>
-            l.name.trim().toLowerCase()
-          )
-        );
         const newLocations: WorldLocation[] = [];
         for (const loc of spawnedLocations) {
-          const key = loc.name.trim().toLowerCase();
-          if (knownLocNames.has(key)) continue;
-          knownLocNames.add(key);
+          // A "new" place the world already has is a move there.
+          const existing = findLocationByName(loc.name, [
+            ...getChatLocations(freshCard, freshChat),
+            ...newLocations.map((location) => ({ location })),
+          ]);
+          if (existing) {
+            movedToKnown = existing.location.name;
+            continue;
+          }
           newLocations.push({
             id: `loc-${crypto.randomUUID().slice(0, 8)}`,
             name: loc.name,
@@ -1555,11 +1558,23 @@ function StudioShell() {
       }
 
       // Worlds: the scene moved to a known place.
-      if (card.type === 'world' && movedTo) {
+      const moveTarget = movedTo ?? movedToKnown;
+      if (card.type === 'world' && moveTarget) {
         const freshCard = (await db.cards.get(card.id)) ?? card;
-        const target = getChatLocations(freshCard, freshChat).find(
-          (l) => l.location.name.trim().toLowerCase() === movedTo.trim().toLowerCase()
-        );
+        let target = findLocationByName(moveTarget, getChatLocations(freshCard, freshChat));
+        if (!target && movedTo) {
+          // <move_to> named a place the world doesn't have yet: add it.
+          const created: WorldLocation = {
+            id: `loc-${crypto.randomUUID().slice(0, 8)}`,
+            name: movedTo.trim(),
+            description: '',
+            created_at: Date.now(),
+          };
+          const chatLocations = [...(freshChat.chat_locations ?? []), created];
+          await db.chats.update(chat.id, { chat_locations: chatLocations });
+          freshChat = { ...freshChat, chat_locations: chatLocations };
+          target = { location: created, source: 'chat' };
+        }
         if (target && target.location.id !== freshChat.current_location_id) {
           await db.chats.update(chat.id, { current_location_id: target.location.id });
           await db.messages.update(finalizedMsg.id, { moved_to: target.location.name });

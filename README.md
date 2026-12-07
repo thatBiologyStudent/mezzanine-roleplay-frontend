@@ -7,7 +7,11 @@
 **A local-first roleplay client for Windows and Android.**
 Bring your own model, keep your stories on your own devices.
 
-[Download the latest release](https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases) · Alpha
+<a href="https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases/download/v0.1.0/Mezzanine_0.1.0_x64-setup.exe"><img src="https://img.shields.io/badge/Download-Windows-D99B3E?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows" height="40" /></a>
+&nbsp;
+<a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend"><img src="https://img.shields.io/badge/Get_it_on-Obtainium-6750A4?style=for-the-badge&logo=android&logoColor=white" alt="Get it on Obtainium" height="40" /></a>
+
+[All releases](https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases) · Alpha · GPL-3.0
 
 </div>
 
@@ -98,3 +102,7 @@ bunx tauri android build --apk --target aarch64
 Tests: `bunx tsx --test "src/**/*.test.ts"`
 
 Built with React, Vite, Tailwind, Dexie (IndexedDB) and Tauri 2.
+
+## License
+
+Mezzanine is free software, licensed under the [GNU General Public License v3.0 or later](LICENSE).

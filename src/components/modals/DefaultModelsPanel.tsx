@@ -41,7 +41,7 @@ export function DefaultModelsPanel({ draft, setDraft, onOpenModels }: DefaultMod
       const r = resolveActiveTextProvider(draft, task === 'chat_spicy');
       if (r.savedModel) return savedModelLabel(r.savedModel, draft);
       return r.provider.model
-        ? `${r.provider.model} Â· ${hostLabel(r.provider.base_url)} (provider fields)`
+        ? `${r.provider.model} · ${hostLabel(r.provider.base_url)} (provider fields)`
         : 'Nothing set';
     }
     return resolveTaskTextModel(draft, task, false).label;
