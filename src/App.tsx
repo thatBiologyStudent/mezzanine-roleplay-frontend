@@ -1547,8 +1547,20 @@ function StudioShell() {
         const settled = threads.filter(
           (t) => t.status === 'resolved' && before.some((b) => b.id === t.id && b.status !== 'resolved')
         );
-        if (added.length > 0) notify({ type: 'info', title: added.length > 1 ? 'New story threads' : 'New story thread' });
-        if (settled.length > 0) notify({ type: 'success', title: settled.length > 1 ? 'Story threads resolved' : 'Story thread resolved' });
+        if (added.length > 0) {
+          notify({
+            type: 'info',
+            title: added.length > 1 ? 'New story threads' : 'New story thread',
+            description: added.map((t) => t.title).join(', '),
+          });
+        }
+        if (settled.length > 0) {
+          notify({
+            type: 'success',
+            title: settled.length > 1 ? 'Story threads resolved' : 'Story thread resolved',
+            description: settled.map((t) => t.title).join(', '),
+          });
+        }
         if (added.length > 0 || settled.length > 0) {
           await db.messages.update(finalizedMsg.id, {
             threads_opened: added.length > 0 ? added.map((t) => t.title) : undefined,
@@ -1578,6 +1590,7 @@ function StudioShell() {
         if (target && target.location.id !== freshChat.current_location_id) {
           await db.chats.update(chat.id, { current_location_id: target.location.id });
           await db.messages.update(finalizedMsg.id, { moved_to: target.location.name });
+          notify({ type: 'info', title: 'Scene moved', description: target.location.name });
           freshChat = { ...freshChat, current_location_id: target.location.id };
         }
       }

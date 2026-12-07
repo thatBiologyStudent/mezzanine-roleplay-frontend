@@ -26,3 +26,20 @@ test('latest release skips drafts and non-version tags', () => {
   assert.equal(latest?.tag, 'v0.1.1-alpha.1');
   assert.equal(pickLatestRelease([]), null);
 });
+
+test('the Windows installer link comes from the release assets', () => {
+  const latest = pickLatestRelease([
+    {
+      tag_name: 'v0.1.2',
+      name: 'x',
+      html_url: 'https://x',
+      draft: false,
+      prerelease: true,
+      assets: [
+        { name: 'Mezzanine_0.1.2_x64.msi', browser_download_url: 'https://dl/msi' },
+        { name: 'Mezzanine_0.1.2_x64-setup.exe', browser_download_url: 'https://dl/exe' },
+      ],
+    },
+  ]);
+  assert.equal(latest?.installerUrl, 'https://dl/exe');
+});

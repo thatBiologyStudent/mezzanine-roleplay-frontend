@@ -1,5 +1,6 @@
 mod storage;
 mod sync;
+mod update;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -16,7 +17,8 @@ pub fn run() {
       sync::sync_local_addresses,
       storage::storage_info,
       storage::storage_pick,
-      storage::storage_set
+      storage::storage_set,
+      update::install_update
     ])
     .setup(|app| {
       // The window is created here, not from the config, so a chosen data folder

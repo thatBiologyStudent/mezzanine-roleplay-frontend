@@ -12,6 +12,8 @@ export interface ReleaseInfo {
   name: string;
   url: string;
   prerelease: boolean;
+  /** Direct link to the Windows installer, when the release has one. */
+  installerUrl?: string;
 }
 
 interface GithubRelease {
@@ -20,6 +22,7 @@ interface GithubRelease {
   html_url: string;
   draft: boolean;
   prerelease: boolean;
+  assets?: Array<{ name: string; browser_download_url: string }>;
 }
 
 type Version = { core: [number, number, number]; pre: string };
@@ -69,6 +72,7 @@ export function pickLatestRelease(releases: GithubRelease[]): ReleaseInfo | null
       name: r.name?.trim() || r.tag_name,
       url: r.html_url,
       prerelease: r.prerelease,
+      installerUrl: r.assets?.find((a) => /_x64-setup\.exe$/i.test(a.name))?.browser_download_url,
     };
     if (!best || compareVersions(info.version, best.version) > 0) best = info;
   }

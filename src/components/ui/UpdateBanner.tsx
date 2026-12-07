@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Download, X } from 'lucide-react';
+import { Download, Loader2, X } from 'lucide-react';
 import { isTauriRuntime } from '../../services/platform/http';
 import { checkForUpdate, dismissUpdate, isUpdateDismissed, type ReleaseInfo } from '../../services/updates';
 
@@ -15,6 +15,22 @@ function isAndroid(): boolean {
  */
 export function UpdateBanner() {
   const [release, setRelease] = useState<ReleaseInfo | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Download the installer and run it in update mode: it installs over this version
+  // (no "uninstall first" page) and restarts Mezzanine when done.
+  const updateNow = async (url: string) => {
+    setInstalling(true);
+    setError(null);
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('install_update', { url });
+    } catch (err) {
+      setError(String(err));
+      setInstalling(false);
+    }
+  };
 
   useEffect(() => {
     if (!isTauriRuntime() || isAndroid()) return;
@@ -40,19 +56,47 @@ export function UpdateBanner() {
       className="fixed left-1/2 top-3 z-[95] flex max-w-[calc(100vw-1.5rem)] -translate-x-1/2 items-center gap-3 rounded-xl border border-[#D99B3E]/50 bg-[#1F1A12] px-4 py-2.5 text-sm text-[#F6E8CC] shadow-lg"
     >
       <span>
-        <strong className="font-semibold">{release.name}</strong> is available.
+        {installing ? (
+          <>Downloading <strong className="font-semibold">{release.name}</strong>. Mezzanine restarts when it&apos;s installed.</>
+        ) : error ? (
+          <span className="text-[#F0A3AC]">{error}</span>
+        ) : (
+          <>
+            <strong className="font-semibold">{release.name}</strong> is available.
+          </>
+        )}
       </span>
+      {release.installerUrl && (
+        <button
+          type="button"
+          disabled={installing}
+          onClick={() => void updateNow(release.installerUrl!)}
+          className="inline-flex items-center gap-1 rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#1A140A] hover:bg-[#E5AA52] disabled:opacity-60"
+        >
+          {installing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+          {installing ? 'Updating…' : 'Update now'}
+        </button>
+      )}
       <a
         href={release.url}
         target="_blank"
         rel="noreferrer"
-        className="inline-flex items-center gap-1 rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#1A140A] hover:bg-[#E5AA52]"
+        className={
+          release.installerUrl
+            ? 'text-xs font-medium text-[#F6E8CC] underline-offset-2 hover:underline'
+            : 'inline-flex items-center gap-1 rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#1A140A] hover:bg-[#E5AA52]'
+        }
       >
-        <Download className="h-3.5 w-3.5" />
-        Download
+        {release.installerUrl ? "What's new" : (
+          <>
+            <Download className="h-3.5 w-3.5" />
+            Download
+          </>
+        )}
       </a>
       <button
         type="button"
+        disabled={installing}
         onClick={() => {
           dismissUpdate(release.tag);
           setRelease(null);
