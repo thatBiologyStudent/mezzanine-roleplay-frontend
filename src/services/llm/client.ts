@@ -348,6 +348,17 @@ export function parseModelJson<T = unknown>(raw: string): T {
   try {
     return JSON.parse(block) as T;
   } catch (firstErr) {
+    // The commonest slip: a trailing comma before } or ] (only outside strings).
+    const noTrailingCommas = block.replace(/("(?:[^"\\]|\\.)*")|,\s*([}\]])/g, (m, str: string, close: string) =>
+      str ?? close
+    );
+    if (noTrailingCommas !== block) {
+      try {
+        return JSON.parse(noTrailingCommas) as T;
+      } catch {
+        // fall through
+      }
+    }
     const start = block.search(/[[{]/);
     const repaired = start >= 0 ? repairTruncatedJson(block.slice(start)) : null;
     if (repaired) {

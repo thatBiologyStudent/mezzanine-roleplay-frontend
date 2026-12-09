@@ -1375,8 +1375,23 @@ function StudioShell() {
         Boolean(settings.advanced.formatting_rules.trim()) &&
         (card.message_style ?? 'prose') === 'prose';
       const houseStyleFix = (text: string) => (appFormatting ? unwrapAsteriskNarration(text) : text);
-      const { cleanContent, spawnedNpcs, spawnedLocations, sceneImagePrompt, threadsOpened, threadsResolved, movedTo } =
+      const { cleanContent, spawnedNpcs, spawnedLocations, sceneImagePrompt, threadsOpened, threadsResolved, movedTo, malformedTags } =
         parseStructuredTags(finalRaw);
+      if (malformedTags.length > 0) {
+        const what: Record<string, string> = {
+          scene_image: 'scene picture',
+          new_npc: 'new character',
+          new_location: 'new location',
+          move_to: 'scene move',
+          thread_open: 'story thread',
+          thread_resolve: 'resolved thread',
+        };
+        notify({
+          type: 'warning',
+          title: 'A tag in this reply was malformed',
+          description: `Couldn't read the ${malformedTags.map((t) => what[t] ?? t).join(', ')} tag, so it was skipped. Fix it with Edit, or regenerate.`,
+        });
+      }
       const spawnedNames: string[] = [];
       const spawnedLocationNames: string[] = [];
       let freshChat = (await db.chats.get(chat.id)) ?? chat;

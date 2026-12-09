@@ -228,7 +228,13 @@ function stripTag(
   tagName: string,
   onTag: (attrs: Record<string, string>) => void
 ): string {
-  const tagRegex = new RegExp(`<${tagName}\\b([^>]*?)(?:\\/>|>\\s*<\\/${tagName}>|>)`, 'gi');
+  // Quoted values may hold '>'; a tag left unclosed at the very end of the reply still counts.
+  const tagRegex = new RegExp(
+    // A line break only continues the tag when another attribute or the close follows, so a
+    // tag missing its '>' mid-reply never swallows the story after it.
+    `<${tagName}\\b((?:"[^"]*"|'[^']*'|[^>"'\\n]|\\n(?=\\s*(?:\\w+\\s*=|\\/?>)))*?)(?:\\/>|>\\s*<\\/${tagName}>|>|$)`,
+    'gi'
+  );
   return content.replace(tagRegex, (_match, attrText: string) => {
     onTag(parseTagAttributes(attrText));
     return '';
@@ -251,10 +257,54 @@ export interface ParsedStructuredTags {
   threadsResolved: string[];
   /** A known location the scene moved to (<move_to name="..."/>). */
   movedTo: string | null;
+  /** Tags still too broken to read after repair (their names). */
+  malformedTags: string[];
+}
+
+const STRUCTURED_TAG_NAMES = ['new_npc', 'new_location', 'scene_image', 'thread_open', 'thread_resolve', 'move_to'];
+
+/**
+ * Fix the usual ways a model mangles a tag before it is read: a `<` left at the end of the
+ * line above (`…paragraph.<` then `scene_image prompt="…" />`), spaces inside the brackets
+ * (`< scene_image`, `< /scene_image >`), a missing `<` at the start of a line, `/ >`,
+ * a tag wrapped in backticks, and curly quotes around the values.
+ */
+export function repairStructuredTags(text: string): string {
+  const names = STRUCTURED_TAG_NAMES.join('|');
+  let out = text
+    // `<` stranded before a line break: `…paragraph.<\nscene_image …` → `…paragraph.\n<scene_image …`
+    .replace(new RegExp(`<[ \\t]*(\\r?\\n)[ \\t]*(${names})\\b`, 'gi'), '$1<$2')
+    .replace(new RegExp(`<[ \\t]+(${names})\\b`, 'gi'), '<$1')
+    .replace(new RegExp(`<[ \\t]*\\/[ \\t]*(${names})[ \\t]*>`, 'gi'), '</$1>')
+    // No `<` at all: a line that starts with the tag name and an attribute.
+    .replace(new RegExp(`(^|\\n)([ \\t]*)(${names})(\\s+\\w+\\s*=\\s*["“'])`, 'gi'), '$1$2<$3$4')
+    // `/ >` → `/>`
+    .replace(new RegExp(`(<(?:${names})\\b[^<>]*?)\\/[ \\t]+>`, 'gi'), '$1/>');
+  // Backticks around a whole tag would otherwise be left behind as stray backticks.
+  out = out.replace(new RegExp('`+(<(?:' + names + ')\\b[^`]*?(?:\\/>|>))`+', 'gi'), '$1');
+  // Curly quotes around a tag's values.
+  out = out.replace(new RegExp(`<(?:${names})\\b[^<>]*>?`, 'gi'), (tag) =>
+    tag.replace(/(\w+\s*=\s*)[“”]([^“”"]*)[“”]/g, '$1"$2"')
+  );
+  return out;
+}
+
+/**
+ * Tag-like leftovers in a reply after its tags were read: a tag too broken to make sense of.
+ * Returns the tag names, so the app can say which one was lost instead of failing silently.
+ */
+export function findMalformedTags(cleanContent: string): string[] {
+  const names = STRUCTURED_TAG_NAMES.join('|');
+  const found = new Set<string>();
+  const re = new RegExp(`(?:<\\s*\\/?\\s*|\\b)(${names})\\b(?=\\s*(?:\\w+\\s*=|\\/?>|$))`, 'gi');
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(cleanContent)) !== null) found.add(m[1].toLowerCase());
+  return [...found];
 }
 
 /** Parse and strip every structured tag the model may emit (<new_npc>, <new_location>, <scene_image>). */
 export function parseStructuredTags(rawContent: string): ParsedStructuredTags {
+  rawContent = repairStructuredTags(rawContent);
   const spawnedNpcs: ParsedSpawnedNpc[] = [];
   const spawnedLocations: ParsedSpawnedLocation[] = [];
   let sceneImagePrompt: string | null = null;
@@ -292,8 +342,12 @@ export function parseStructuredTags(rawContent: string): ParsedStructuredTags {
     if (attrs.name) movedTo = attrs.name;
   });
 
+  // A lone `<` left at a line end with nothing after it.
+  content = content.replace(/[ \t]*<[ \t]*(?=\r?\n|$)/g, '');
+  const cleanContent = content.replace(/\n{3,}/g, '\n\n').trim();
   return {
-    cleanContent: content.replace(/\n{3,}/g, '\n\n').trim(),
+    cleanContent,
+    malformedTags: findMalformedTags(cleanContent),
     spawnedNpcs,
     spawnedLocations,
     sceneImagePrompt,
@@ -303,7 +357,7 @@ export function parseStructuredTags(rawContent: string): ParsedStructuredTags {
   };
 }
 
-const STRUCTURED_TAGS = ['new_npc', 'new_location', 'scene_image', 'thread_open', 'thread_resolve', 'move_to'];
+const STRUCTURED_TAGS = STRUCTURED_TAG_NAMES;
 
 /** A trailing `<…` that may still grow into one of the structured tags while streaming. */
 function isPartialStructuredTag(fragment: string): boolean {
@@ -336,7 +390,7 @@ const OPEN_TAG_REGEX = new RegExp(`<(${TAG_NAMES})\\b[^>]*(?:>|$)`, 'gi');
 const CLOSE_TAG_REGEX = new RegExp(`</(${TAG_NAMES})>`, 'gi');
 
 export function stripStructuredTagsForDisplay(content: string): string {
-  return content
+  return repairStructuredTags(content)
     .replace(OPEN_TAG_REGEX, '')
     .replace(CLOSE_TAG_REGEX, '')
     .replace(/<[a-z_]*$/i, (frag) => (isPartialStructuredTag(frag) ? '' : frag))
