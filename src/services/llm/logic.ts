@@ -138,6 +138,30 @@ export function buildGreetingMessages(
   }));
 }
 
+/**
+ * Greetings are filled in with the persona's name when the chat starts. After switching
+ * persona, put the new name in the openings (whole words only), so the scene doesn't keep
+ * addressing the old one. Returns only the greetings that changed.
+ */
+export function renameInGreetings(
+  messages: Pick<ChatMessage, 'id' | 'parent_id' | 'role' | 'content'>[],
+  oldName: string,
+  newName: string
+): Array<{ id: string; content: string }> {
+  const from = oldName.trim();
+  const to = newName.trim();
+  if (!from || !to || from === to) return [];
+  const escaped = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, 'gu');
+  const changed: Array<{ id: string; content: string }> = [];
+  for (const m of messages) {
+    if (m.parent_id !== null || m.role !== 'assistant') continue;
+    const content = m.content.replace(pattern, to);
+    if (content !== m.content) changed.push({ id: m.id, content });
+  }
+  return changed;
+}
+
 export function getSiblingsForMessage(
   allMessages: ChatMessage[],
   message: ChatMessage

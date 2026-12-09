@@ -44,6 +44,7 @@ import {
   impersonateInstruction,
   cleanImpersonation,
   buildGreetingMessages,
+  renameInGreetings,
   openingScenePresence,
   getSiblingsForMessage,
   parseStructuredTags,
@@ -2344,7 +2345,19 @@ function StudioShell() {
         onRemoveSceneImage={handleRemoveSceneImage}
         onSwitchPersona={(personaId) => {
           if (!activeChat) return;
+          const oldName = activePersona?.name ?? '';
+          const newName = personas.find((p) => p.id === personaId)?.name ?? '';
           void db.chats.update(activeChat.id, { persona_id: personaId });
+          // The openings were written with the old persona's name: swap in the new one.
+          void (async () => {
+            const msgs = await db.messages.where('chat_id').equals(activeChat.id).toArray();
+            const renamed = renameInGreetings(msgs, oldName, newName);
+            if (renamed.length === 0) return;
+            const now = Date.now();
+            await db.transaction('rw', db.messages, async () => {
+              for (const r of renamed) await db.messages.update(r.id, { content: r.content, updated_at: now });
+            });
+          })().catch((err) => console.error('Could not rename the persona in the greeting', err));
           // The card remembers this persona for its next chats.
           const target = sceneCard ?? activeCard;
           if (target) void db.cards.update(target.id, { preferred_persona_id: personaId });
