@@ -4,11 +4,13 @@ import { assistCardFieldWithAI, type FieldAssistAction } from '../../services/ll
 import { resolveTaskTextModel } from '../../services/llm/presets';
 import type { AppSettings, UserPersona } from '../../types';
 import { useToast } from '../ui/ToastProvider';
+import { PersonaFitDialog } from './PersonaFitDialog';
 
 type Field = 'bio' | 'appearance';
 
-const OPTIONS: Record<Field, Array<{ id: FieldAssistAction; label: string; from?: Field }>> = {
+const OPTIONS: Record<Field, Array<{ id: FieldAssistAction | 'fit_card'; label: string; from?: Field }>> = {
   bio: [
+    { id: 'fit_card', label: 'Fit to a Card…' },
     { id: 'expand', label: 'Expand with Detail' },
     { id: 'condense', label: 'Condense for Tokens' },
     { id: 'rewrite_tone', label: 'Rewrite Literary Tone' },
@@ -47,6 +49,7 @@ export function PersonaAssistField({
   const [value, setValue] = useState(persona[field] ?? '');
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [fitting, setFitting] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
   // Follow outside changes (sync, another field's assist) unless the user is mid-edit.
@@ -63,8 +66,12 @@ export function PersonaAssistField({
     return () => document.removeEventListener('mousedown', close);
   }, [menuOpen]);
 
-  const run = async (action: FieldAssistAction, from?: Field) => {
+  const run = async (action: FieldAssistAction | 'fit_card', from?: Field) => {
     setMenuOpen(false);
+    if (action === 'fit_card') {
+      setFitting(true);
+      return;
+    }
     const source = from ? (persona[from] ?? '') : value;
     if (!source.trim()) {
       notify({
@@ -115,7 +122,7 @@ export function PersonaAssistField({
             <ChevronDown className={`h-3 w-3 transition-transform ${menuOpen ? 'rotate-180' : ''}`} aria-hidden="true" />
           </button>
           {menuOpen && (
-            <div className="absolute top-full right-0 z-20 mt-1 w-44 rounded-lg border border-[#2E2E38] bg-[#17171E] p-1 shadow-xl">
+            <div className="absolute top-full right-0 z-20 mt-1 w-48 rounded-lg border border-[#2E2E38] bg-[#17171E] p-1 shadow-xl">
               {OPTIONS[field].map((opt) => (
                 <button
                   key={opt.id}
@@ -142,6 +149,17 @@ export function PersonaAssistField({
         }}
         className="w-full rounded-md border border-[#262630] bg-[#0E0E12] p-2 text-xs text-[#CFCBC0] disabled:opacity-60"
       />
+      {fitting && (
+        <PersonaFitDialog
+          persona={persona}
+          settings={settings}
+          onApply={(patch) => {
+            setValue(patch[field] ?? '');
+            onSave(patch);
+          }}
+          onClose={() => setFitting(false)}
+        />
+      )}
     </div>
   );
 }
