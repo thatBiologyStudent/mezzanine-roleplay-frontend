@@ -103,6 +103,35 @@ export interface StreamCompletionOptions {
   onToken: (delta: string, fullText: string) => void;
   /** The model's thinking so far (reasoning fields or a leading <think> block). */
   onReasoning?: (fullReasoning: string) => void;
+  /** Token counts the provider reported for this request (not every provider sends them). */
+  onUsage?: (usage: TokenUsage) => void;
+}
+
+export interface TokenUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  reasoning_tokens?: number;
+  cached_tokens?: number;
+}
+
+/** Reads an OpenAI-style `usage` object; null when it has no counts. */
+export function readUsage(raw: unknown): TokenUsage | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const u = raw as {
+    prompt_tokens?: unknown;
+    completion_tokens?: unknown;
+    completion_tokens_details?: { reasoning_tokens?: unknown } | null;
+    prompt_tokens_details?: { cached_tokens?: unknown } | null;
+  };
+  if (typeof u.prompt_tokens !== 'number' || typeof u.completion_tokens !== 'number') return null;
+  const reasoning = u.completion_tokens_details?.reasoning_tokens;
+  const cached = u.prompt_tokens_details?.cached_tokens;
+  return {
+    prompt_tokens: u.prompt_tokens,
+    completion_tokens: u.completion_tokens,
+    ...(typeof reasoning === 'number' && reasoning > 0 ? { reasoning_tokens: reasoning } : {}),
+    ...(typeof cached === 'number' && cached > 0 ? { cached_tokens: cached } : {}),
+  };
 }
 
 /** Request fields for a reasoning effort: OpenRouter's `reasoning` object, else `reasoning_effort`. */
@@ -125,7 +154,7 @@ export function splitThinking(text: string): { reasoning: string; content: strin
 }
 
 export async function streamChatCompletion(options: StreamCompletionOptions): Promise<string> {
-  const { baseUrl, apiKey, model, messages, sampling, signal, onToken, onReasoning } = options;
+  const { baseUrl, apiKey, model, messages, sampling, signal, onToken, onReasoning, onUsage } = options;
   const cleanBase = trimTrailingSlash(baseUrl);
   if (!cleanBase) throw new Error('Provider Base URL is not configured.');
   if (!model.trim()) throw new Error('No model selected. Configure a model in Settings.');
@@ -141,6 +170,8 @@ export async function streamChatCompletion(options: StreamCompletionOptions): Pr
     frequency_penalty: sampling.frequency_penalty,
     max_tokens: sampling.max_tokens,
     ...reasoningBody(cleanBase, sampling.reasoning_effort),
+    // OpenAI only reports token counts in a stream when asked; OpenRouter always does.
+    ...(/api\.openai\.com/i.test(cleanBase) ? { stream_options: { include_usage: true } } : {}),
   };
 
   if (sampling.min_p > 0) {
@@ -163,7 +194,10 @@ export async function streamChatCompletion(options: StreamCompletionOptions): Pr
   if (!res.body || contentType.includes('application/json')) {
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string; reasoning_content?: string; reasoning?: string }; text?: string }>;
+      usage?: unknown;
     };
+    const usage = readUsage(data.usage);
+    if (usage) onUsage?.(usage);
     const msg = data.choices?.[0]?.message;
     const split = splitThinking(msg?.content ?? data.choices?.[0]?.text ?? '');
     const thinking = [msg?.reasoning_content ?? msg?.reasoning ?? '', split.reasoning].filter(Boolean).join('\n\n');
@@ -202,12 +236,15 @@ export async function streamChatCompletion(options: StreamCompletionOptions): Pr
       }
       try {
         const parsed = JSON.parse(payload) as {
+          usage?: unknown;
           choices?: Array<{
             delta?: { content?: string; reasoning_content?: string; reasoning?: string };
             message?: { content?: string };
             text?: string;
           }>;
         };
+        const usage = readUsage(parsed.usage);
+        if (usage) onUsage?.(usage);
         const delta =
           parsed.choices?.[0]?.delta?.content ??
           parsed.choices?.[0]?.text ??
@@ -484,7 +521,7 @@ Length: at most about ${words} words. While the record fits, keep detail; when i
       },
       {
         role: 'user',
-        content: `Previous summary:\n${params.previousSummary || '(none yet)'}\n\nNew events:\n${params.recentTranscript}`,
+        content: `Previous summary (${countWords(params.previousSummary)} words):\n${params.previousSummary || '(none yet)'}\n\nNew events:\n${params.recentTranscript}\n\nWrite the updated summary in at most ${words} words.`,
       },
     ],
   });
@@ -492,7 +529,45 @@ Length: at most about ${words} words. While the record fits, keep detail; when i
   if (lastFinishReason === 'length') {
     throw new Error('The summary was cut off by the model\'s output limit; the previous summary was kept. Try a model with a larger output limit for summaries.');
   }
-  return summary;
+  return enforceSummaryLength(summary, words, params);
+}
+
+export function countWords(text: string): number {
+  return text.trim() ? text.trim().split(/\s+/).length : 0;
+}
+
+/**
+ * Models treat a word limit as a suggestion, and summaries creep longer with every update.
+ * Over the limit (10% slack), ask for a condensed version, up to twice.
+ */
+async function enforceSummaryLength(
+  summary: string,
+  words: number,
+  model: { baseUrl: string; apiKey: string; model: string }
+): Promise<string> {
+  let best = summary.trim();
+  for (let attempt = 0; attempt < 2 && countWords(best) > words * 1.1; attempt++) {
+    const current = countWords(best);
+    const condensed = await completeText({
+      baseUrl: model.baseUrl,
+      apiKey: model.apiKey,
+      model: model.model,
+      temperature: 0.2,
+      maxTokens: Math.ceil(words * 1.4) + 6000,
+      timeoutMs: 240000,
+      messages: [
+        {
+          role: 'system',
+          content: `Condense this story summary from ${current} to at most ${Math.round(words * 0.95)} words. Condense the oldest events hardest and keep recent ones detailed. Keep every name, open thread, promise, secret and anything still affecting the story; drop scenery, repetition and resolved minor details. Output ONLY the condensed summary.`,
+        },
+        { role: 'user', content: best },
+      ],
+    });
+    const text = condensed.trim();
+    if (lastFinishReason === 'length' || !text || countWords(text) >= current) break;
+    best = text;
+  }
+  return best;
 }
 
 export interface CharacterStateUpdate {

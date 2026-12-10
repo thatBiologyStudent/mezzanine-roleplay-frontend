@@ -1,16 +1,18 @@
 import { useState } from 'react';
 import {
+  BarChart3,
   Check,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   GitFork,
   Image as ImageIcon,
   Loader2,
+  MessageSquareText,
   Pencil,
   RefreshCw,
   Send,
   Trash2,
+  UserSearch,
   X,
 } from 'lucide-react';
 import type { ChatMessage, MessageStyle, StoryCard, UserPersona } from '../../types';
@@ -19,8 +21,8 @@ import type { ProseTone } from '../ui/ProseRenderer';
 import { splitSpeakerSegments, stripStructuredTagsForDisplay } from '../../services/llm/logic';
 import { AvatarImage } from '../ui/AvatarImage';
 import { ProseRenderer } from '../ui/ProseRenderer';
-import { getSentPrompt, sentPromptText } from '../../services/llm/promptLog';
-import { copyText } from '../../services/platform/clipboard';
+import { MessageMenu } from './MessageMenu';
+import { TokenBreakdownDialog } from './TokenBreakdownDialog';
 
 export interface SpeakerPortrait {
   name: string;
@@ -54,6 +56,7 @@ interface MessageItemProps {
   onFork: (messageId: string) => void;
   onDelete: (message: ChatMessage) => void;
   onVisualize: (message: ChatMessage, customPrompt?: string) => void;
+  onScan?: (message: ChatMessage) => void;
   onSaveSceneImage: (message: ChatMessage) => void;
   onRemoveSceneImage: (messageId: string) => void;
 }
@@ -78,6 +81,7 @@ export function MessageItem({
   onFork,
   onDelete,
   onVisualize,
+  onScan,
   onSaveSceneImage,
   onRemoveSceneImage,
 }: MessageItemProps) {
@@ -85,6 +89,11 @@ export function MessageItem({
   const [editDraft, setEditDraft] = useState(message.content);
   const [regenOpen, setRegenOpen] = useState(false);
   const [regenReason, setRegenReason] = useState('');
+  const [tokensOpen, setTokensOpen] = useState(false);
+  const startEdit = () => {
+    setEditDraft(message.content);
+    setIsEditing(true);
+  };
 
   const isUser = message.role === 'user';
   const isWorld = speakerMode;
@@ -293,7 +302,6 @@ export function MessageItem({
         )}
       </div>
 
-      {!isUser && !isEditing && !isStreaming && <SentPromptLink messageId={message.id} />}
       {!isUser && !isEditing && message.reasoning && (
         <ReasoningBlock text={message.reasoning} live={!!isStreaming && !message.content.trim()} />
       )}
@@ -426,86 +434,54 @@ export function MessageItem({
               : 'mt-3.5 flex flex-wrap items-center gap-1 border-t border-[#1D1D24] pt-2.5 text-xs text-[#9C988D]'
           }
         >
-          <button
-            type="button"
-            onClick={() => {
-              setEditDraft(message.content);
-              setIsEditing(true);
-            }}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-white/5 hover:text-[#ECEAE4]"
-          >
-            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-            Edit
-          </button>
-
-          {isUser && onResend && (
+          {isUser ? (
             <button
               type="button"
-              onClick={() => onResend(message)}
-              title="Write a new reply to this message. Earlier replies stay as branches."
+              onClick={startEdit}
               className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-white/5 hover:text-[#ECEAE4]"
             >
-              <Send className="h-3.5 w-3.5" aria-hidden="true" />
-              Resend
+              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+              Edit
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onRegenerate(message)}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-white/5 hover:text-[#ECEAE4]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Regenerate
             </button>
           )}
 
-          {!isUser && (
-            <>
-              <span className="inline-flex items-center rounded-md hover:bg-white/5">
-                <button
-                  type="button"
-                  onClick={() => onRegenerate(message)}
-                  className="inline-flex items-center gap-1 rounded-l-md py-1 pr-1 pl-2 transition-colors hover:text-[#ECEAE4]"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Regenerate
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRegenOpen((v) => !v)}
-                  aria-expanded={regenOpen}
-                  aria-label="Regenerate with feedback"
-                  title="Regenerate with feedback: say what was wrong"
-                  className="rounded-r-md py-1 pr-1.5 pl-0.5 transition-colors hover:text-[#ECEAE4]"
-                >
-                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </span>
-              <button
-                type="button"
-                disabled={isVisualizing}
-                onClick={() => onVisualize(message)}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-white/5 hover:text-[#D99B3E] disabled:opacity-50"
-              >
-                {isVisualizing ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <ImageIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                {isVisualizing ? 'Visualizing…' : 'Visualize Scene'}
-              </button>
-            </>
+          {isVisualizing && (
+            <span className="inline-flex items-center gap-1 px-2 py-1 text-[#D99B3E]">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              Visualizing…
+            </span>
           )}
 
-          <button
-            type="button"
-            onClick={() => onFork(message.id)}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors hover:bg-white/5 hover:text-[#ECEAE4]"
-          >
-            <GitFork className="h-3.5 w-3.5" aria-hidden="true" />
-            Fork Chat
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onDelete(message)}
-            aria-label={`Delete message from ${speakerName}`}
-            className="ml-auto inline-flex items-center gap-1 rounded-md px-2 py-1 text-[#706D64] transition-colors hover:bg-white/5 hover:text-[#E36574]"
-          >
-            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            Delete
-          </button>
+          <span className="ml-auto" />
+          <MessageMenu
+            label={`More actions for this message from ${speakerName}`}
+            items={[
+              ...(isUser
+                ? onResend
+                  ? [{ label: 'Resend', icon: <Send />, onSelect: () => onResend(message), hint: 'Write a new reply to this message. Earlier replies stay as branches.' }]
+                  : []
+                : [
+                    { label: 'Edit', icon: <Pencil />, onSelect: startEdit },
+                    { label: 'Regenerate with feedback', icon: <MessageSquareText />, onSelect: () => setRegenOpen(true), hint: 'Say what was wrong' },
+                    { label: isVisualizing ? 'Visualizing…' : 'Visualize scene', icon: <ImageIcon />, onSelect: () => onVisualize(message), disabled: isVisualizing },
+                    ...(onScan
+                      ? [{ label: 'Find new NPCs & places', icon: <UserSearch />, onSelect: () => onScan(message), hint: 'Add named people and places from this message that the chat is missing' }]
+                      : []),
+                  ]),
+              { label: 'Token breakdown', icon: <BarChart3 />, onSelect: () => setTokensOpen(true) },
+              { label: 'Fork chat from here', icon: <GitFork />, onSelect: () => onFork(message.id) },
+              { label: 'Delete', icon: <Trash2 />, onSelect: () => onDelete(message), danger: true },
+            ]}
+          />
         </div>
       )}
 
@@ -557,35 +533,8 @@ export function MessageItem({
           </div>
         </form>
       )}
+      {tokensOpen && <TokenBreakdownDialog message={message} onClose={() => setTokensOpen(false)} />}
     </article>
-  );
-}
-
-/** Shows the exact request behind a reply (recent replies on this device only). */
-function SentPromptLink({ messageId }: { messageId: string }) {
-  const [open, setOpen] = useState(false);
-  const [copied, setCopied] = useState<'' | 'ok' | 'fail'>('');
-  const prompt = getSentPrompt(messageId);
-  if (!prompt) return null;
-  const copy = async () => {
-    const ok = await copyText(sentPromptText(prompt));
-    setCopied(ok ? 'ok' : 'fail');
-    setTimeout(() => setCopied(''), 2000);
-  };
-  return (
-    <div className="mb-2 text-right">
-      <button type="button" onClick={copy} className="mr-3 text-[11px] text-[#706D64] hover:text-[#CFCBC0]">
-        {copied === 'ok' ? 'Copied' : copied === 'fail' ? 'Copy failed' : 'Copy sent prompt'}
-      </button>
-      <button type="button" onClick={() => setOpen(!open)} className="text-[11px] text-[#706D64] hover:text-[#CFCBC0]">
-        {open ? 'Hide sent prompt' : 'View sent prompt'}
-      </button>
-      {open && (
-        <pre className="mt-1 max-h-96 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-[#24242D] bg-[#0C0C0F] p-3 text-left font-mono text-[11px] leading-relaxed text-[#CFCBC0]">
-          {sentPromptText(prompt)}
-        </pre>
-      )}
-    </div>
   );
 }
 

@@ -571,6 +571,35 @@ export function splitSpeakerSegments(content: string): SpeakerSegment[] {
   return segments.map((seg) => ({ ...seg, text: seg.text.trim() }));
 }
 
+const NON_CHARACTER_SPEAKERS = new Set([
+  'narrator', 'narration', 'scene', 'system', 'everyone', 'all', 'crowd', 'voices', 'voice', 'unknown', 'ooc',
+  'both', 'together', 'chorus', 'group', 'others', 'someone', 'somebody', 'stranger', 'user', '{{user}}', '{{char}}',
+]);
+
+/**
+ * Speakers given their own `[Name]` section that the model never announced with <new_npc>.
+ * Models often forget the tag; a character who speaks in their own section clearly exists.
+ * Skips the narrator, the player's persona and generic labels ("Crowd", "A guard").
+ */
+export function unannouncedSpeakers(content: string, opts: { personaName: string; announced: string[] }): string[] {
+  const persona = opts.personaName.trim().toLowerCase();
+  const seen = new Set(opts.announced.map((n) => n.trim().toLowerCase()));
+  const out: string[] = [];
+  for (const seg of splitSpeakerSegments(content)) {
+    const name = seg.speaker?.replace(/\*+/g, '').trim();
+    if (!name) continue;
+    const lower = name.toLowerCase();
+    if (seen.has(lower) || lower === persona || NON_CHARACTER_SPEAKERS.has(lower)) continue;
+    if (persona && lower.split(/\s+/)[0] === persona.split(/\s+/)[0]) continue;
+    // "A guard", "The innkeeper", "guard": roles, not named characters.
+    if (/^(?:a|an|the|some|another|one of)\b/i.test(name) || !/^\p{Lu}/u.test(name)) continue;
+    if (name.split(/\s+/).length > 4 || /[.!?,;:]/.test(name)) continue;
+    seen.add(lower);
+    out.push(name);
+  }
+  return out;
+}
+
 /** Replace `[Name]` speaker markers with `Name:` prefixes, for plain transcripts. */
 export function flattenSpeakerMarkers(content: string): string {
   return splitSpeakerSegments(content)
@@ -950,7 +979,11 @@ export interface AssembledPromptResult {
   prunedMessageCount: number;
 }
 
-export const WORLD_NPC_SPAWN_INSTRUCTION = DEFAULT_ADVANCED_SETTINGS.world_npc_instruction;
+/** Models tend to fold newcomers into [Narrator]; a newcomer is a character like any other. */
+export const NEW_NPC_SECTION_RULE =
+  'A character you introduce is a full character from their first line: when they speak or act, give them their own [Exact Name] section, the same as listed characters, and announce them once with the <new_npc> tag. Unnamed extras ("a guard", "the barkeep") stay in [Narrator] until they get a name. If someone already spoke in earlier replies but was never announced, announce them now.';
+
+export const WORLD_NPC_SPAWN_INSTRUCTION =DEFAULT_ADVANCED_SETTINGS.world_npc_instruction;
 
 export function assemblePromptMessages(input: AssemblePromptInput): AssembledPromptResult {
   const {
@@ -1164,7 +1197,10 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
           if (adv.world_speaker_instruction.trim() && !cardTakesOver) {
             rules.push(macro(adv.world_speaker_instruction.trim()));
           }
-          if (adv.world_npc_instruction.trim()) rules.push(macro(adv.world_npc_instruction.trim()));
+          if (adv.world_npc_instruction.trim()) {
+            rules.push(macro(adv.world_npc_instruction.trim()));
+            if (adv.world_speaker_instruction.trim() && !cardTakesOver) rules.push(NEW_NPC_SECTION_RULE);
+          }
           if (adv.world_location_instruction.trim()) rules.push(macro(adv.world_location_instruction.trim()));
           if (getChatLocations(card, chat).length > 0) rules.push(MOVE_TO_INSTRUCTION);
         }

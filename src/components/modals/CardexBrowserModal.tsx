@@ -206,6 +206,13 @@ export function CardexBrowserModal({ allowNsfw, onImportFile, onClose }: CardexB
           {error && (
             <div className="mb-3 rounded-lg border border-[#3B2228] bg-[#1A1215] p-3 text-xs text-[#F4B8C0]">
               {error}
+              <button
+                type="button"
+                onClick={() => void runSearch(submitted, false)}
+                className="ml-2 rounded border border-[#5A3038] px-2 py-0.5 font-semibold text-[#F4B8C0] hover:bg-[#2A1A1F]"
+              >
+                Retry
+              </button>
             </div>
           )}
           {!loading && !error && items.length === 0 && (

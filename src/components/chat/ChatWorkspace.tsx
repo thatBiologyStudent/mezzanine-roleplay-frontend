@@ -13,6 +13,7 @@ import {
   StickyNote,
   UserCircle2,
   WandSparkles,
+  X,
 } from 'lucide-react';
 import type {
   ChatMessage,
@@ -54,7 +55,8 @@ interface ChatWorkspaceProps {
   isStreaming: boolean;
   streamingMessageId: string | null;
   visualizingMessageId: string | null;
-  onSendMessage: (text: string, respondAs?: string, direction?: boolean) => void;
+  /** `direction`: a director's note for the reply, sent with the message or on its own. */
+  onSendMessage: (text: string, respondAs?: string, direction?: string) => void;
   onStopStreaming: () => void;
   onSwipeMessage: (message: ChatMessage, direction: -1 | 1) => void;
   onEditMessage: (messageId: string, newContent: string) => void;
@@ -65,6 +67,8 @@ interface ChatWorkspaceProps {
   onForkFromMessage: (messageId: string) => void;
   onDeleteMessage: (message: ChatMessage) => void;
   onVisualizeMessage: (message: ChatMessage, customPrompt?: string) => void;
+  /** World chats: look for named characters and places in a reply that the chat doesn't have yet. */
+  onScanMessage?: (message: ChatMessage) => void;
   onSaveSceneImage: (message: ChatMessage) => void;
   onRemoveSceneImage: (messageId: string) => void;
   onSwitchPersona: (personaId: string) => void;
@@ -115,6 +119,7 @@ export function ChatWorkspace({
   onForkFromMessage,
   onDeleteMessage,
   onVisualizeMessage,
+  onScanMessage,
   onSaveSceneImage,
   onRemoveSceneImage,
   onSwitchPersona,
@@ -129,6 +134,7 @@ export function ChatWorkspace({
 }: ChatWorkspaceProps) {
   const [composer, setComposer] = useState('');
   const [directorMode, setDirectorMode] = useState(false);
+  const [directorNote, setDirectorNote] = useState('');
   const backgroundUrl = useBlobUrl(backgroundBlobId);
   const isTexting = messageStyle === 'texting';
   const [respondAs, setRespondAs] = useState('');
@@ -196,11 +202,16 @@ export function ChatWorkspace({
     e?.preventDefault();
     const trimmed = composer.trim();
     if (isStreaming) return;
+    const note = directorMode ? directorNote.trim() : '';
     setComposer('');
-    onSendMessage(trimmed, isGroup && respondAs ? respondAs : undefined, directorMode && Boolean(trimmed));
-    if (directorMode && trimmed) setDirectorMode(false);
+    onSendMessage(trimmed, isGroup && respondAs ? respondAs : undefined, note || undefined);
+    if (note) {
+      setDirectorNote('');
+      setDirectorMode(false);
+    }
   };
 
+  const noteOnly = directorMode && Boolean(directorNote.trim()) && !composer.trim();
   const budgetRatio = Math.min(1, contextBudget > 0 ? estimatedTokens / contextBudget : 0);
   const budgetBarColor =
     budgetRatio > 0.9
@@ -411,6 +422,7 @@ export function ChatWorkspace({
                   onFork={onForkFromMessage}
                   onDelete={onDeleteMessage}
                   onVisualize={onVisualizeMessage}
+                  onScan={onScanMessage}
                   onSaveSceneImage={onSaveSceneImage}
                   onRemoveSceneImage={onRemoveSceneImage}
                 />
@@ -538,6 +550,40 @@ export function ChatWorkspace({
               </div>
             )}
 
+            {/* Director's note: steers the next reply, sent alone or together with a message */}
+            {directorMode && !isStreaming && (
+              <div className="mb-2 flex items-start gap-2">
+                <Clapperboard className="mt-2.5 h-3.5 w-3.5 shrink-0 text-[#B9AEE6]" aria-hidden="true" />
+                <textarea
+                  value={directorNote}
+                  onChange={(e) => setDirectorNote(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && getEnterToSend()) {
+                      e.preventDefault();
+                      handleSubmit();
+                    }
+                    if (e.key === 'Escape') setDirectorMode(false);
+                  }}
+                  rows={1}
+                  autoFocus
+                  placeholder={`Director's note for the next reply, e.g. "Mara doesn't know about the letter yet". Not part of the story.`}
+                  aria-label="Director's note for the next reply"
+                  className="max-h-28 min-h-[38px] flex-1 resize-y rounded-lg border border-[#7E6BC4] bg-[#16141F] px-3 py-2 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#6B6860] focus:border-[#9D8BE0] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDirectorNote('');
+                    setDirectorMode(false);
+                  }}
+                  aria-label="Remove director's note"
+                  className="mt-1.5 rounded p-1 text-[#9C988D] hover:text-[#ECEAE4]"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+
             {/* Message Input Form */}
             <form onSubmit={handleSubmit} className="flex items-end gap-2">
               <textarea
@@ -553,23 +599,19 @@ export function ChatWorkspace({
                 enterKeyHint={getEnterToSend() ? 'send' : 'enter'}
                 placeholder={
                   directorMode
-                    ? 'Direct the next reply, e.g. "make it rain and have someone knock". Not part of the story.'
+                    ? `Write as ${activePersona.name}, or leave empty to send only the note`
                     : `Write as ${activePersona.name}…${getEnterToSend() ? ' (Shift+Enter for new line)' : ''}`
                 }
-                aria-label={directorMode ? 'Director note for the next reply' : 'Message input'}
-                className={`max-h-40 min-h-[56px] flex-1 resize-y rounded-xl border px-3.5 py-2.5 text-sm leading-relaxed text-[#ECEAE4] placeholder-[#6B6860] focus:outline-none ${
-                  directorMode
-                    ? 'border-[#7E6BC4] bg-[#16141F] focus:border-[#9D8BE0]'
-                    : 'border-[#282832] bg-[#141419] focus:border-[#D99B3E]'
-                }`}
+                aria-label="Message input"
+                className="max-h-40 min-h-[56px] flex-1 resize-y rounded-xl border border-[#282832] bg-[#141419] px-3.5 py-2.5 text-sm leading-relaxed text-[#ECEAE4] placeholder-[#6B6860] focus:border-[#D99B3E] focus:outline-none"
               />
               {!isStreaming && (
                 <button
                   type="button"
                   onClick={() => setDirectorMode((v) => !v)}
                   aria-pressed={directorMode}
-                  aria-label="Director mode: steer the next reply without speaking in character"
-                  title="Director mode: tell the AI what should happen next. Applies to one reply and never shows up as dialogue."
+                  aria-label="Add a director's note: steer the next reply without speaking in character"
+                  title="Director's note: tell the AI what should happen or what to fix. Sent with your message (or alone), applies to one reply and never shows up as dialogue."
                   className={`inline-flex h-[52px] w-11 shrink-0 items-center justify-center rounded-xl border transition-colors ${
                     directorMode
                       ? 'border-[#7E6BC4] bg-[#221D33] text-[#C9BEF5]'
@@ -579,7 +621,7 @@ export function ChatWorkspace({
                   <Clapperboard className="h-4 w-4" aria-hidden="true" />
                 </button>
               )}
-              {!isStreaming && !directorMode && (
+              {!isStreaming && (
                 <button
                   type="button"
                   onClick={() => void onImpersonate(composer, setComposer)}
@@ -607,20 +649,26 @@ export function ChatWorkspace({
               ) : (
                 <button
                   type="submit"
-                  aria-label={composer.trim() ? 'Send message' : 'Continue the scene without a message'}
-                  title={composer.trim() ? undefined : 'Send nothing: the story moves on without you'}
+                  aria-label={
+                    composer.trim()
+                      ? 'Send message'
+                      : noteOnly
+                        ? "Send only the director's note"
+                        : 'Continue the scene without a message'
+                  }
+                  title={composer.trim() || noteOnly ? undefined : 'Send nothing: the story moves on without you'}
                   className={`inline-flex h-[52px] shrink-0 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold transition-colors disabled:opacity-40 ${
                     effectiveSpicy
                       ? 'bg-[#C83E4D] text-white hover:bg-[#DC4F5F]'
                       : 'bg-[#D99B3E] text-[#0B0B0D] hover:bg-[#E5AB52]'
                   }`}
                 >
-                  {directorMode && composer.trim() ? (
+                  {noteOnly ? (
                     <Clapperboard className="h-3.5 w-3.5" aria-hidden="true" />
                   ) : (
                     <Send className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
-                  {composer.trim() ? (directorMode ? 'Direct' : 'Send') : 'Continue'}
+                  {composer.trim() ? 'Send' : noteOnly ? 'Direct' : 'Continue'}
                 </button>
               )}
             </form>

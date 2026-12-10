@@ -63,19 +63,25 @@ export async function searchCardex(params: CardexSearchParams): Promise<CardexSe
   if (params.source) qs.set('source', params.source);
   if (params.cursor) qs.set('cursor', params.cursor);
 
-  // cardex's edge intermittently answers 502/520 without CORS headers (seen as a
-  // network error in browsers), so retry a couple of times before giving up.
+  // cardex's edge intermittently answers 502/504/520 (sometimes without CORS headers, seen as a
+  // network error in browsers) when its search backend is busy. The same query usually works a few
+  // seconds later, once the backend has warmed up, so back off patiently; the last tries ask for
+  // a smaller page, which is cheaper for the backend.
   let res: Response | null = null;
   let lastError: unknown = null;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    if (attempt > 0) await new Promise((r) => setTimeout(r, 1500 * attempt));
+  const delays = [0, 2000, 4000, 8000];
+  for (let attempt = 0; attempt < delays.length; attempt += 1) {
+    const retryAfter = Number(res?.headers.get('retry-after'));
+    const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter * 1000, 15000) : delays[attempt];
+    if (wait) await new Promise((r) => setTimeout(r, wait));
+    if (attempt >= 2 && !params.cursor) qs.set('limit', String(Math.min(12, params.limit ?? 24)));
     try {
       res = await platformFetch(`${CARDEX_ORIGIN}/api/v1/search?${qs.toString()}`, {
         method: 'GET',
         headers: { Accept: 'application/json' },
-        timeoutMs: 30000,
+        timeoutMs: 45000,
       });
-      if (res.status < 500) break;
+      if (res.status < 500 && res.status !== 429) break;
     } catch (err) {
       res = null;
       lastError = err;
@@ -86,6 +92,11 @@ export async function searchCardex(params: CardexSearchParams): Promise<CardexSe
       `cardex is not responding right now (it may be busy). Please try again shortly. ${
         lastError instanceof Error ? `(${lastError.message})` : ''
       }`
+    );
+  }
+  if (res.status >= 500) {
+    throw new Error(
+      `cardex's search timed out on its side (${res.status}) several times in a row; it is overloaded right now. Try again in a minute, or with fewer filters.`
     );
   }
   if (!res.ok) {

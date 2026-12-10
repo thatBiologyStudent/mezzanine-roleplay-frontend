@@ -194,6 +194,8 @@ export interface ChatMessage {
   respond_as?: string;
   /** Director mode: the one-turn direction this reply was written with (never shown as dialogue). */
   director_note?: string;
+  /** Token counts the provider reported for the request that wrote this reply. */
+  usage?: { prompt_tokens: number; completion_tokens: number; reasoning_tokens?: number; cached_tokens?: number };
 }
 
 export type SpicyOverride = 'inherit' | 'on' | 'off';

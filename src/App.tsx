@@ -27,6 +27,7 @@ import {
   runRollingSummary,
   streamChatCompletion,
 } from './services/llm/client';
+import { scanForNewEntries, unknownNameCandidates } from './services/llm/npcScan';
 import { enforceBannedPhrases, findBannedHits, parseBannedList } from './services/llm/bannedPhrases';
 import {
   assemblePromptMessages,
@@ -37,6 +38,7 @@ import {
   getChatLocations,
   findLocationByName,
   findKnownNpc,
+  unannouncedSpeakers,
   getChatRoster,
   computeScenePresence,
   CONTINUE_REPLY_INSTRUCTION,
@@ -59,6 +61,7 @@ import { conflictFields, findPromptConflicts, removeConflicts, type PromptConfli
 import { PromptConflictReview } from './components/modals/PromptConflictReview';
 import { recordSentPrompt } from './services/llm/promptLog';
 import { UpdateBanner } from './components/ui/UpdateBanner';
+import { WindowTitleBar, usesCustomTitleBar } from './components/layout/WindowTitleBar';
 import {
   getImageProfileModel,
   isEffectiveSpicyMode,
@@ -752,7 +755,9 @@ function StudioShell() {
       overrideBranch?: ChatMessage[],
       overrideCard?: StoryCard,
       overrideSpicy?: boolean,
-      overrideChat?: ChatSession
+      overrideChat?: ChatSession,
+      /** customPrompt is the story model's moment, not a finished prompt typed by the player. */
+      customIsMoment = false
     ) => {
       const targetCard = overrideCard ?? activeCard;
       const targetBranch = overrideBranch ?? branchMessages;
@@ -772,8 +777,12 @@ function StudioShell() {
         const chatCast = resolveChatCast(primary, targetChat ?? null).all;
         const castCards = chatCast.filter((c) => c.type === 'character');
         const worldCard = chatCast.find((c) => c.type === 'world');
+        // On stage, or named in the message being drawn (stage flags lag behind the story).
+        const msgText = message.content.toLowerCase();
         const npcs = worldCard
-          ? getChatRoster(worldCard, targetChat ?? null).filter((r) => r.active).map((r) => r.npc)
+          ? getChatRoster(worldCard, targetChat ?? null)
+              .filter((r) => r.active || msgText.includes(r.npc.name.toLowerCase().split(' ')[0]))
+              .map((r) => r.npc)
           : [];
         const cast = [
           ...castCards.map((c) => ({ name: c.name, look: lookOf(c.visual_tags, c.description) })),
@@ -781,7 +790,10 @@ function StudioShell() {
         ].filter((c) => c.look);
         const chatPersona = personas.find((p) => p.id === targetChat?.persona_id) ?? activePersona;
 
-        if (!finalPrompt) {
+        // The story model's own <scene_image> prompt names people the image model can't know:
+        // it goes through the prompt writer too, as the moment to depict, with everyone's look.
+        if (!finalPrompt || customIsMoment) {
+          const moment = finalPrompt;
           const msgIdx = targetBranch.findIndex((m) => m.id === message.id);
           const recentWindow =
             msgIdx >= 0 ? targetBranch.slice(Math.max(0, msgIdx - 3), msgIdx + 1) : [message];
@@ -803,8 +815,9 @@ function StudioShell() {
             cast,
             persona: {
               name: chatPersona.name,
-              look: (chatPersona.appearance ?? '').trim(),
+              look: lookOf(chatPersona.appearance ?? '', chatPersona.bio ?? ''),
             },
+            moment,
             location: currentLocation
               ? { name: currentLocation.name, description: currentLocation.description }
               : null,
@@ -817,12 +830,6 @@ function StudioShell() {
               description: extracted.fallbackReason,
             });
           }
-        } else {
-          // AI-directed prompts describe the moment; anchor the look of everyone they name.
-          const lower = finalPrompt.toLowerCase();
-          const named = cast.filter((c) => lower.includes(c.name.toLowerCase().split(' ')[0]));
-          const anchors = (named.length > 0 ? named : cast.slice(0, 1)).map((c) => `${c.name}: ${c.look}`);
-          if (anchors.length > 0) finalPrompt = `${finalPrompt}. ${anchors.join('. ')}`;
         }
 
         const result = await generateImageWithProfile(imgProfile, { prompt: finalPrompt });
@@ -1249,6 +1256,109 @@ function StudioShell() {
   };
 
   // Core assistant streaming pipeline (used for both Send and Regenerate)
+  /**
+   * World chats: find named people and places in a reply that the chat doesn't know yet, and add
+   * them. Runs after every reply (quietly) and from a message's menu (manual: always asks the model
+   * and reports what it found).
+   */
+  const scanMessageForNewEntries = async (
+    messageId: string,
+    opts: { manual: boolean; extraCandidates?: string[] }
+  ): Promise<void> => {
+    const message = await db.messages.get(messageId);
+    const chat = message ? await db.chats.get(message.chat_id) : undefined;
+    const card = chat ? await db.cards.get(chat.card_id) : undefined;
+    if (!message || !chat || !card || card.type !== 'world') return;
+    const spicyFlag = isEffectiveSpicyMode(settings, chat);
+    const { utility, ok } = utilityReady(spicyFlag, chat);
+    if (!ok) {
+      if (opts.manual) {
+        notify({ type: 'warning', title: 'API key required', description: 'Scanning needs a text model with an API key (Settings → Providers).' });
+      }
+      return;
+    }
+    if (opts.manual) {
+      notify({ type: 'info', title: 'Scanning message…', description: 'Looking for characters and places the chat is missing.' });
+    }
+    const persona =
+      personas.find((p) => p.id === chat.persona_id) ?? personas.find((p) => p.id === settings.default_persona_id) ?? activePersona;
+    const content = message.content;
+    try {
+      const roster = getChatRoster(card, chat);
+      const places = getChatLocations(card, chat).map((l) => l.location.name);
+      const knownNames = [...roster.map((r) => r.npc.name), ...places, card.name, persona.name];
+      const candidates = [...new Set([...(opts.extraCandidates ?? []), ...unknownNameCandidates(content, knownNames)])];
+      // The automatic pass skips the model call when no unfamiliar name turns up.
+      if (!opts.manual && candidates.length === 0) return;
+      const parent = opts.manual && message.parent_id ? await db.messages.get(message.parent_id) : undefined;
+      const found = await scanForNewEntries({
+        ...utility,
+        reply: content,
+        context: parent ? parent.content.slice(-1500) : undefined,
+        knownNames: roster.map((r) => r.npc.name),
+        knownPlaces: places,
+        personaName: persona.name,
+        candidates,
+      });
+
+      const latest = (await db.chats.get(chat.id)) ?? chat;
+      const latestRoster = getChatRoster(card, latest);
+      const latestPlaces = getChatLocations(card, latest);
+      const added: WorldNpc[] = [];
+      for (const npc of found.npcs) {
+        if (findKnownNpc(npc.name, [...latestRoster, ...added.map((n) => ({ npc: n, source: 'chat' as const, active: true }))])) continue;
+        added.push({
+          id: `npc-${crypto.randomUUID().slice(0, 8)}`,
+          name: npc.name,
+          short_description: npc.desc,
+          visual_tags: npc.visual,
+          active_in_scene: true,
+          created_at: Date.now(),
+        });
+      }
+      const addedPlaces: WorldLocation[] = [];
+      for (const place of found.places) {
+        const known = [...latestPlaces, ...addedPlaces.map((l) => ({ location: l }))];
+        if (findLocationByName(place.name, known)) continue;
+        addedPlaces.push({ id: `loc-${crypto.randomUUID().slice(0, 8)}`, name: place.name, description: place.desc, created_at: Date.now() });
+      }
+
+      if (added.length === 0 && addedPlaces.length === 0) {
+        if (opts.manual) notify({ type: 'info', title: 'Nothing new found', description: 'Everyone and everywhere named in this message is already in the chat.' });
+        return;
+      }
+      const chatPatch: Partial<ChatSession> = {};
+      if (added.length > 0) chatPatch.chat_npcs = [...(latest.chat_npcs ?? []), ...added];
+      if (addedPlaces.length > 0) chatPatch.chat_locations = [...(latest.chat_locations ?? []), ...addedPlaces];
+      await db.chats.update(chat.id, chatPatch);
+      const msgNow = await db.messages.get(messageId);
+      if (msgNow) {
+        await db.messages.update(messageId, {
+          ...(added.length > 0 ? { spawned_npc_names: [...(msgNow.spawned_npc_names ?? []), ...added.map((n) => n.name)] } : {}),
+          ...(addedPlaces.length > 0
+            ? { spawned_location_names: [...(msgNow.spawned_location_names ?? []), ...addedPlaces.map((l) => l.name)] }
+            : {}),
+        });
+      }
+      const parts = [
+        added.length > 0 ? `Characters: ${added.map((n) => n.name).join(', ')}` : '',
+        addedPlaces.length > 0 ? `Places: ${addedPlaces.map((l) => l.name).join(', ')}` : '',
+      ].filter(Boolean);
+      notify({ type: 'success', title: 'Added to this chat', description: parts.join(' · ') });
+      if (settings.auto_portrait_on_npc_spawn) {
+        for (const npc of added) {
+          void generatePortraitForNpc({ source: 'chat', chatId: chat.id }, npc, spicyFlag, { ...latest, ...chatPatch }, card);
+        }
+      }
+    } catch (err) {
+      if (opts.manual) {
+        notify({ type: 'error', title: 'Scan failed', description: err instanceof Error ? err.message : String(err) });
+      } else {
+        console.warn('NPC scan failed', err);
+      }
+    }
+  };
+
   const streamAssistantTurn = async (
     chat: ChatSession,
     primaryCard: StoryCard,
@@ -1333,6 +1443,7 @@ function StudioShell() {
     let lastPersist = 0;
     let finalRaw = '';
     let reasoning = '';
+    let usage: ChatMessage['usage'];
     recordSentPrompt({
       messageId: assistantMsgId,
       model: provider.model,
@@ -1357,6 +1468,9 @@ function StudioShell() {
             lastPersist = t;
             db.messages.update(assistantMsgId, { content: fullText, updated_at: t });
           }
+        },
+        onUsage: (u) => {
+          usage = u;
         },
         onReasoning: (full) => {
           reasoning = full;
@@ -1395,6 +1509,20 @@ function StudioShell() {
       const spawnedNames: string[] = [];
       const spawnedLocationNames: string[] = [];
       let freshChat = (await db.chats.get(chat.id)) ?? chat;
+      // Characters the model gave a [Name] section but never announced with <new_npc>.
+      const npcScanModel = card.type === 'world' ? utilityReady(spicyFlag, chat) : null;
+      const rosterCard = card.type === 'world' ? ((await db.cards.get(card.id)) ?? card) : card;
+      const silentSpeakers =
+        card.type === 'world'
+          ? unannouncedSpeakers(cleanContent, {
+              personaName: activePersona.name,
+              announced: spawnedNpcs.map((n) => n.name),
+            }).filter((name) => !findKnownNpc(name, getChatRoster(rosterCard, freshChat)))
+          : [];
+      // Without a utility model they join right away (no description); otherwise the scan below describes them.
+      if (silentSpeakers.length > 0 && !npcScanModel?.ok) {
+        for (const name of silentSpeakers) spawnedNpcs.push({ name, desc: '', visual: '' });
+      }
       let movedToKnown: string | null = null;
 
       // World Mode: AI-introduced NPCs and locations belong to this chat, never to the card.
@@ -1493,11 +1621,17 @@ function StudioShell() {
         ...assistantMsg,
         content: houseStyleFix(cleanContent) || '(Empty response)',
         reasoning: reasoning.trim() || undefined,
+        usage,
         spawned_npc_names: spawnedNames.length > 0 ? spawnedNames : undefined,
         spawned_location_names: spawnedLocationNames.length > 0 ? spawnedLocationNames : undefined,
         updated_at: Date.now(),
       };
       await db.messages.put(finalizedMsg);
+
+      // World Mode: catch characters and places the model introduced without a tag, in the background.
+      if (card.type === 'world' && npcScanModel?.ok) {
+        void scanMessageForNewEntries(finalizedMsg.id, { manual: false, extraCandidates: silentSpeakers });
+      }
 
       // Banned words/phrases: rewrite only the offending sentences (or just mark them), in the background.
       const bannedEntries = parseBannedList(settings.advanced.banned_phrases);
@@ -1644,7 +1778,7 @@ function StudioShell() {
         }
         const hasEarlierImage = historyBranch.some((m) => m.scene_image);
         if (!hasEarlierImage || repliesSinceImage >= settings.advanced.ai_scene_min_gap) {
-          void visualizeMessage(finalizedMsg, sceneImagePrompt, newBranch, card, spicyFlag, freshChat);
+          void visualizeMessage(finalizedMsg, sceneImagePrompt, newBranch, card, spicyFlag, freshChat, true);
         }
       }
     } catch (err) {
@@ -1674,19 +1808,20 @@ function StudioShell() {
     }
   };
 
-  const handleSendMessage = async (text: string, respondAs?: string, direction = false) => {
+  const handleSendMessage = async (text: string, respondAs?: string, direction?: string) => {
     if (!activeCard || !activeChat) return;
     const now = Date.now();
     const lastMsg = branchMessages[branchMessages.length - 1] ?? null;
     const parentId = lastMsg ? lastMsg.id : null;
 
-    // Director mode: the text steers the next reply and is never part of the story.
-    if (direction && text.trim()) {
+    const note = direction?.trim() || undefined;
+    // A director's note alone: it steers the next reply and is never part of the story.
+    if (note && !text.trim()) {
       if (isStreaming) return;
       await streamAssistantTurn(activeChat, activeCard, branchMessages, parentId, {
         respondAs,
         continueScene: true,
-        direction: text.trim(),
+        direction: note,
       });
       return;
     }
@@ -1730,6 +1865,7 @@ function StudioShell() {
 
     await streamAssistantTurn(updatedChat, activeCard, [...branchMessages, userMsg], userMsg.id, {
       respondAs,
+      direction: note,
     });
   };
 
@@ -2294,7 +2430,9 @@ function StudioShell() {
   );
 
   return (
-    <div className="flex h-dvh w-screen overflow-hidden bg-[#0B0B0D] text-[#ECEAE4]">
+    <div className="flex h-dvh w-screen flex-col overflow-hidden bg-[#0B0B0D] text-[#ECEAE4]">
+      {customTitleBar && <WindowTitleBar />}
+    <div className="relative flex min-h-0 w-full flex-1 overflow-hidden">
       {/* Desktop Left Sidebar */}
       <div className="hidden h-full w-[276px] shrink-0 lg:block">{sidebarNode}</div>
 
@@ -2356,6 +2494,11 @@ function StudioShell() {
         onForkFromMessage={handleForkFromMessage}
         onDeleteMessage={handleDeleteMessage}
         onVisualizeMessage={(msg, customPrompt) => void visualizeMessage(msg, customPrompt)}
+        onScanMessage={
+          activeCard?.type === 'world'
+            ? (msg) => void scanMessageForNewEntries(msg.id, { manual: true })
+            : undefined
+        }
         onSaveSceneImage={handleSaveSceneImage}
         onRemoveSceneImage={handleRemoveSceneImage}
         onSwitchPersona={(personaId) => {
@@ -2511,8 +2654,11 @@ function StudioShell() {
         />
       )}
     </div>
+    </div>
   );
 }
+
+const customTitleBar = usesCustomTitleBar();
 
 export default function App() {
   return (

@@ -39,6 +39,9 @@ pub fn run() {
       };
       #[cfg(mobile)]
       let _ = data_dir;
+      // Windows: the app draws its own title bar with window buttons (WindowTitleBar.tsx).
+      #[cfg(target_os = "windows")]
+      let builder = builder.decorations(false);
       builder.build()?;
 
       if cfg!(debug_assertions) {

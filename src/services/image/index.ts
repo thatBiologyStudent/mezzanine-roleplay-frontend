@@ -737,8 +737,11 @@ export async function extractSceneImagePrompt(params: {
   /** The player's persona ("you" in the story). */
   persona?: SceneSubject | null;
   location?: { name: string; description: string } | null;
+  /** The moment the story model picked (its <scene_image> prompt); people still get described by look. */
+  moment?: string;
 }): Promise<{ prompt: string; fallbackReason?: string }> {
   const { utilityProvider, imageProfile, card, recentMessagesText } = params;
+  const moment = params.moment?.trim() || '';
 
   const isTagBased = imageProfile.backend === 'a1111' || imageProfile.backend === 'comfyui';
   const formatHint = isTagBased
@@ -768,10 +771,11 @@ export async function extractSceneImagePrompt(params: {
   const fallbackPrompt = () => {
     const excerpt = recentMessagesText.split('\n').slice(-6).join(' ').replace(/\s+/g, ' ').slice(-360);
     return [
+      moment,
       ...subjects.map((c) => c.look),
       persona ? persona.look : '',
       params.location ? params.location.name : '',
-      excerpt,
+      moment ? '' : excerpt,
     ]
       .filter(Boolean)
       .join(', ');
@@ -799,7 +803,9 @@ export async function extractSceneImagePrompt(params: {
           content: [
             imageProfile.prompt_extractor_instructions,
             'You write the prompt for an image generator that has never read this story and does not know any names.',
-            'Depict the single most visual moment of the LATEST message.',
+            moment
+              ? 'Depict the moment described under "Moment to depict" (the story\'s own choice), as it happens in the latest message.'
+              : 'Depict the single most visual moment of the LATEST message.',
             'Describe every character who is physically present in that moment by their appearance from the reference sheet (hair, face, build, clothing) plus their expression and pose. A name alone is useless to the image model.',
             persona
               ? `${persona.name} is the player and appears as "you" in the story. Include them, described by appearance, whenever they are physically part of the moment.`
@@ -815,7 +821,7 @@ export async function extractSceneImagePrompt(params: {
           role: 'user',
           content: `Character reference sheet:\n${sheet || '(no appearance data)'}\n\n${
             setting ? `${setting}\n\n` : ''
-          }Recent scene (latest message last):\n${recentMessagesText}`,
+          }${moment ? `Moment to depict: ${moment}\n\n` : ''}Recent scene (latest message last):\n${recentMessagesText}`,
         },
       ],
     });
