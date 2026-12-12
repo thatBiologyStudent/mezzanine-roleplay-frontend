@@ -65,7 +65,7 @@ export function setAndroidFullscreen(enabled: boolean): void {
 
 /**
  * In fullscreen the top safe-area inset is only the camera cutout. When that is a small hole in the middle
- * of the top edge, let the header use the strip beside it (class read by .safe-pt in index.css).
+ * of the top edge, let the chat header use the strip beside it (the drawers keep the gap) (class read by .safe-pt in index.css).
  */
 export function applyAndroidFullscreenLayout(): void {
   const bridge = androidBridge();

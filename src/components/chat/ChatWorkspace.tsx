@@ -239,7 +239,7 @@ export function ChatWorkspace({
         : 'bg-[#6D8B74]';
 
   return (
-    <main className="flex h-full min-w-0 flex-1 flex-col bg-[#0B0B0D] safe-pt">
+    <main className="flex h-full min-w-0 flex-1 flex-col bg-[#0B0B0D] safe-pt safe-pt-strip">
       {/* Top Studio Bar */}
       <header
         data-window-drag
