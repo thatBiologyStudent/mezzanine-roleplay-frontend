@@ -10,6 +10,7 @@ import {
   Trash2,
   Upload,
   User,
+  UserCircle2,
   X,
 } from 'lucide-react';
 import type { CardType, ChatSession, StoryCard } from '../../types';
@@ -29,6 +30,7 @@ interface LibrarySidebarProps {
   onImportCard: () => void;
   onImportChat: () => void;
   onOpenLorebooks: () => void;
+  onOpenPersonas: () => void;
   onOpenCardex: () => void;
   onCloseMobile?: () => void;
 }
@@ -47,6 +49,7 @@ export function LibrarySidebar({
   onImportCard,
   onImportChat,
   onOpenLorebooks,
+  onOpenPersonas,
   onOpenCardex,
   onCloseMobile,
 }: LibrarySidebarProps) {
@@ -92,8 +95,8 @@ export function LibrarySidebar({
       aria-label="Library and Sessions"
       className="flex h-full w-full flex-col border-r border-[#23232B] bg-[#101014] safe-pt safe-pb safe-pl"
     >
-      <div className="flex items-center justify-between border-b border-[#23232B] px-4 py-3.5">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <div data-window-drag className="flex items-center justify-between border-b border-[#23232B] px-4 py-3.5">
+        <div data-window-drag className="flex items-center gap-2.5 min-w-0">
           <img src="/mezzanine-logo.png" alt="" aria-hidden="true" className="h-7 w-auto shrink-0" />
           <span className="font-display text-lg font-semibold tracking-tight text-[#ECEAE4] whitespace-nowrap">
             Mezzanine
@@ -132,7 +135,7 @@ export function LibrarySidebar({
           </button>
         </div>
 
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
             onClick={() => {
@@ -155,7 +158,7 @@ export function LibrarySidebar({
             className="flex items-center justify-center gap-1.5 rounded-lg border border-[#2A2A34] bg-[#17171D] px-2 py-1.5 text-xs font-medium text-[#CFCBC0] transition-colors hover:bg-[#202028] hover:text-[#ECEAE4] whitespace-nowrap"
           >
             <MessagesSquare className="h-3.5 w-3.5 shrink-0 text-[#D99B3E]" aria-hidden="true" />
-            Chat
+            Import Chat
           </button>
           <button
             type="button"
@@ -167,6 +170,18 @@ export function LibrarySidebar({
           >
             <BookMarked className="h-3.5 w-3.5 shrink-0 text-[#D99B3E]" aria-hidden="true" />
             Lorebooks
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onOpenPersonas();
+              onCloseMobile?.();
+            }}
+            title="Who you play: names, bios, avatars"
+            className="flex items-center justify-center gap-1.5 rounded-lg border border-[#2A2A34] bg-[#17171D] px-2 py-1.5 text-xs font-medium text-[#CFCBC0] transition-colors hover:bg-[#202028] hover:text-[#ECEAE4] whitespace-nowrap"
+          >
+            <UserCircle2 className="h-3.5 w-3.5 shrink-0 text-[#D99B3E]" aria-hidden="true" />
+            Personas
           </button>
         </div>
 

@@ -10,6 +10,7 @@ import { LorebookManagerModal } from './components/modals/LorebookManagerModal';
 import { CardexBrowserModal } from './components/modals/CardexBrowserModal';
 import { ChatImportModal } from './components/modals/ChatImportModal';
 import { SettingsModal } from './components/modals/SettingsModal';
+import { PersonasModal } from './components/modals/PersonasModal';
 import { ToastProvider, useToast } from './components/ui/ToastProvider';
 import {
   exportCardAsJson,
@@ -66,8 +67,9 @@ import {
 import { conflictFields, findPromptConflicts, removeConflicts, type PromptConflict } from './services/llm/promptConflicts';
 import { PromptConflictReview } from './components/modals/PromptConflictReview';
 import { recordSentPrompt } from './services/llm/promptLog';
+import { recallSimilarity, useEmbedderState } from './services/memory/recall';
+import { loadEmbedder } from './services/memory/semantic';
 import { UpdateBanner } from './components/ui/UpdateBanner';
-import { WindowTitleBar, usesCustomTitleBar } from './components/layout/WindowTitleBar';
 import {
   getImageProfileModel,
   isEffectiveSpicyMode,
@@ -82,6 +84,7 @@ import {
   saveBlobFile,
   saveTextFile,
 } from './services/platform/files';
+import { useWindowDragging, usesCustomTitleBar } from './components/layout/WindowTitleBar';
 import type {
   AppSettings,
   CardType,
@@ -120,6 +123,7 @@ function StudioShell() {
   const [rightDrawerOpen, setRightDrawerOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('card');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [personasOpen, setPersonasOpen] = useState(false);
   const [lorebookManagerOpen, setLorebookManagerOpen] = useState(false);
   const [cardexOpen, setCardexOpen] = useState(false);
   const [chatImportOpen, setChatImportOpen] = useState(false);
@@ -275,7 +279,7 @@ function StudioShell() {
 
   // Backdrop of the location the scene is in (world chats).
   const currentBackgroundBlobId = useMemo(() => {
-    if (!activeChat || activeChat.show_backgrounds === false || sceneCard?.type !== 'world') return undefined;
+    if (!activeChat || settings.advanced.show_backdrops === false || sceneCard?.type !== 'world') return undefined;
     return getChatLocations(sceneCard, activeChat).find((l) => l.location.id === activeChat.current_location_id)
       ?.location.background_blob_id;
   }, [activeChat, sceneCard]);
@@ -299,12 +303,34 @@ function StudioShell() {
     return getActiveBranchMessages(allChatMessages, activeChat.active_children);
   }, [activeChat, allChatMessages]);
 
+  // Semantic recall: meaning scores for the preview, refreshed when the scene or memories change.
+  const semanticMemory = settings.advanced.semantic_memory === true;
+  const embedder = useEmbedderState();
+  const [previewSimilarity, setPreviewSimilarity] = useState<Map<string, number> | undefined>(undefined);
+  useEffect(() => {
+    if (semanticMemory) void loadEmbedder();
+  }, [semanticMemory]);
+  useEffect(() => {
+    let cancelled = false;
+    if (!semanticMemory || !activeChat || embedder.status !== 'ready') {
+      setPreviewSimilarity(undefined);
+      return;
+    }
+    void recallSimilarity(true, chatMemories, branchMessages, activeChat.scan_depth).then((sims) => {
+      if (!cancelled) setPreviewSimilarity(sims);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [semanticMemory, embedder.status, chatMemories, branchMessages, activeChat?.scan_depth, activeChat?.id]);
+
   // Live assembled prompt preview (drives token budget meter & matched memories/lore indicators)
   const assembledPreview = useMemo(() => {
     if (!activeCard || !activeChat) {
       return {
         messages: [],
         matchedMemoryIds: [] as string[],
+        memoryRecall: { memories: [], log: [], overLimit: 0, usedMeaning: false },
         matchedLoreIds: [] as string[],
         estimatedTokens: 0,
         prunedMessageCount: 0,
@@ -323,8 +349,10 @@ function StudioShell() {
       advanced: settings.advanced,
       extraLore: collectExtraLore(activeCast?.all ?? [activeCard], activeChat),
       allowSceneImages: settings.advanced.ai_scene_visualization,
+      memorySimilarity: previewSimilarity,
     });
   }, [
+    previewSimilarity,
     activeCast,
     settings.advanced,
     collectExtraLore,
@@ -1593,7 +1621,9 @@ function StudioShell() {
 
     const memories = await db.memories.where('chat_id').equals(chat.id).toArray();
     const freshBooks = await db.lorebooks.toArray();
+    const memorySimilarity = await recallSimilarity(settings.advanced.semantic_memory === true, memories, historyBranch, chat.scan_depth);
     const assembled = assemblePromptMessages({
+      memorySimilarity,
       card,
       chat,
       branchMessages: historyBranch,
@@ -1950,7 +1980,7 @@ function StudioShell() {
       }
 
       // Backdrop for the place the scene is in, generated once when auto backgrounds are on.
-      if (card.type === 'world' && freshChat.auto_backgrounds && freshChat.current_location_id) {
+      if (card.type === 'world' && settings.advanced.show_backdrops !== false && settings.advanced.auto_backdrops && freshChat.current_location_id) {
         const freshCard = (await db.cards.get(card.id)) ?? card;
         const here = getChatLocations(freshCard, freshChat).find((l) => l.location.id === freshChat.current_location_id);
         if (here && !here.location.background_blob_id) {
@@ -2157,7 +2187,9 @@ function StudioShell() {
     }
     const memories = await db.memories.where('chat_id').equals(activeChat.id).toArray();
     const freshBooks = await db.lorebooks.toArray();
+    const memorySimilarity = await recallSimilarity(settings.advanced.semantic_memory === true, memories, history, activeChat.scan_depth);
     const assembled = assemblePromptMessages({
+      memorySimilarity,
       card,
       chat: activeChat,
       branchMessages: history,
@@ -2648,6 +2680,7 @@ function StudioShell() {
       onImportCard={handleImportCard}
       onImportChat={() => setChatImportOpen(true)}
       onOpenLorebooks={() => setLorebookManagerOpen(true)}
+      onOpenPersonas={() => setPersonasOpen(true)}
       onOpenCardex={() => setCardexOpen(true)}
       onCloseMobile={() => setLeftDrawerOpen(false)}
     />
@@ -2669,6 +2702,12 @@ function StudioShell() {
       effectiveSpicy={effectiveSpicy}
       isExtractingMemory={isExtractingMemory}
       isFixingKeywords={isFixingKeywords}
+      memoryRecall={assembledPreview.memoryRecall}
+      semanticMemory={semanticMemory}
+      embedder={embedder}
+      onToggleSemanticMemory={(enabled) => {
+        void db.settings.put({ ...settings, advanced: { ...settings.advanced, semantic_memory: enabled } });
+      }}
       isUpdatingSummary={isUpdatingSummary}
       generatingNpcId={generatingNpcId}
       onEditCard={() =>
@@ -2748,7 +2787,6 @@ function StudioShell() {
 
   return (
     <div className="flex h-dvh w-screen flex-col overflow-hidden bg-[#0B0B0D] text-[#ECEAE4]">
-      {customTitleBar && <WindowTitleBar />}
     <div className="relative flex min-h-0 w-full flex-1 overflow-hidden">
       {/* Desktop Left Sidebar */}
       <div className="hidden h-full w-[276px] shrink-0 lg:block">{sidebarNode}</div>
@@ -2871,10 +2909,11 @@ function StudioShell() {
       )}
 
       {/* Modals */}
+      {personasOpen && <PersonasModal settings={settings} personas={personas} onClose={() => setPersonasOpen(false)} />}
+
       {settingsOpen && (
         <SettingsModal
           settings={settings}
-          personas={personas}
           onSaveSettings={async (next) => {
             await db.settings.put(next);
           }}
@@ -2978,6 +3017,7 @@ function StudioShell() {
 const customTitleBar = usesCustomTitleBar();
 
 export default function App() {
+  useWindowDragging(customTitleBar);
   return (
     <ToastProvider>
       <StudioShell />

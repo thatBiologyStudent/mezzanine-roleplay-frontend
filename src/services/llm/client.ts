@@ -332,7 +332,7 @@ export async function completeTextWithReason(params: {
     const detail = await readHttpErrorDetail(res);
     const hint =
       res.status === 401 || res.status === 403
-        ? ' Check the API key for this provider (Settings → Text Providers / Spicy Mode).'
+        ? ' Check the API key for this provider (Settings → Providers / Spicy Mode).'
         : '';
     throw new Error(`${who} returned ${res.status}: ${detail}${hint}`);
   }

@@ -29,6 +29,9 @@ import { getChatRoster, getSiblingsForMessage, DEFAULT_STORY_TIME } from '../../
 import { AvatarImage } from '../ui/AvatarImage';
 import { useBlobUrl } from '../../hooks/useBlobUrl';
 import { MessageItem, type SpeakerPortrait } from './MessageItem';
+import { WindowControls, usesCustomTitleBar } from '../layout/WindowTitleBar';
+
+const customTitleBar = usesCustomTitleBar();
 
 interface ChatWorkspaceProps {
   card: StoryCard | null;
@@ -238,7 +241,10 @@ export function ChatWorkspace({
   return (
     <main className="flex h-full min-w-0 flex-1 flex-col bg-[#0B0B0D] safe-pt">
       {/* Top Studio Bar */}
-      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[#212129] bg-[#0F0F13] px-3.5 py-2.5 sm:px-5">
+      <header
+        data-window-drag
+        className="flex shrink-0 items-center justify-between gap-3 border-b border-[#212129] bg-[#0F0F13] px-3.5 py-2.5 sm:px-5"
+      >
         <div className="flex min-w-0 items-center gap-2.5">
           <button
             type="button"
@@ -366,6 +372,8 @@ export function ChatWorkspace({
           >
             <PanelRight className="h-4 w-4" />
           </button>
+          {/* The docked inspector holds the window buttons on wide screens. */}
+          {customTitleBar && <WindowControls className="ml-1 border-l border-[#272731] pl-1.5 xl:hidden" />}
         </div>
       </header>
 

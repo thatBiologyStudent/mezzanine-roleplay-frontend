@@ -13,6 +13,7 @@ import {
   getActiveBranchMessages,
   getSiblingsForMessage,
   matchMemories,
+  rankMemories,
   parseAndStripNewNpcTags,
   parseStructuredTags,
   ROOT_PARENT_KEY,
@@ -109,6 +110,53 @@ test('matchMemories matches phrase keywords on their meaningful words, in any wo
   ];
   const hit = matchMemories(memories, msgs, 5).map((m) => m.id).sort();
   assert.deepEqual(hit, ['asleep', 'long', 'refusing']);
+});
+
+const memo = (id: string, content: string, keywords: string[] = [], pinned = false): MemoryEntry => ({
+  id, chat_id: 'c1', content, keywords, pinned, source: 'auto', created_at: 1, updated_at: 1,
+});
+const said = (...lines: string[]): ChatMessage[] =>
+  lines.map((content, i) => ({ id: `m${i}`, chat_id: 'c1', parent_id: i ? `m${i - 1}` : null, role: i % 2 ? 'assistant' : 'user', content, created_at: i, updated_at: i }));
+
+test('memories are recalled by their text even when their keywords miss', () => {
+  const memories = [
+    memo('button', "Tam's mother left a silver button as a token for her sister in Aunmouth.", ['token of passage']),
+    memo('bees', 'The bees stay at the waystation for the next keeper.', ['apiary']),
+  ];
+  const hit = matchMemories(memories, said('Marius checks the silver button is still in his pocket.'), 4).map((m) => m.id);
+  assert.deepEqual(hit, ['button']);
+});
+
+test('a name every memory shares does not recall them all', () => {
+  const memories = [
+    memo('a', 'Marius promised Tam they would not travel alone.'),
+    memo('b', 'Marius carries five crowns from Torvald.'),
+    memo('c', 'Marius has aching superviolet eyes after drafting.'),
+    memo('d', 'Marius owes Bera for the ride south.'),
+  ];
+  assert.deepEqual(matchMemories(memories, said('Marius sits down by the fire.'), 4), []);
+  // ...but a distinctive word still finds its memory.
+  assert.deepEqual(matchMemories(memories, said('Marius counts his crowns by the fire.'), 4).map((m) => m.id), ['b']);
+});
+
+test('recall is capped at the limit, best matches first, pinned on top', () => {
+  const memories = [
+    memo('pin', 'The harbor curfew is at dusk.', [], true),
+    memo('stove', 'Tam fell asleep by the stove after the porridge.'),
+    memo('loft', 'Daggot laid a winter blanket in the loft.'),
+    memo('honey', 'Bera keeps a honey crock for the porridge.'),
+    memo('rain', 'The rain turned the road to mud near the loft.'),
+    memo('chain', 'The lamp hangs on a blue chain near the stove.'),
+    memo('far', 'Torvald rolled north to the border post.'),
+    memo('best', 'Daggot lit the lamp at dusk with the four lamp words; Tam will judge the lamp tomorrow.', ['lamp words']),
+  ];
+  const msgs = said('By the stove, after honey and porridge, Tam asks Daggot to say the lamp words before he climbs to the loft.');
+  const ranked = rankMemories(memories, msgs, 4);
+  assert.equal(ranked[0].memory.id, 'best');
+  const hit = matchMemories(memories, msgs, 4, 3).map((m) => m.id);
+  assert.equal(hit.length, 4);
+  assert.ok(hit.includes('pin') && hit.includes('best') && !hit.includes('far'));
+  assert.deepEqual(matchMemories(memories, msgs, 4, 0).map((m) => m.id), ['pin']);
 });
 
 test('assemblePromptMessages injects Rolling Summary, Author Note at depth N, World NPCs, and Spicy appendix', () => {
@@ -398,4 +446,34 @@ test('presence ignores people only named in dialogue or thoughts', () => {
   }));
   const greeting = '[Narrator]\nRosanne knocked.\n[Rosanne Weeks]\n"Phil Rothwell was by the steps. Aron\'s trawler is out."\n*Phil again.*';
   assert.deepEqual(openingScenePresence(npcs, greeting), { n0: true, n1: false, n2: false });
+});
+
+test('messages sent per request caps the chat history, newest kept', () => {
+  const card: StoryCard = {
+    id: 'b', type: 'character', name: 'Brian', description: 'A survivor.', personality: '', scenario: '',
+    first_message: '', mes_example: '', system_prompt: '', visual_tags: '', lorebook: [],
+    npcs: [], tags: [], created_at: 0, updated_at: 0,
+  };
+  const chat = {
+    id: 'c', card_id: 'b', title: 't', persona_id: 'p', active_leaf_id: null, active_children: {},
+    authors_note: '', authors_note_depth: 2, scan_depth: 4, memory_interval: 8, summary_interval: 12,
+    last_memory_msg_count: 0, last_summary_msg_count: 0, rolling_summary: '', auto_visualize_every: 0,
+    spicy_override: 'inherit', created_at: 0, updated_at: 0,
+  } as ChatSession;
+  const persona: UserPersona = { id: 'p', name: 'Rowan', bio: '', created_at: 0 };
+  const branch: ChatMessage[] = ['first line', 'second line', 'third line', 'fourth line', 'fifth line'].map((content, i) => ({
+    id: `m${i}`, chat_id: 'c', parent_id: i ? `m${i - 1}` : null, role: i % 2 ? 'user' : 'assistant',
+    content, created_at: i, updated_at: i,
+  }));
+  const sent = (max: number) =>
+    assemblePromptMessages({
+      card, chat, branchMessages: branch, memories: [], persona, contextBudget: 8000, maxTokens: 400,
+      advanced: { ...DEFAULT_ADVANCED_SETTINGS, max_history_messages: max },
+    }).messages.map((m) => m.content).join('\n');
+
+  const capped = sent(2);
+  assert.ok(capped.includes('fourth line') && capped.includes('fifth line'));
+  assert.ok(!capped.includes('third line') && !capped.includes('first line'));
+  const all = sent(0);
+  for (const line of ['first line', 'third line', 'fifth line']) assert.ok(all.includes(line), line);
 });

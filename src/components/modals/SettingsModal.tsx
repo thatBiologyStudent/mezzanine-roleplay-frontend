@@ -13,11 +13,10 @@ import {
   RotateCcw,
   Trash2,
   Upload,
-  UserCircle2,
   X,
   ListChecks,
 } from 'lucide-react';
-import { db, DEFAULT_SETTINGS, ensureDatabaseSeeded, normalizeSettings, saveMediaBlob } from '../../db';
+import { db, DEFAULT_SETTINGS, ensureDatabaseSeeded, normalizeSettings } from '../../db';
 import { exportFullBackup, importFullBackup } from '../../services/backup';
 import { resetSyncCursors } from '../../services/sync/state';
 import { fetchAvailableModels } from '../../services/llm/client';
@@ -30,15 +29,12 @@ import {
   withConnection,
 } from '../../services/llm/presets';
 import { pickFile } from '../../services/platform/files';
-import { getEnterToSend, setEnterToSend } from '../../utils/device';
 import type {
   AppSettings,
   SamplingParams,
   TextProviderConfig,
   TextProviderPresetId,
-  UserPersona,
 } from '../../types';
-import { AvatarImage } from '../ui/AvatarImage';
 import { FileDropTarget, isJsonFile } from '../ui/FileDropTarget';
 import { useToast } from '../ui/ToastProvider';
 import { AdvancedPromptPanel } from './AdvancedPromptPanel';
@@ -47,16 +43,14 @@ import { ImageConnectionsPanel } from './ImageConnectionsPanel';
 import { ModelCombobox } from '../ui/ModelCombobox';
 import { ModelLibraryPanel } from './ModelLibraryPanel';
 import { ConnectionsPanel } from './ConnectionsPanel';
-import { PersonaAssistField } from './PersonaAssistField';
 import { DefaultModelsPanel } from './DefaultModelsPanel';
 import { SyncPanel } from './SyncPanel';
 import { StorageLocationPanel } from './StorageLocationPanel';
 
-type SettingsTab = 'text' | 'defaults' | 'models' | 'image' | 'advanced' | 'spicy' | 'personas' | 'sync' | 'backup';
+type SettingsTab = 'text' | 'defaults' | 'models' | 'image' | 'advanced' | 'spicy' | 'sync' | 'backup';
 
 interface SettingsModalProps {
   settings: AppSettings;
-  personas: UserPersona[];
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onClose: () => void;
   onDatabaseRestored: () => void;
@@ -64,7 +58,6 @@ interface SettingsModalProps {
 
 export function SettingsModal({
   settings,
-  personas,
   onSaveSettings,
   onClose,
   onDatabaseRestored,
@@ -76,8 +69,6 @@ export function SettingsModal({
     null | 'main' | 'utility' | 'spicy'
   >(null);
   const [newProfileName, setNewProfileName] = useState('');
-  const [newPersonaName, setNewPersonaName] = useState('');
-  const [newPersonaBio, setNewPersonaBio] = useState('');
 
   const activeSamplingProfile =
     draft.sampling_profiles.find((p) => p.id === draft.active_sampling_profile_id) ??
@@ -244,48 +235,6 @@ export function SettingsModal({
     onClose();
   };
 
-  const handleCreatePersona = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newPersonaName.trim()) return;
-    const persona: UserPersona = {
-      id: `persona-${crypto.randomUUID().slice(0, 8)}`,
-      name: newPersonaName.trim(),
-      bio: newPersonaBio.trim(),
-      created_at: Date.now(),
-    };
-    await db.personas.put(persona);
-    setNewPersonaName('');
-    setNewPersonaBio('');
-    notify({ type: 'success', title: `Persona "${persona.name}" created` });
-  };
-
-  const handleUploadPersonaAvatar = async (persona: UserPersona, dropped?: File) => {
-    const file = dropped ?? (await pickFile('image/*'));
-    if (!file) return;
-    const blobId = await saveMediaBlob(file);
-    await db.personas.update(persona.id, { avatar_blob_id: blobId });
-    notify({ type: 'success', title: 'Persona avatar updated' });
-  };
-
-  const handleDeletePersona = async (persona: UserPersona) => {
-    if (personas.length <= 1) {
-      notify({ type: 'warning', title: 'At least one persona is required' });
-      return;
-    }
-    const ok = await confirm({
-      title: `Delete persona "${persona.name}"?`,
-      description: 'Existing chats using this persona will fall back to your default persona.',
-      confirmLabel: 'Delete Persona',
-      destructive: true,
-    });
-    if (!ok) return;
-    await db.personas.delete(persona.id);
-    if (draft.default_persona_id === persona.id) {
-      const nextDefault = personas.find((p) => p.id !== persona.id)?.id ?? '';
-      setDraft((prev) => ({ ...prev, default_persona_id: nextDefault }));
-    }
-  };
-
   const handleExportBackup = async () => {
     try {
       await onSaveSettings(normalizeSettings(draft));
@@ -443,7 +392,7 @@ export function SettingsModal({
             onChange={(e) => onPatch({ api_key: e.target.value })}
             placeholder={
               target === 'spicy'
-                ? 'Blank = reuse the key from Text Providers / saved models for this URL'
+                ? 'Blank = reuse the key from Providers / saved models for this URL'
                 : provider.preset === 'custom'
                   ? 'Optional for local servers'
                   : 'Paste API key…'
@@ -592,7 +541,7 @@ export function SettingsModal({
               Studio Settings
             </h2>
             <p className="text-xs text-[#9C988D]">
-              All API keys, endpoints, personas, and media remain strictly local in IndexedDB.
+              All API keys, endpoints and media stay on this device.
             </p>
           </div>
           <button
@@ -608,18 +557,17 @@ export function SettingsModal({
         <div
           role="tablist"
           aria-label="Settings categories"
-          className="flex items-center gap-1 overflow-x-auto border-b border-[#23232B] bg-[#0F0F13] px-4 py-2"
+          className="flex flex-wrap items-center gap-1 border-b border-[#23232B] bg-[#0F0F13] px-4 py-2"
         >
           {[
-            { id: 'text', label: 'Text Providers', icon: Cpu },
+            { id: 'text', label: 'Providers', icon: Cpu },
             { id: 'defaults', label: 'Default Models', icon: ListChecks },
             { id: 'models', label: 'Models', icon: Library },
-            { id: 'image', label: 'Image Generation', icon: ImageIcon },
+            { id: 'image', label: 'Images', icon: ImageIcon },
             { id: 'advanced', label: 'Advanced', icon: SlidersHorizontal },
             { id: 'spicy', label: 'Spicy Mode', icon: Flame },
-            { id: 'personas', label: 'Personas', icon: UserCircle2 },
-            { id: 'sync', label: 'Devices & Sync', icon: RefreshCw },
-            { id: 'backup', label: 'Backup & Data', icon: Database },
+            { id: 'sync', label: 'Sync', icon: RefreshCw },
+            { id: 'backup', label: 'Backup', icon: Database },
           ].map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;
@@ -748,15 +696,17 @@ export function SettingsModal({
                 {renderSamplingSliders(activeSamplingProfile.params, updateActiveSamplingParam)}
               </section>
 
+              {/* Shown only while it is still in use: Default Models took over its job. */}
+              {draft.utility_model.enabled && !draft.task_models?.utility && (
               <section className="space-y-3 border-t border-[#23232B] pt-5">
                 <div className="flex items-center justify-between">
                   <div>
                     <h3 className="text-sm font-semibold text-[#ECEAE4]">
-                      Background Utility Model (Optional)
+                      Background Utility Model (legacy)
                     </h3>
                     <p className="text-xs text-[#9C988D]">
-                      Fallback connection for memory, summaries and helpers when no model is
-                      assigned in Default Models.
+                      Replaced by Default Models: pick a model for &ldquo;Memory &amp; summaries&rdquo;
+                      there and this section goes away. Until then it stays in use.
                     </p>
                   </div>
                   <label className="inline-flex items-center gap-2 text-xs text-[#ECEAE4]">
@@ -859,6 +809,7 @@ export function SettingsModal({
                   </div>
                 )}
               </section>
+              )}
             </div>
           )}
 
@@ -869,10 +820,7 @@ export function SettingsModal({
           )}
 
           {tab === 'advanced' && (
-            <div className="space-y-5">
-              <EnterToSendToggle />
-              <AdvancedPromptPanel draft={draft} setDraft={setDraft} />
-            </div>
+            <AdvancedPromptPanel draft={draft} setDraft={setDraft} />
           )}
 
           {tab === 'image' && (
@@ -1018,121 +966,6 @@ export function SettingsModal({
             </div>
           )}
 
-          {tab === 'personas' && (
-            <div className="space-y-5">
-              <form
-                onSubmit={handleCreatePersona}
-                className="space-y-3 rounded-lg border border-[#262630] bg-[#15151B] p-4"
-              >
-                <h3 className="text-xs font-semibold text-[#ECEAE4]">Create New User Persona</h3>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <input
-                    type="text"
-                    required
-                    value={newPersonaName}
-                    onChange={(e) => setNewPersonaName(e.target.value)}
-                    placeholder="Persona Name (e.g., Rowan Mercer)"
-                    className="rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-3 py-2 text-xs text-[#ECEAE4]"
-                  />
-                  <button
-                    type="submit"
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#D99B3E] px-3 py-2 text-xs font-semibold text-[#0B0B0D] hover:bg-[#E5AB52]"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    Add Persona
-                  </button>
-                </div>
-                <textarea
-                  rows={2}
-                  value={newPersonaBio}
-                  onChange={(e) => setNewPersonaBio(e.target.value)}
-                  placeholder="Bio, appearance, or background injected into the prompt…"
-                  className="w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] p-2.5 text-xs text-[#ECEAE4]"
-                />
-              </form>
-
-              <ul className="space-y-2.5">
-                {personas.map((persona) => {
-                  const isDefault = draft.default_persona_id === persona.id;
-                  return (
-                    <li
-                      key={persona.id}
-                      className="flex flex-col gap-3 rounded-lg border border-[#24242E] bg-[#141419] p-3.5 sm:flex-row sm:items-start"
-                    >
-                      <FileDropTarget
-                        onFile={(f) => void handleUploadPersonaAvatar(persona, f)}
-                        className="shrink-0 self-start"
-                      >
-                        <AvatarImage
-                          blobId={persona.avatar_blob_id}
-                          fallbackUrl={persona.fallback_avatar_url}
-                          name={persona.name}
-                          sizeClass="h-14 w-14"
-                        />
-                      </FileDropTarget>
-                      <div className="min-w-0 flex-1 space-y-2">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-display text-sm font-semibold text-[#ECEAE4]">
-                            {persona.name}
-                          </span>
-                          <div className="flex items-center gap-2 text-xs">
-                            <button
-                              type="button"
-                              onClick={() => handleUploadPersonaAvatar(persona)}
-                              className="text-[#CFCBC0] hover:text-[#D99B3E]"
-                            >
-                              Upload Avatar
-                            </button>
-                            <span className="text-[#4A4A58]">·</span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setDraft((prev) => ({
-                                  ...prev,
-                                  default_persona_id: persona.id,
-                                }))
-                              }
-                              className={
-                                isDefault
-                                  ? 'font-semibold text-[#D99B3E]'
-                                  : 'text-[#9C988D] hover:text-[#ECEAE4]'
-                              }
-                            >
-                              {isDefault ? 'Default Persona' : 'Set Default'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleDeletePersona(persona)}
-                              aria-label={`Delete persona ${persona.name}`}
-                              className="rounded p-1 text-[#706D64] hover:text-[#E36574]"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                        <PersonaAssistField
-                          persona={persona}
-                          field="bio"
-                          rows={3}
-                          settings={draft}
-                          placeholder="Who they are: background, personality, how they act. A rough idea is enough for AI Assist."
-                          onSave={(patch) => void db.personas.update(persona.id, patch)}
-                        />
-                        <PersonaAssistField
-                          persona={persona}
-                          field="appearance"
-                          settings={draft}
-                          placeholder="e.g. tall woman, short silver hair, scar over left brow, worn leather coat"
-                          onSave={(patch) => void db.personas.update(persona.id, patch)}
-                        />
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          )}
-
           {tab === 'sync' && <SyncPanel />}
 
           {tab === 'backup' && (
@@ -1214,26 +1047,3 @@ export function SettingsModal({
 }
 
 /** Per-device choice, saved immediately (not part of the synced settings draft). */
-function EnterToSendToggle() {
-  const [on, setOn] = useState(getEnterToSend);
-  return (
-    <label className="flex cursor-pointer items-start justify-between gap-3 rounded-lg border border-[#24242E] bg-[#15151B] p-3.5">
-      <span>
-        <span className="block text-xs font-semibold text-[#ECEAE4]">Enter sends the message</span>
-        <span className="block text-[11px] text-[#9C988D]">
-          Off: Enter makes a new line and you send with the Send button. This device only; off by
-          default on phones.
-        </span>
-      </span>
-      <input
-        type="checkbox"
-        checked={on}
-        onChange={(e) => {
-          setEnterToSend(e.target.checked);
-          setOn(e.target.checked);
-        }}
-        className="mt-0.5 h-4 w-4 shrink-0 accent-[#D99B3E]"
-      />
-    </label>
-  );
-}

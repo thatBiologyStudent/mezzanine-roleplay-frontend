@@ -46,11 +46,20 @@ import {
   MONTH_NAMES,
   WEEKDAY_NAMES,
   DEFAULT_STORY_TIME,
+  DEFAULT_MEMORY_LIMIT,
+  type MemoryRecall,
+  type RecallEntry,
 } from '../../services/llm/logic';
+import type { EmbedderState } from '../../services/memory/semantic';
 import { useBlobUrl } from '../../hooks/useBlobUrl';
 import { AvatarImage } from '../ui/AvatarImage';
 import { FileDropTarget } from '../ui/FileDropTarget';
 import { DEFAULT_SUMMARY_WORDS, SUMMARY_WORDS_MAX, SUMMARY_WORDS_MIN } from '../../services/llm/client';
+import { WindowControls, usesCustomTitleBar } from '../layout/WindowTitleBar';
+
+const customTitleBar = usesCustomTitleBar();
+/** Next to the window buttons, tabs size to their labels so "Memory" fits. */
+const tabPad = customTitleBar ? 'flex-auto px-1.5' : 'px-2';
 
 export type InspectorTab = 'card' | 'story' | 'memory' | 'notes';
 
@@ -88,6 +97,12 @@ interface RightInspectorProps {
   onUpdateMemory: (id: string, patch: Partial<MemoryEntry>) => void;
   onDeleteMemory: (id: string) => void;
   isFixingKeywords: boolean;
+  /** Why each memory goes with the next reply. */
+  memoryRecall: MemoryRecall;
+  /** Meaning-based recall setting, and the state of its model. */
+  semanticMemory: boolean;
+  embedder: EmbedderState;
+  onToggleSemanticMemory: (enabled: boolean) => void;
   onFixMemoryKeywords: () => void;
   onRunMemoryExtractionNow: () => void;
   onRunSummaryNow: () => void;
@@ -136,6 +151,10 @@ export function RightInspector({
   onUpdateMemory,
   onDeleteMemory,
   isFixingKeywords,
+  memoryRecall,
+  semanticMemory,
+  embedder,
+  onToggleSemanticMemory,
   onFixMemoryKeywords,
   onRunMemoryExtractionNow,
   onRunSummaryNow,
@@ -171,6 +190,8 @@ export function RightInspector({
   const [locDesc, setLocDesc] = useState('');
 
   const matchedSet = new Set(matchedMemoryIds);
+  const recallById = new Map(memoryRecall.log.map((r) => [r.id, r]));
+  const memoryById = new Map(memories.map((m) => [m.id, m]));
   const matchedLoreSet = new Set(matchedLoreIds);
   const worldCard = sceneCard?.type === 'world' ? sceneCard : null;
   const roster = worldCard ? getChatRoster(worldCard, chat) : [];
@@ -232,18 +253,18 @@ export function RightInspector({
       aria-label="Story Inspector, Memories, and Author's Note"
       className="flex h-full w-full flex-col border-l border-[#23232B] bg-[#101014] safe-pt safe-pb safe-pr"
     >
-      <div className="flex items-center justify-between gap-2 border-b border-[#23232B] px-3 py-3">
+      <div data-window-drag className="flex items-center justify-between gap-2 border-b border-[#23232B] px-3 py-3">
         <div
           role="tablist"
           aria-label="Inspector sections"
-          className="grid flex-1 grid-cols-4 gap-1 rounded-lg bg-[#16161C] p-0.5"
+          className={`${customTitleBar ? 'flex gap-0.5' : 'grid grid-cols-4 gap-1'} min-w-0 flex-1 rounded-lg bg-[#16161C] p-0.5`}
         >
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'card'}
             onClick={() => onChangeTab('card')}
-            className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`rounded-md ${tabPad} py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
               activeTab === 'card'
                 ? 'bg-[#252530] text-[#ECEAE4]'
                 : 'text-[#9C988D] hover:text-[#ECEAE4]'
@@ -256,7 +277,7 @@ export function RightInspector({
             role="tab"
             aria-selected={activeTab === 'story'}
             onClick={() => onChangeTab('story')}
-            className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`rounded-md ${tabPad} py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
               activeTab === 'story'
                 ? 'bg-[#252530] text-[#ECEAE4]'
                 : 'text-[#9C988D] hover:text-[#ECEAE4]'
@@ -269,7 +290,7 @@ export function RightInspector({
             role="tab"
             aria-selected={activeTab === 'memory'}
             onClick={() => onChangeTab('memory')}
-            className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`rounded-md ${tabPad} py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
               activeTab === 'memory'
                 ? 'bg-[#252530] text-[#ECEAE4]'
                 : 'text-[#9C988D] hover:text-[#ECEAE4]'
@@ -282,7 +303,7 @@ export function RightInspector({
             role="tab"
             aria-selected={activeTab === 'notes'}
             onClick={() => onChangeTab('notes')}
-            className={`rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`rounded-md ${tabPad} py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
               activeTab === 'notes'
                 ? 'bg-[#252530] text-[#ECEAE4]'
                 : 'text-[#9C988D] hover:text-[#ECEAE4]'
@@ -302,6 +323,7 @@ export function RightInspector({
             <X className="h-4 w-4" />
           </button>
         )}
+        {customTitleBar && <WindowControls />}
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-4">
@@ -1240,47 +1262,52 @@ export function RightInspector({
                 </h3>
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
-                <label className="block">
-                  <span className="block text-[11px] text-[#9C988D]">Scan Depth</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={40}
-                    value={chat.scan_depth}
-                    onChange={(e) =>
-                      onUpdateChat({ scan_depth: Math.max(1, Number(e.target.value) || 1) })
-                    }
-                    className="mt-1 w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
-                  />
-                </label>
-                <label className="block">
-                  <span className="block text-[11px] text-[#9C988D]" title="Automatic memory scan every X messages (0 = off)">Auto-scan / X</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={50}
-                    value={chat.memory_interval}
-                    onChange={(e) =>
-                      onUpdateChat({ memory_interval: Math.max(0, Number(e.target.value) || 0) })
-                    }
-                    className="mt-1 w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
-                  />
-                </label>
-                <label className="block">
-                  <span className="block text-[11px] text-[#9C988D]" title="Automatic summary every Y messages (0 = off)">Summary / Y</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={60}
-                    value={chat.summary_interval}
-                    onChange={(e) =>
-                      onUpdateChat({ summary_interval: Math.max(0, Number(e.target.value) || 0) })
-                    }
-                    className="mt-1 w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
-                  />
-                </label>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+                {(
+                  [
+                    ['Scan depth', 'How many recent messages memories are matched against', chat.scan_depth, 1, 40, (v: number) => onUpdateChat({ scan_depth: Math.max(1, v || 1) })],
+                    ['Max recall', 'Most memories sent with a reply, best matches first (pinned ones always go and are not counted)', chat.memory_limit ?? DEFAULT_MEMORY_LIMIT, 0, 40, (v: number) => onUpdateChat({ memory_limit: Math.max(0, Math.min(40, v || 0)) })],
+                    ['Memory scan', 'Scan for new memories every this many messages (0 = off)', chat.memory_interval, 0, 50, (v: number) => onUpdateChat({ memory_interval: Math.max(0, v || 0) })],
+                    ['Summary', 'Update the story summary every this many messages (0 = off)', chat.summary_interval, 0, 60, (v: number) => onUpdateChat({ summary_interval: Math.max(0, v || 0) })],
+                  ] as const
+                ).map(([label, hint, value, min, max, set]) => (
+                  <label key={label} className="flex items-center justify-between gap-2" title={hint}>
+                    <span className="truncate text-[11px] text-[#9C988D]">{label}</span>
+                    <input
+                      type="number"
+                      min={min}
+                      max={max}
+                      value={value}
+                      onChange={(e) => set(Number(e.target.value))}
+                      aria-label={label}
+                      className="w-12 shrink-0 rounded-md border border-[#2A2A34] bg-[#141419] px-1.5 py-1 text-right font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
+                    />
+                  </label>
+                ))}
               </div>
+              <p className="text-[10px] text-[#706D64]">Memory scan and summary run every that many messages; 0 turns them off.</p>
+
+              <label className="flex items-start gap-2 rounded-md border border-[#23232B] bg-[#141419] px-2.5 py-2 text-[11px] text-[#CFCBC0]">
+                <input
+                  type="checkbox"
+                  checked={semanticMemory}
+                  onChange={(e) => onToggleSemanticMemory(e.target.checked)}
+                  className="mt-0.5 rounded border-[#343442] bg-[#0D0D11]"
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="font-medium text-[#ECEAE4]">Recall by meaning</span>{' '}
+                  <span className="text-[#706D64]">(experimental, all chats)</span>
+                  <span className="block text-[#706D64]">
+                    {!semanticMemory
+                      ? 'Off: memories are found by shared words and keywords only.'
+                      : embedder.status === 'ready'
+                        ? 'Model ready: memories are also found by what they mean.'
+                        : embedder.status === 'failed'
+                          ? `Model could not load (${embedder.error}). Using words only; retry in Settings → Advanced.`
+                          : 'Loading model… using words only until it is ready.'}
+                  </span>
+                </span>
+              </label>
 
               <p className="text-[11px] leading-relaxed text-[#706D64]">
                 {(() => {
@@ -1449,6 +1476,10 @@ export function RightInspector({
                 </form>
               )}
 
+              {memories.length > 0 && (
+                <RecallLog recall={memoryRecall} memoryById={memoryById} />
+              )}
+
               {memories.length === 0 ? (
                 <p className="text-xs leading-relaxed text-[#706D64]">
                   No memories yet. Memories are extracted automatically every {chat.memory_interval}{' '}
@@ -1519,7 +1550,7 @@ export function RightInspector({
                                 {mem.pinned
                                   ? 'Pinned · Always Active'
                                   : isMatched
-                                    ? 'Matched in Scan Window'
+                                    ? `Recalled · ${recallReason(recallById.get(mem.id))}`
                                     : 'Dormant'}
                               </span>
                               <div className="flex items-center gap-1">
@@ -1635,32 +1666,6 @@ export function RightInspector({
               </label>
             </div>
 
-            {worldCard && (
-              <div className="space-y-2 border-t border-[#23232B] pt-4">
-                <h3 className="text-xs font-semibold text-[#ECEAE4]">Scene Backdrops</h3>
-                <label className="flex items-center justify-between gap-3 text-xs text-[#9C988D]">
-                  Show the current location behind the chat
-                  <input
-                    type="checkbox"
-                    checked={chat.show_backgrounds !== false}
-                    onChange={(e) => onUpdateChat({ show_backgrounds: e.target.checked })}
-                  />
-                </label>
-                <label className="flex items-center justify-between gap-3 text-xs text-[#9C988D]">
-                  Generate a backdrop when entering a place without one
-                  <input
-                    type="checkbox"
-                    checked={Boolean(chat.auto_backgrounds)}
-                    onChange={(e) => onUpdateChat({ auto_backgrounds: e.target.checked })}
-                  />
-                </label>
-                <p className="text-[11px] leading-relaxed text-[#706D64]">
-                  Each location gets one backdrop (uses your image model). Make or redo them under World →
-                  Locations.
-                </p>
-              </div>
-            )}
-
             <div className="space-y-2.5 border-t border-[#23232B] pt-4">
               <div className="flex items-center justify-between">
                 <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
@@ -1724,4 +1729,86 @@ function BackdropThumb({ blobId, name }: { blobId?: string; name: string }) {
   const url = useBlobUrl(blobId);
   if (!url) return null;
   return <img src={url} alt={`${name} backdrop`} className="h-8 w-14 rounded border border-[#2B2B35] object-cover" />;
+}
+
+/** Short reason a memory was recalled, for its card: "by meaning", "by words · keyword", … */
+function recallReason(entry: RecallEntry | undefined): string {
+  if (!entry) return 'in scan window';
+  const kw = entry.keywordHit ? ' · keyword' : '';
+  const score = entry.score !== undefined ? ` · score ${entry.score.toFixed(2)}` : '';
+  switch (entry.via) {
+    case 'pinned':
+      return 'pinned';
+    case 'meaning':
+      return `by meaning${score}`;
+    case 'both':
+      return `by words + meaning${score}${kw}`;
+    default:
+      return `by words${score}${kw}`;
+  }
+}
+
+/** What the next reply gets from memory and why, so it is visible that recall (and the model) is working. */
+function RecallLog({ recall, memoryById }: { recall: MemoryRecall; memoryById: Map<string, MemoryEntry> }) {
+  const recalled = recall.log.filter((r) => r.via !== 'pinned');
+  const byMeaning = recalled.filter((r) => r.via === 'meaning' || r.via === 'both').length;
+  return (
+    <details open className="mb-3 rounded-lg border border-[#23232B] bg-[#121217] px-3 py-2 text-[11px]">
+      <summary className="cursor-pointer select-none text-[#9C988D]">
+        Recall log · next reply gets {recall.log.length} {recall.log.length === 1 ? 'memory' : 'memories'}
+        {recall.usedMeaning ? ` · ${byMeaning} by meaning` : ' · words only'}
+      </summary>
+      {recall.log.length === 0 ? (
+        <p className="mt-1.5 text-[#706D64]">Nothing in the recent messages matches a memory.</p>
+      ) : (
+        <>
+          <p className="mt-1 text-[#706D64]">
+            Best first. Score ={' '}
+            {recall.usedMeaning
+              ? 'half word match (share of the best one) + half meaning (how far its similarity rises above this chat\'s typical memory, up to the best one).'
+              : 'word match as a share of the best one.'}{' '}
+            Memories under 40% of the best score are left out. Green: the meaning model counted it.
+          </p>
+          <ul className="mt-1.5 space-y-1.5">
+            {recall.log.map((r) => {
+              const content = memoryById.get(r.id)?.content ?? '';
+              const meaningCounted = r.via === 'meaning' || r.via === 'both';
+              return (
+                <li key={r.id} className="leading-snug">
+                  <div className="flex items-baseline gap-2 font-mono tabular-nums">
+                    {r.via === 'pinned' ? (
+                      <span className="text-[#D99B3E]">pinned</span>
+                    ) : (
+                      <>
+                        <span className={meaningCounted ? 'font-semibold text-emerald-400' : 'font-semibold text-[#CFCBC0]'}>
+                          {(r.score ?? 0).toFixed(2)}
+                        </span>
+                        <span className={r.via === 'meaning' ? 'text-[#5E5B54]' : 'text-[#9C988D]'}>
+                          words {(r.words ?? 0).toFixed(2)}
+                        </span>
+                        {r.similarity !== undefined && (
+                          <span className={meaningCounted ? 'text-emerald-400/80' : 'text-[#5E5B54]'}>
+                            meaning {r.similarity.toFixed(2)}
+                          </span>
+                        )}
+                        {r.keywordHit && <span className="text-[#9C988D]">keyword</span>}
+                      </>
+                    )}
+                  </div>
+                  <div className="truncate text-[#CFCBC0]" title={content}>
+                    {content}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      )}
+      {recall.overLimit > 0 && (
+        <p className="mt-1.5 text-[#706D64]">
+          {recall.overLimit} more matched but did not fit under Max Recall.
+        </p>
+      )}
+    </details>
+  );
 }

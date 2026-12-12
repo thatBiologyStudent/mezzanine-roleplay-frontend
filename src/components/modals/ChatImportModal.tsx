@@ -578,7 +578,7 @@ export function ChatImportModal({ cards, personas, settings, onClose, onImported
                 {personaId === NEW_PERSONA && (
                   <span className="mt-1 block text-[11px] text-[#706D64]">
                     Nobody named &ldquo;{chat.userName.trim()}&rdquo; is among your personas yet. A blank persona with
-                    that name is created; fill in the bio later in Settings → Personas (AI Assist can help).
+                    that name is created; fill in the bio later under Personas in the library sidebar (AI Assist can help).
                   </span>
                 )}
               </label>
