@@ -28,6 +28,7 @@ import {
 import type {
   ChatSession,
   StoryThread,
+  StoryTime,
   UserPersona,
   Lorebook,
   MemoryEntry,
@@ -41,6 +42,10 @@ import {
   getChatLocations,
   getChatRoster,
   isThreadForgotten,
+  PACING_NAMES,
+  MONTH_NAMES,
+  WEEKDAY_NAMES,
+  DEFAULT_STORY_TIME,
 } from '../../services/llm/logic';
 import { useBlobUrl } from '../../hooks/useBlobUrl';
 import { AvatarImage } from '../ui/AvatarImage';
@@ -82,6 +87,8 @@ interface RightInspectorProps {
   onAddMemory: (content: string, keywords: string[], pinned: boolean) => void;
   onUpdateMemory: (id: string, patch: Partial<MemoryEntry>) => void;
   onDeleteMemory: (id: string) => void;
+  isFixingKeywords: boolean;
+  onFixMemoryKeywords: () => void;
   onRunMemoryExtractionNow: () => void;
   onRunSummaryNow: () => void;
   onExportMarkdown: () => void;
@@ -128,6 +135,8 @@ export function RightInspector({
   onAddMemory,
   onUpdateMemory,
   onDeleteMemory,
+  isFixingKeywords,
+  onFixMemoryKeywords,
   onRunMemoryExtractionNow,
   onRunSummaryNow,
   onExportMarkdown,
@@ -140,6 +149,8 @@ export function RightInspector({
   onCloseMobile,
 }: RightInspectorProps) {
   const [threadDraft, setThreadDraft] = useState('');
+  const [editingStoryTime, setEditingStoryTime] = useState(false);
+  const [storyTimeDraft, setStoryTimeDraft] = useState<StoryTime | null>(null);
   const [showClosedThreads, setShowClosedThreads] = useState(false);
   const [addingNpc, setAddingNpc] = useState(false);
   const [npcName, setNpcName] = useState('');
@@ -859,6 +870,133 @@ export function RightInspector({
 
         {activeTab === 'story' && chat && (
           <div className="space-y-5">
+            <div className="space-y-3">
+              <h3 className="text-xs font-semibold text-[#ECEAE4]">Story Time &amp; Pacing</h3>
+              <label className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  checked={chat.story_time_enabled !== false}
+                  onChange={(e) => onUpdateChat({ story_time_enabled: e.target.checked })}
+                  className="mt-0.5 h-3.5 w-3.5 accent-[#D99B3E]"
+                />
+                <span className="text-[11px] leading-relaxed text-[#9C988D]">
+                  Track in-story time in message headers
+                  {chat.current_story_time ? ` (now: ${chat.current_story_time.label})` : ''}. Off shows the
+                  real clock instead. The AI must end every reply with its <code>&lt;story_time/&gt;</code> tag;
+                  replies without one are regenerated once.
+                </span>
+              </label>
+              {chat.story_time_enabled !== false && (
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-[#9C988D]">
+                      Clock now:{' '}
+                      <span className="font-mono text-[#CFCBC0]">
+                        {chat.current_story_time?.label ?? DEFAULT_STORY_TIME.label}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStoryTimeDraft(chat.current_story_time ?? { ...DEFAULT_STORY_TIME });
+                        setEditingStoryTime((v) => !v);
+                      }}
+                      className="rounded-md px-2 py-0.5 text-[11px] font-medium text-[#D99B3E] hover:bg-[#1C1C22]"
+                    >
+                      {editingStoryTime ? 'Close' : 'Edit clock'}
+                    </button>
+                  </div>
+                  {editingStoryTime && storyTimeDraft && (
+                    <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <label className="block">
+                        <span className="block text-[10px] text-[#706D64]">Month</span>
+                        <select
+                          value={MONTH_NAMES.includes(storyTimeDraft.month) ? storyTimeDraft.month : MONTH_NAMES[0]}
+                          onChange={(e) => setStoryTimeDraft({ ...storyTimeDraft, month: e.target.value })}
+                          className="mt-0.5 w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1.5 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                        >
+                          {MONTH_NAMES.map((m) => (
+                            <option key={m} value={m}>{m}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block">
+                        <span className="block text-[10px] text-[#706D64]">Day</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={31}
+                          value={storyTimeDraft.day}
+                          onChange={(e) => setStoryTimeDraft({ ...storyTimeDraft, day: Math.max(1, Number(e.target.value) || 1) })}
+                          className="mt-0.5 w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1.5 font-mono text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="block text-[10px] text-[#706D64]">Weekday</span>
+                        <select
+                          value={WEEKDAY_NAMES.includes(storyTimeDraft.weekday) ? storyTimeDraft.weekday : WEEKDAY_NAMES[0]}
+                          onChange={(e) => setStoryTimeDraft({ ...storyTimeDraft, weekday: e.target.value })}
+                          className="mt-0.5 w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1.5 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                        >
+                          {WEEKDAY_NAMES.map((w) => (
+                            <option key={w} value={w}>{w}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="block">
+                        <span className="block text-[10px] text-[#706D64]">Time (24h)</span>
+                        <input
+                          type="time"
+                          value={storyTimeDraft.time}
+                          onChange={(e) => e.target.value && setStoryTimeDraft({ ...storyTimeDraft, time: e.target.value })}
+                          className="mt-0.5 w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1.5 font-mono text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                        />
+                      </label>
+                      <div className="col-span-2 flex justify-end gap-1.5 sm:col-span-4">
+                        <button
+                          type="button"
+                          onClick={() => setEditingStoryTime(false)}
+                          className="rounded-md px-2.5 py-1 text-xs text-[#9C988D] hover:bg-white/5"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const st = { ...storyTimeDraft, label: `${storyTimeDraft.month} - Day ${storyTimeDraft.day} - ${storyTimeDraft.weekday} - ${storyTimeDraft.time}` };
+                            onUpdateChat({ current_story_time: st });
+                            setEditingStoryTime(false);
+                          }}
+                          className="rounded-md bg-[#D99B3E] px-3 py-1 text-xs font-semibold text-[#0B0B0D] hover:bg-[#E5AB52]"
+                        >
+                          Set clock
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+              <label className="block">
+                <span className="block text-[11px] text-[#9C988D]">
+                  Pacing: how fast the AI moves through the plot
+                </span>
+                <div className="mt-1 flex items-center gap-2">
+                  <input
+                    type="range"
+                    min={1}
+                    max={5}
+                    step={1}
+                    value={chat.pacing ?? 3}
+                    onChange={(e) => onUpdateChat({ pacing: Number(e.target.value) })}
+                    aria-label="Story pacing"
+                    className="flex-1 accent-[#D99B3E]"
+                  />
+                  <span className="w-16 text-right font-mono text-[11px] text-[#CFCBC0]">
+                    {PACING_NAMES[(chat.pacing ?? 3) - 1]}
+                  </span>
+                </div>
+              </label>
+            </div>
             {(() => {
               const threads = chat.threads ?? [];
               const open = threads.filter((t) => t.status === 'open');
@@ -1236,14 +1374,30 @@ export function RightInspector({
                 <span className="text-xs font-semibold text-[#ECEAE4]">
                   Memories ({memories.length})
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setAddingMem((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-[#D99B3E] hover:bg-[#1C1C22]"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Add Memory
-                </button>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={onFixMemoryKeywords}
+                    disabled={isFixingKeywords || memories.length === 0}
+                    title="Re-extract distinctive, non-shared trigger keywords for all memories with the utility model"
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-[#9C988D] hover:bg-[#1C1C22] hover:text-[#D99B3E] disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {isFixingKeywords ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    {isFixingKeywords ? 'Fixing…' : 'Fix Keywords'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAddingMem((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-[#D99B3E] hover:bg-[#1C1C22]"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Add Memory
+                  </button>
+                </div>
               </div>
 
               {addingMem && (

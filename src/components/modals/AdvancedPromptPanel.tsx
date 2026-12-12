@@ -8,7 +8,9 @@ interface AdvancedPromptPanelProps {
 }
 
 type TextKey = {
-  [K in keyof AdvancedPromptSettings]: AdvancedPromptSettings[K] extends string ? K : never;
+  // `-?` strips optionality so an optional field (boolean | undefined) can never leak
+  // `undefined` into this key union and break `adv[key]` below.
+  [K in keyof AdvancedPromptSettings]-?: AdvancedPromptSettings[K] extends string ? K : never;
 }[keyof AdvancedPromptSettings];
 
 const textareaCls =
@@ -123,6 +125,23 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
         >
           <RotateCcw className="h-3 w-3" /> Reset order
         </button>
+      </section>
+
+      <section className="space-y-3 border-t border-[#23232B] pt-5">
+        <h3 className="text-sm font-semibold text-[#ECEAE4]">Background Maintenance</h3>
+        <label className="flex items-start gap-2.5">
+          <input
+            type="checkbox"
+            checked={adv.consolidate_maintenance !== false}
+            onChange={(e) => patch({ consolidate_maintenance: e.target.checked })}
+            className="mt-0.5 h-4 w-4 accent-[#D99B3E]"
+          />
+          <span className="text-[11px] leading-relaxed text-[#9C988D]">
+            Combine the automatic background scans (memories, how people see you, your progress, story
+            summary) into one request instead of two or three. Turn this off if your utility model
+            struggles with the combined output.
+          </span>
+        </label>
       </section>
 
       <section className="space-y-4 border-t border-[#23232B] pt-5">

@@ -8,6 +8,8 @@ interface AvatarImageProps {
   sizeClass?: string;
   roundedClass?: string;
   className?: string;
+  /** Set to make a real portrait clickable (full screen view); initials get no button. */
+  onOpen?: () => void;
 }
 
 export function AvatarImage({
@@ -17,6 +19,7 @@ export function AvatarImage({
   sizeClass = 'h-10 w-10',
   roundedClass = 'rounded-lg',
   className = '',
+  onOpen,
 }: AvatarImageProps) {
   const src = useBlobUrl(blobId, fallbackUrl);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
@@ -29,7 +32,7 @@ export function AvatarImage({
     .join('');
 
   if (src && failedSrc !== src) {
-    return (
+    const img = (
       <img
         src={src}
         alt={`${name} portrait`}
@@ -38,6 +41,20 @@ export function AvatarImage({
         className={`${sizeClass} ${roundedClass} shrink-0 border border-[#2B2B35] object-cover ${className}`}
       />
     );
+    if (onOpen) {
+      return (
+        <button
+          type="button"
+          onClick={onOpen}
+          aria-label={`Open ${name}'s portrait full screen`}
+          title={`Open ${name}'s portrait`}
+          className={`shrink-0 rounded-full ${roundedClass}`}
+        >
+          {img}
+        </button>
+      );
+    }
+    return img;
   }
 
   return (

@@ -99,6 +99,8 @@ export interface StreamCompletionOptions {
   model: string;
   messages: OpenAIMessage[];
   sampling: SamplingParams;
+  /** The model rejects sampling controls (temperature, top_p, penalties…): send none of them. */
+  omitSampling?: boolean;
   signal?: AbortSignal;
   onToken: (delta: string, fullText: string) => void;
   /** The model's thinking so far (reasoning fields or a leading <think> block). */
@@ -154,7 +156,7 @@ export function splitThinking(text: string): { reasoning: string; content: strin
 }
 
 export async function streamChatCompletion(options: StreamCompletionOptions): Promise<string> {
-  const { baseUrl, apiKey, model, messages, sampling, signal, onToken, onReasoning, onUsage } = options;
+  const { baseUrl, apiKey, model, messages, sampling, omitSampling, signal, onToken, onReasoning, onUsage } = options;
   const cleanBase = trimTrailingSlash(baseUrl);
   if (!cleanBase) throw new Error('Provider Base URL is not configured.');
   if (!model.trim()) throw new Error('No model selected. Configure a model in Settings.');
@@ -164,17 +166,22 @@ export async function streamChatCompletion(options: StreamCompletionOptions): Pr
     model: model.trim(),
     messages,
     stream: true,
-    temperature: sampling.temperature,
-    top_p: sampling.top_p,
-    presence_penalty: sampling.presence_penalty,
-    frequency_penalty: sampling.frequency_penalty,
+    // max_tokens and stream_options stay: they are request shaping, not sampling controls.
+    ...(omitSampling
+      ? {}
+      : {
+          temperature: sampling.temperature,
+          top_p: sampling.top_p,
+          presence_penalty: sampling.presence_penalty,
+          frequency_penalty: sampling.frequency_penalty,
+        }),
     max_tokens: sampling.max_tokens,
-    ...reasoningBody(cleanBase, sampling.reasoning_effort),
+    ...reasoningBody(cleanBase, omitSampling ? undefined : sampling.reasoning_effort),
     // OpenAI only reports token counts in a stream when asked; OpenRouter always does.
     ...(/api\.openai\.com/i.test(cleanBase) ? { stream_options: { include_usage: true } } : {}),
   };
 
-  if (sampling.min_p > 0) {
+  if (!omitSampling && sampling.min_p > 0) {
     body.min_p = sampling.min_p;
   }
 
@@ -277,7 +284,14 @@ export async function streamChatCompletion(options: StreamCompletionOptions): Pr
   return fullText;
 }
 
-export async function completeText(params: {
+export async function completeText(params: Parameters<typeof completeTextWithReason>[0]): Promise<string> {
+  const { text, finishReason } = await completeTextWithReason(params);
+  lastFinishReason = finishReason;
+  return text;
+}
+
+/** Like completeText, but returns this call's own finish_reason (safe when calls overlap). */
+export async function completeTextWithReason(params: {
   baseUrl: string;
   apiKey: string;
   model: string;
@@ -287,26 +301,32 @@ export async function completeText(params: {
   signal?: AbortSignal;
   /** Long generations (cards, lore batches) need more time than the default. */
   timeoutMs?: number;
-}): Promise<string> {
+  /** Ask reasoning models to think less; dropped and retried if the provider rejects it. */
+  reasoningEffort?: SamplingParams['reasoning_effort'];
+}): Promise<{ text: string; finishReason: string | null }> {
   const cleanBase = trimTrailingSlash(params.baseUrl);
   if (!cleanBase) throw new Error('Provider Base URL is not configured.');
   if (!params.model.trim()) throw new Error('No model selected in Settings.');
   const who = `${params.model.trim()} @ ${hostOf(cleanBase)}`;
 
   const url = `${cleanBase}/chat/completions`;
-  const res = await platformFetch(url, {
-    method: 'POST',
-    headers: buildHeaders(params.apiKey, cleanBase),
-    body: JSON.stringify({
-      model: params.model.trim(),
-      messages: params.messages,
-      stream: false,
-      temperature: params.temperature ?? 0.5,
-      max_tokens: params.maxTokens ?? 900,
-    }),
-    signal: params.signal,
-    timeoutMs: params.timeoutMs ?? 90000,
-  });
+  const send = (effort: SamplingParams['reasoning_effort']) =>
+    platformFetch(url, {
+      method: 'POST',
+      headers: buildHeaders(params.apiKey, cleanBase),
+      body: JSON.stringify({
+        model: params.model.trim(),
+        messages: params.messages,
+        stream: false,
+        temperature: params.temperature ?? 0.5,
+        max_tokens: params.maxTokens ?? 900,
+        ...reasoningBody(cleanBase, effort),
+      }),
+      signal: params.signal,
+      timeoutMs: params.timeoutMs ?? 90000,
+    });
+  let res = await send(params.reasoningEffort);
+  if (params.reasoningEffort && (res.status === 400 || res.status === 422)) res = await send(undefined);
 
   if (!res.ok) {
     const detail = await readHttpErrorDetail(res);
@@ -322,8 +342,7 @@ export async function completeText(params: {
   };
   const choice = json.choices?.[0];
   const text = stripReasoning(choice?.message?.content ?? choice?.text ?? '');
-  lastFinishReason = choice?.finish_reason ?? null;
-  return text;
+  return { text, finishReason: choice?.finish_reason ?? null };
 }
 
 /** finish_reason of the most recent completeText call ("length" = cut off by the token limit). */
@@ -452,18 +471,20 @@ export async function runMemoryExtraction(params: {
   model: string;
   recentTranscript: string;
   existingMemoriesSummary: string;
+  /** The model's configured output cap; raises the floor so thinking models aren't cut off. */
+  maxOutputTokens?: number;
 }): Promise<ExtractedMemoryDraft[]> {
   const raw = await completeText({
     baseUrl: params.baseUrl,
     apiKey: params.apiKey,
     model: params.model,
     temperature: 0.3,
-    maxTokens: 1500,
+    maxTokens: Math.max(1500, params.maxOutputTokens ?? 0),
     messages: [
       {
         role: 'system',
         content:
-          'Extract 1 to 3 concrete, durable story memories (plot facts, relationship shifts, secrets revealed, or inventory/location changes) from the transcript that are NOT already recorded. Return ONLY a JSON array of objects: [{"content": "concise factual memory", "keywords": ["kw1", "kw2", "kw3", "kw4"]}]. Each memory must have 3-5 lowercase trigger keywords. Return [] if nothing significant changed.',
+          'Extract 1 to 3 concrete, durable story memories (plot facts, relationship shifts, secrets revealed, or inventory/location changes) from the transcript that are NOT already recorded. Return ONLY a JSON array of objects: [{"content": "concise factual memory", "keywords": ["kw1", "kw2", "kw3", "kw4"]}]. Each memory must have 3-5 lowercase trigger keywords that are DISTINCTIVE: proper names, unique items, places, titles. Keywords are 1-2 words that will literally appear in later story text: names, places, objects, or a distinctive word for the topic (e.g. "asleep", "insomnia", "locket"). Never descriptive phrases or summaries ("when he\'s asleep", "bad things happen to men"): they never appear word for word. Never common words (the, and, she, he, said, room, door), and avoid sharing a keyword with another memory. Return [] if nothing significant changed.',
       },
       {
         role: 'user',
@@ -488,6 +509,60 @@ export async function runMemoryExtraction(params: {
     .filter((m) => m.content.length > 0 && m.keywords.length > 0);
 }
 
+export interface KeywordFixResult {
+  id: string;
+  keywords: string[];
+}
+
+/**
+ * One batched request that re-proposes distinctive trigger keywords for existing memories,
+ * so old entries with common-word or shared keywords can be repaired in a single call.
+ */
+export async function runKeywordFixScan(params: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  memories: { id: string; content: string }[];
+  /** The model's configured output cap; raises the floor so thinking models aren't cut off. */
+  maxOutputTokens?: number;
+}): Promise<KeywordFixResult[]> {
+  if (params.memories.length === 0) return [];
+  const raw = await completeText({
+    baseUrl: params.baseUrl,
+    apiKey: params.apiKey,
+    model: params.model,
+    temperature: 0.3,
+    maxTokens: Math.max(2500, params.maxOutputTokens ?? 0),
+    messages: [
+      {
+        role: 'system',
+        content:
+          'You repair trigger keywords for story memories. For EACH memory below, propose 3-5 lowercase trigger keywords that are DISTINCTIVE: proper names, unique items, places, titles. Never common words (the, and, she, he, said, room, door, hand), and avoid sharing a keyword between two different memories. Keywords are 1-2 words that will literally appear in later story text: names, places, objects, or a distinctive word for the topic (e.g. "asleep", "insomnia", "locket"). Never descriptive phrases or summaries ("when he\'s asleep", "bad things happen to men"): they never appear word for word. Return ONLY a JSON array: [{"id": "<exact id from the list>", "keywords": ["kw1", "kw2", "kw3"]}]. Use the exact ids given, one entry per memory. If a memory is too vague for any distinctive keyword, give it an empty keywords array.',
+      },
+      {
+        role: 'user',
+        content: `Memories:\n${params.memories.map((m) => `[${m.id}] ${m.content}`).join('\n')}`,
+      },
+    ],
+  });
+
+  const parsed = parseModelJson(raw);
+  if (!Array.isArray(parsed)) return [];
+  const validIds = new Set(params.memories.map((m) => m.id));
+  return parsed
+    .filter((item): item is { id?: unknown; keywords?: unknown } => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      id: typeof item.id === 'string' ? item.id.trim() : '',
+      keywords: Array.isArray(item.keywords)
+        ? item.keywords
+            .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+            .map((k) => k.trim().toLowerCase())
+            .slice(0, 6)
+        : [],
+    }))
+    .filter((r) => validIds.has(r.id) && r.keywords.length > 0);
+}
+
 /** Default and range of the Story tab's summary length slider, in words. */
 export const DEFAULT_SUMMARY_WORDS = 800;
 export const SUMMARY_WORDS_MIN = 200;
@@ -501,16 +576,18 @@ export async function runRollingSummary(params: {
   recentTranscript: string;
   /** Longest the summary may grow, in words. */
   maxWords?: number;
+  /** The model's configured output cap; raises the floor so thinking models aren't cut off. */
+  maxOutputTokens?: number;
 }): Promise<string> {
   const words = Math.min(SUMMARY_WORDS_MAX, Math.max(SUMMARY_WORDS_MIN, params.maxWords || DEFAULT_SUMMARY_WORDS));
-  const summary = await completeText({
+  const { text: summary, finishReason } = await completeTextWithReason({
     baseUrl: params.baseUrl,
     apiKey: params.apiKey,
     model: params.model,
     temperature: 0.35,
     // About 1.4 tokens per word, plus generous room for models that think before answering
     // (their thinking counts against the same limit).
-    maxTokens: Math.ceil(words * 1.4) + 6000,
+    maxTokens: Math.max(Math.ceil(words * 1.4) + 6000, params.maxOutputTokens ?? 0),
     timeoutMs: 240000,
     messages: [
       {
@@ -526,10 +603,10 @@ Length: at most about ${words} words. While the record fits, keep detail; when i
     ],
   });
   // A summary cut off by the token limit would replace a complete one: keep the old one instead.
-  if (lastFinishReason === 'length') {
+  if (finishReason === 'length') {
     throw new Error('The summary was cut off by the model\'s output limit; the previous summary was kept. Try a model with a larger output limit for summaries.');
   }
-  return enforceSummaryLength(summary, words, params);
+  return enforceSummaryLength(summary, words, params, params.maxOutputTokens);
 }
 
 export function countWords(text: string): number {
@@ -537,37 +614,272 @@ export function countWords(text: string): number {
 }
 
 /**
- * Models treat a word limit as a suggestion, and summaries creep longer with every update.
- * Over the limit (10% slack), ask for a condensed version, up to twice.
+ * The summary's paragraphs, for per-paragraph length budgets. Paragraphs are split on line breaks;
+ * one long block is cut into chunks of a few sentences so it can still be budgeted.
  */
-async function enforceSummaryLength(
+export function splitSummaryParagraphs(summary: string): string[] {
+  const paras = summary
+    .split(/\n\s*\n|\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (paras.length > 1) return paras;
+  const sentences = splitSentences(summary.trim());
+  if (sentences.length <= 1) return paras;
+  const chunks: string[] = [];
+  let current = '';
+  for (const sentence of sentences) {
+    if (current && countWords(current) + countWords(sentence) > 110) {
+      chunks.push(current);
+      current = sentence;
+    } else {
+      current = current ? `${current} ${sentence}` : sentence;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
+
+/**
+ * A word budget per paragraph that adds up to `target`: the oldest paragraphs are cut hardest,
+ * the newest kept closest to their length, and no paragraph is asked to grow.
+ */
+export function paragraphBudgets(paragraphs: string[], target: number): number[] {
+  const counts = paragraphs.map(countWords);
+  const n = counts.length;
+  if (n === 0) return [];
+  // Older (earlier) paragraphs weigh 0.75, the newest 1.25: cut the past harder, but not to nothing.
+  const weighted = counts.map((c, i) => c * (n === 1 ? 1 : 0.75 + (0.5 * i) / (n - 1)));
+  const scale = target / Math.max(1, weighted.reduce((a, b) => a + b, 0));
+  return weighted.map((w, i) => Math.min(counts[i], Math.max(8, Math.floor(w * scale))));
+}
+
+/**
+ * Last resort when the model still overshoots: drop trailing sentences from the oldest paragraphs
+ * (each keeps at least its first sentence), then whole oldest paragraphs, until the summary fits.
+ */
+export function trimSummaryToWords(summary: string, words: number): string {
+  const paras = splitSummaryParagraphs(summary).map(
+    (p) => (splitSentences(p).length ? splitSentences(p) : [p])
+  );
+  const total = () => paras.reduce((sum, sentences) => sum + countWords(sentences.join(' ')), 0);
+  for (let i = 0; i < paras.length && total() > words; i++) {
+    while (paras[i].length > 1 && total() > words) paras[i].pop();
+  }
+  while (paras.length > 1 && total() > words) paras.shift();
+  return paras.map((sentences) => sentences.join(' ')).join('\n\n');
+}
+
+/**
+ * Sentences of a text, for cutting by sentence. Unlike a plain split on ". ", it never breaks inside
+ * quoted speech ("Mama first. That was the order."), keeps a closing quote with its sentence, and
+ * keeps all-caps inscriptions whole (WREN OF THE HOLLOW. KEEPER).
+ */
+export function splitSentences(text: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let inDouble = false;
+  let inSingle = false;
+  const isLetter = (c: string | undefined) => !!c && /[\p{L}\p{N}]/u.test(c);
+  const allCapsWord = (w: string) => /^\p{Lu}{2,}$/u.test(w);
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const prev = text[i - 1];
+    const next = text[i + 1];
+    if (c === '“') inDouble = true;
+    else if (c === '”') inDouble = false;
+    else if (c === '"') inDouble = !inDouble;
+    else if (c === "'" || c === '‘' || c === '’') {
+      // An apostrophe inside a word (he's, Tam's) is not a quote.
+      if (isLetter(prev) && isLetter(next)) continue;
+      if (!inSingle && !isLetter(prev) && isLetter(next)) inSingle = true;
+      else if (inSingle && !isLetter(next)) inSingle = false;
+    }
+    if (!/[.!?…]/.test(c)) continue;
+    // Take the whole run of end punctuation and any closing quotes/brackets after it.
+    let j = i + 1;
+    while (j < text.length && /[.!?…]/.test(text[j])) j++;
+    while (j < text.length && /["'”’)\]]/.test(text[j])) {
+      if (text[j] === '"' || text[j] === '”') inDouble = false;
+      if (text[j] === "'" || text[j] === '’') inSingle = false;
+      j++;
+    }
+    if (j < text.length && !/\s/.test(text[j])) continue;
+    if (inDouble || inSingle) {
+      i = j - 1;
+      continue;
+    }
+    const before = text.slice(start, i).split(/\s+/).pop() ?? '';
+    const after = text.slice(j).trimStart().split(/[\s,;:]+/)[0] ?? '';
+    if (allCapsWord(before) && allCapsWord(after.replace(/[^\p{L}]/gu, ''))) {
+      i = j - 1;
+      continue;
+    }
+    const sentence = text.slice(start, j).trim();
+    if (sentence) out.push(sentence);
+    start = j;
+    i = j - 1;
+  }
+  const rest = text.slice(start).trim();
+  if (rest) out.push(rest);
+  return out;
+}
+
+/** A paragraph's sentences, punctuation kept. */
+function sentencesOf(paragraph: string): string[] {
+  const sentences = splitSentences(paragraph);
+  return sentences.length ? sentences : [paragraph];
+}
+
+/**
+ * Backstop for paragraphs the model would not shorten: drop trailing sentences from those furthest
+ * over their budget first (each keeps its first sentence), then fall back to trimming the oldest part.
+ */
+export function trimToBudgets(paragraphs: string[], budgets: number[], words: number): string {
+  const paras = paragraphs.map(sentencesOf);
+  const count = (i: number) => countWords(paras[i].join(' '));
+  const total = () => paras.reduce((sum, _, i) => sum + count(i), 0);
+  const order = paras.map((_, i) => i).sort((a, b) => count(b) - budgets[b] - (count(a) - budgets[a]));
+  for (const i of order) {
+    while (total() > words && paras[i].length > 1 && count(i) > budgets[i]) paras[i].pop();
+  }
+  const joined = paras.map((sentences) => sentences.join(' ')).join('\n\n');
+  return countWords(joined) > words ? trimSummaryToWords(joined, words) : joined;
+}
+
+/**
+ * Models treat a word limit as a suggestion, and summaries creep longer with every update.
+ * Over the limit, each paragraph gets a word budget, fixed from the starting text so later passes
+ * never squeeze the same paragraph again. Each pass (up to three) sends only the paragraphs still
+ * over budget; whatever is still over at the end is trimmed from those paragraphs.
+ */
+export async function enforceSummaryLength(
   summary: string,
   words: number,
-  model: { baseUrl: string; apiKey: string; model: string }
+  model: { baseUrl: string; apiKey: string; model: string },
+  maxOutputTokens?: number
 ): Promise<string> {
-  let best = summary.trim();
-  for (let attempt = 0; attempt < 2 && countWords(best) > words * 1.1; attempt++) {
-    const current = countWords(best);
-    const condensed = await completeText({
+  const paras = splitSummaryParagraphs(summary.trim());
+  const total = () => countWords(paras.join(' '));
+  if (total() <= words) return summary.trim();
+  // Aim a little under the limit: models overshoot by roughly a tenth.
+  const budgets = paragraphBudgets(paras, Math.floor(words * 0.85));
+  for (let attempt = 0; attempt < 3 && total() > words; attempt++) {
+    const over = paras.map((_, i) => i).filter((i) => countWords(paras[i]) > budgets[i]);
+    if (!over.length) break;
+    const numbered = over
+      .map((i, k) => `[${k + 1}] (${countWords(paras[i])} words → about ${budgets[i]})\n${paras[i]}`)
+      .join('\n\n');
+    let rewrites: string[] | null = null;
+    try {
+      const { text, finishReason } = await completeTextWithReason({
+        baseUrl: model.baseUrl,
+        apiKey: model.apiKey,
+        model: model.model,
+        temperature: 0.2,
+        maxTokens: Math.max(Math.ceil(words * 1.4) + 6000, maxOutputTokens ?? 0),
+        timeoutMs: 240000,
+        reasoningEffort: 'low',
+        messages: [
+          {
+            role: 'system',
+            content: `You shorten paragraphs of a story summary. Each numbered paragraph shows a target length; rewrite it to roughly that size. Do not count words or draft repeatedly: estimate, write each paragraph once, and move on. Being a little over is fine; the app trims any excess.
+When a paragraph cannot keep everything at its target, keep what matters most (names, deaths, open threads, promises, secrets, what still affects the story) and drop the rest: scenery, exact quotes, repetition, feelings already clear, resolved minor details. Terse, note-like sentences are fine. Every paragraph must still tell its own events: never merge, reorder, skip or empty one.
+
+Reply with JSON only: {"paragraphs": ["rewritten paragraph 1", "rewritten paragraph 2", ...]} with exactly ${over.length} entries, in order.`,
+          },
+          { role: 'user', content: numbered },
+        ],
+      });
+      // A reply that ran out of tokens (often a reasoning model stuck counting) won't do better on retry.
+      if (finishReason === 'length') break;
+      const parsed = parseModelJson<{ paragraphs?: unknown }>(text);
+      // A reply with the wrong number of paragraphs can't be matched back safely: whole events would vanish.
+      if (Array.isArray(parsed.paragraphs) && parsed.paragraphs.length === over.length) {
+        rewrites = parsed.paragraphs.map((p) => (typeof p === 'string' ? p.trim() : ''));
+      }
+    } catch {
+      // A failed call: stop here, the trim below still guarantees the limit.
+      break;
+    }
+    if (!rewrites) continue;
+    over.forEach((i, k) => {
+      const next = rewrites![k];
+      if (next && countWords(next) < countWords(paras[i])) paras[i] = next;
+    });
+  }
+  if (total() <= words) return paras.join('\n\n');
+  // Still over: let the model pick which sentences matter least; the app deletes them, so it can't overshoot.
+  const picked = await cutLeastImportantSentences(paras, words, model, maxOutputTokens);
+  const result = picked ?? paras.join('\n\n');
+  return countWords(result) > words ? trimToBudgets(splitSummaryParagraphs(result), paragraphBudgets(splitSummaryParagraphs(result), Math.floor(words * 0.85)), words) : result;
+}
+
+/**
+ * Removes the sentences listed in `remove` (1-based, numbered across all paragraphs in order).
+ * Every paragraph keeps at least one sentence; unknown numbers are ignored.
+ */
+export function removeSentences(paragraphs: string[], remove: Iterable<number>): string {
+  const drop = new Set(remove);
+  let n = 0;
+  return paragraphs
+    .map((p) => {
+      const sentences = sentencesOf(p).map((text) => ({ text, no: ++n }));
+      const kept = sentences.filter((x) => !drop.has(x.no));
+      return (kept.length ? kept : sentences.slice(0, 1)).map((x) => x.text).join(' ');
+    })
+    .join('\n\n');
+}
+
+/**
+ * One utility call: every sentence numbered, the model lists the least important ones adding up to the
+ * overshoot. Picking what matters is easy for models even when shortening to a target is not.
+ * Returns null when the call fails or the reply can't be used.
+ */
+async function cutLeastImportantSentences(
+  paragraphs: string[],
+  words: number,
+  model: { baseUrl: string; apiKey: string; model: string },
+  maxOutputTokens?: number
+): Promise<string | null> {
+  const total = countWords(paragraphs.join(' '));
+  const need = total - words;
+  let n = 0;
+  const numbered = paragraphs
+    .map((p, i) => `Paragraph ${i + 1}:\n` + sentencesOf(p).map((x) => `S${++n} (${n === 1 ? 'keep' : `${countWords(x)}w`}) ${x}`).join('\n'))
+    .join('\n\n');
+  try {
+    const { text, finishReason } = await completeTextWithReason({
       baseUrl: model.baseUrl,
       apiKey: model.apiKey,
       model: model.model,
       temperature: 0.2,
-      maxTokens: Math.ceil(words * 1.4) + 6000,
-      timeoutMs: 240000,
+      // The answer is a short list; the cap only leaves room for some thinking, never a 20k runaway.
+      maxTokens: Math.min(8000, Math.max(4000, maxOutputTokens ?? 0)),
+      timeoutMs: 180000,
+      reasoningEffort: 'low',
       messages: [
         {
           role: 'system',
-          content: `Condense this story summary from ${current} to at most ${Math.round(words * 0.95)} words. Condense the oldest events hardest and keep recent ones detailed. Keep every name, open thread, promise, secret and anything still affecting the story; drop scenery, repetition and resolved minor details. Output ONLY the condensed summary.`,
+          content: `You edit the "Story So Far" record of an interactive story. Every sentence is numbered, with its word count. The record is ${total} words and must lose at least ${need} words, so choose which sentences to delete; the app deletes them, you do not rewrite anything.
+Delete the least important sentences first: scenery and mood, exact quotes, small talk, repeated information, resolved minor details, and anything already covered by a later sentence or the open-threads list. Keep deaths, who someone is when first met, promises, secrets, debts, injuries, items that still matter, decisions, and anything still affecting the story. S1 opens the story (who, where) and is never deleted. Don't delete a sentence the next kept sentence depends on: if a sentence starts with he, she, they, him or "this", the sentence it refers back to stays. Prefer cutting from older, already-settled events over the newest scene. Pick sentences whose word counts add up to at least ${need}.
+
+Reply with JSON only: {"delete": [sentence numbers]}`,
         },
-        { role: 'user', content: best },
+        { role: 'user', content: numbered },
       ],
     });
-    const text = condensed.trim();
-    if (lastFinishReason === 'length' || !text || countWords(text) >= current) break;
-    best = text;
+    if (finishReason === 'length') return null;
+    const parsed = parseModelJson<{ delete?: unknown }>(text);
+    if (!Array.isArray(parsed.delete)) return null;
+    const ids = parsed.delete
+      .map((x) => (typeof x === 'string' ? Number(x.replace(/^S/i, '')) : x))
+      // S1 opens the story: never cut, whatever the model says.
+      .filter((x): x is number => typeof x === 'number' && Number.isInteger(x) && x > 1);
+    if (!ids.length) return null;
+    return removeSentences(paragraphs, ids);
+  } catch {
+    return null;
   }
-  return best;
 }
 
 export interface CharacterStateUpdate {
@@ -590,6 +902,8 @@ export async function runCharacterStateUpdate(params: {
   people: Array<{ name: string; previous: string }>;
   previousProgress: string;
   recentTranscript: string;
+  /** The model's configured output cap; raises the floor so thinking models aren't cut off. */
+  maxOutputTokens?: number;
 }): Promise<CharacterStateUpdate> {
   const peopleBlock = params.people.length
     ? params.people.map((p) => `- ${p.name}: ${p.previous || '(no impression yet)'}`).join('\n')
@@ -600,7 +914,7 @@ export async function runCharacterStateUpdate(params: {
     model: params.model,
     temperature: 0.3,
     // Room for thinking models; the notes themselves are short.
-    maxTokens: 4000,
+    maxTokens: Math.max(4000, params.maxOutputTokens ?? 0),
     timeoutMs: 180000,
     messages: [
       {
@@ -629,6 +943,111 @@ Reply with JSON only: {"relations": {"Exact Name": "note"}, "progress": "text or
     }
   }
   return { relations, progress: typeof parsed.progress === 'string' ? parsed.progress.trim() : '' };
+}
+
+export interface MaintenanceScanResult {
+  memories: ExtractedMemoryDraft[];
+  relations: Record<string, string>;
+  progress: string;
+  summary: string;
+}
+
+/**
+ * One utility call for everything the per-turn maintenance does: extract plot memories,
+ * update how each person sees the user and the user's progress, and roll the story summary
+ * forward. Each section is coerced independently, so one broken or missing section costs
+ * only itself.
+ */
+export async function runMaintenanceScan(params: {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  userName: string;
+  worldName: string;
+  people: Array<{ name: string; previous: string }>;
+  existingMemories: string;
+  previousProgress: string;
+  previousSummary: string;
+  recentTranscript: string;
+  /** Longest the summary may grow, in words. */
+  summaryMaxWords?: number;
+  /** The model's configured output cap; raises the floor so thinking models aren't cut off. */
+  maxOutputTokens?: number;
+}): Promise<MaintenanceScanResult> {
+  const words = Math.min(
+    SUMMARY_WORDS_MAX,
+    Math.max(SUMMARY_WORDS_MIN, params.summaryMaxWords || DEFAULT_SUMMARY_WORDS)
+  );
+  const peopleBlock = params.people.length
+    ? params.people.map((p) => `- ${p.name}: ${p.previous || '(no impression yet)'}`).join('\n')
+    : '(none)';
+  const raw = await completeText({
+    baseUrl: params.baseUrl,
+    apiKey: params.apiKey,
+    model: params.model,
+    temperature: 0.3,
+    maxTokens: Math.max(Math.ceil(words * 1.4) + 6000, params.maxOutputTokens ?? 0),
+    timeoutMs: 240000,
+    messages: [
+      {
+        role: 'system',
+        content: `You maintain the record of an interactive story. From the new events below, do four jobs and reply with JSON only, exactly this shape:
+{"memories": [{"content": "concise factual memory", "keywords": ["kw1", "kw2", "kw3"]}], "relations": {"Exact Name": "note"}, "progress": "text", "summary": "text"}
+
+1. memories: 1-3 durable story memories (plot facts, relationship shifts, secrets revealed, inventory or location changes) that are NOT already recorded. Each with 3-5 lowercase DISTINCTIVE trigger keywords: proper names, unique items or places, 1-2 words each that will literally appear in later story text. Never descriptive phrases, never common words, and avoid a keyword shared with another memory. [] when nothing significant changed.
+2. relations: how each listed person now sees ${params.userName} (trust or distrust, feelings, grudges, debts, promises, what they know) in at most 2 short sentences, merged with their previous impression. Only people whose view changed.
+3. progress: ${params.userName}'s standing, achievements, possessions and current goals in "${params.worldName}" in at most 4 short sentences; "" when nothing changed.
+4. summary: the updated "Story So Far" record, at most ${words} words. Keep everything that still matters in the order it happened, add the new events, condense the oldest events first when it would grow past that, and never drop an open thread.`,
+      },
+      {
+        role: 'user',
+        content: `Existing memories:
+${params.existingMemories || '(none)'}
+
+People and their previous impressions of ${params.userName}:
+${peopleBlock}
+
+Previous progress of ${params.userName}:
+${params.previousProgress || '(none yet)'}
+
+Previous "Story So Far" (${countWords(params.previousSummary)} words; the updated one must stay within ${words} words, so condense older parts as you add):
+${params.previousSummary || '(none yet)'}
+
+New events:
+${params.recentTranscript}`,
+      },
+    ],
+  });
+  const result = coerceMaintenanceScan(parseModelJson<Record<string, unknown>>(raw));
+  if (result.summary) result.summary = await enforceSummaryLength(result.summary, words, params, params.maxOutputTokens);
+  return result;
+}
+
+export function coerceMaintenanceScan(parsed: Record<string, unknown>): MaintenanceScanResult {
+  const memories: ExtractedMemoryDraft[] = (Array.isArray(parsed.memories) ? parsed.memories : [])
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      content: typeof item.content === 'string' ? item.content.trim() : '',
+      keywords: Array.isArray(item.keywords)
+        ? item.keywords
+            .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+            .map((k) => k.trim().toLowerCase())
+            .slice(0, 6)
+        : [],
+    }))
+    .filter((m) => m.content.length > 0 && m.keywords.length > 0);
+  const relations: Record<string, string> = {};
+  if (parsed.relations && typeof parsed.relations === 'object') {
+    for (const [name, note] of Object.entries(parsed.relations as Record<string, unknown>)) {
+      if (typeof note === 'string' && note.trim()) relations[name] = note.trim();
+    }
+  }
+  return {
+    memories,
+    relations,
+    progress: typeof parsed.progress === 'string' ? parsed.progress.trim() : '',
+    summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
+  };
 }
 
 export interface WizardCardDraft {

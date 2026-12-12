@@ -15,11 +15,12 @@ import {
   UserSearch,
   X,
 } from 'lucide-react';
-import type { ChatMessage, MessageStyle, StoryCard, UserPersona } from '../../types';
+import type { ChatMessage, MessageStyle, StoryCard, StoryTime, UserPersona } from '../../types';
 import { isOwnSender, parseTextThread } from '../../utils/textThread';
 import type { ProseTone } from '../ui/ProseRenderer';
 import { splitSpeakerSegments, stripStructuredTagsForDisplay } from '../../services/llm/logic';
 import { AvatarImage } from '../ui/AvatarImage';
+import { ImageLightbox } from '../ui/ImageLightbox';
 import { ProseRenderer } from '../ui/ProseRenderer';
 import { MessageMenu } from './MessageMenu';
 import { TokenBreakdownDialog } from './TokenBreakdownDialog';
@@ -30,6 +31,9 @@ export interface SpeakerPortrait {
   fallback_avatar_url?: string;
 }
 import { SceneImageCard } from './SceneImageCard';
+
+/** One portrait size for every speaker in a prose message: world, character, NPC and persona alike. */
+const MESSAGE_PORTRAIT_SIZE = 'h-20 w-20';
 
 interface MessageItemProps {
   message: ChatMessage;
@@ -53,6 +57,10 @@ interface MessageItemProps {
   onRegenerate: (message: ChatMessage, reason?: string) => void;
   /** Your own messages: write a new reply to this message (older replies stay as branches). */
   onResend?: (message: ChatMessage) => void;
+  /** The reply's in-story time (carry-forward resolved by the caller); shown while tracking is on. */
+  storyTime?: StoryTime;
+  /** Whether the chat tracks in-story time in headers (default on). */
+  storyTimeEnabled?: boolean;
   onFork: (messageId: string) => void;
   onDelete: (message: ChatMessage) => void;
   onVisualize: (message: ChatMessage, customPrompt?: string) => void;
@@ -78,6 +86,8 @@ export function MessageItem({
   onEdit,
   onRegenerate,
   onResend,
+  storyTime,
+  storyTimeEnabled = true,
   onFork,
   onDelete,
   onVisualize,
@@ -87,6 +97,7 @@ export function MessageItem({
 }: MessageItemProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(message.content);
+  const [lightbox, setLightbox] = useState<SpeakerPortrait | null>(null);
   const [regenOpen, setRegenOpen] = useState(false);
   const [regenReason, setRegenReason] = useState('');
   const [tokensOpen, setTokensOpen] = useState(false);
@@ -97,7 +108,6 @@ export function MessageItem({
 
   const isUser = message.role === 'user';
   const isWorld = speakerMode;
-  const isCharacterReply = !isUser && !isWorld;
   const speakerName = isUser ? persona.name : headerName ?? card.name;
   const displayContent = isUser ? message.content : stripStructuredTagsForDisplay(message.content);
   const segments = !isUser && isWorld ? splitSpeakerSegments(displayContent) : [];
@@ -166,8 +176,9 @@ export function MessageItem({
                       blobId={who.avatar_blob_id}
                       fallbackUrl={who.fallback_avatar_url}
                       name={who.name}
-                      sizeClass="h-6 w-6"
+                      sizeClass="h-8 w-8"
                       roundedClass="rounded-full"
+                      onOpen={() => setLightbox(who)}
                     />
                     <span className={`text-[11px] font-semibold ${own ? 'text-[#7FC8A9]' : 'text-[#8FB59A]'}`}>{who.name}</span>
                   </span>
@@ -227,22 +238,22 @@ export function MessageItem({
             }`
       }
     >
-      <div className={isTexting ? (siblingCount > 1 ? 'mb-1 flex justify-end' : 'hidden') : 'mb-3 flex items-center justify-between gap-3'}>
+      <div className={isTexting ? (siblingCount > 1 ? 'mb-1 flex justify-end' : 'hidden') : `mb-3 flex items-center gap-3 ${isUser ? 'justify-end' : 'justify-between'}`}>
         {!isTexting && (
-        <div className="flex min-w-0 items-center gap-3">
+        <div className={`flex min-w-0 items-center gap-3 ${isUser ? 'flex-row-reverse' : 'flex-1'}`}>
           <AvatarImage
             blobId={avatarBlobId}
             fallbackUrl={avatarFallback}
             name={speakerName}
-            sizeClass={isCharacterReply ? 'h-14 w-14' : 'h-8 w-8'}
-            roundedClass={isCharacterReply ? 'rounded-xl' : 'rounded-lg'}
+            sizeClass={MESSAGE_PORTRAIT_SIZE}
+            roundedClass="rounded-xl"
+            onOpen={() => setLightbox({ name: speakerName, avatar_blob_id: avatarBlobId ?? undefined, fallback_avatar_url: avatarFallback ?? undefined })}
           />
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+          <div className={`min-w-0 ${isUser ? 'flex-1' : ''}`}>
+            {/* Your own messages mirror the reply header: name beside the portrait, time outside it. */}
+            <div className={`flex flex-wrap items-center gap-x-2 gap-y-0.5 ${isUser ? 'flex-row-reverse' : ''}`}>
               <span
-                className={`font-display font-semibold text-[#F2EFE8] ${
-                  isCharacterReply ? 'text-base' : 'text-sm'
-                }`}
+                className="font-display text-base font-semibold text-[#F2EFE8]"
               >
                 {speakerName}
               </span>
@@ -255,10 +266,7 @@ export function MessageItem({
                 ·
               </span>
               <span className="font-mono text-[11px] text-[#706D64] tabular-nums">
-                {new Date(message.created_at).toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
+                {storyTimeEnabled && storyTime ? storyTime.label : timeLabel}
               </span>
               {message.model_used && (
                 <>
@@ -374,9 +382,17 @@ export function MessageItem({
                     blobId={portrait?.avatar_blob_id}
                     fallbackUrl={portrait?.fallback_avatar_url}
                     name={portrait?.name ?? seg.speaker!}
-                    sizeClass="h-10 w-10"
+                    sizeClass={MESSAGE_PORTRAIT_SIZE}
+                    roundedClass="rounded-xl"
+                    onOpen={() =>
+                      setLightbox({
+                        name: portrait?.name ?? seg.speaker!,
+                        avatar_blob_id: portrait?.avatar_blob_id,
+                        fallback_avatar_url: portrait?.fallback_avatar_url,
+                      })
+                    }
                   />
-                  <span className="font-display text-sm font-semibold text-[#F2EFE8]">
+                  <span className="font-display text-base font-semibold text-[#F2EFE8]">
                     {portrait?.name ?? seg.speaker}
                   </span>
                 </header>
@@ -534,6 +550,7 @@ export function MessageItem({
         </form>
       )}
       {tokensOpen && <TokenBreakdownDialog message={message} onClose={() => setTokensOpen(false)} />}
+      {lightbox && <ImageLightbox image={lightbox} onClose={() => setLightbox(null)} />}
     </article>
   );
 }

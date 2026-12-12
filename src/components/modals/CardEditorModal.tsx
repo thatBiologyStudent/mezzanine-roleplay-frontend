@@ -38,13 +38,14 @@ import type {
   LorebookEntry,
   MessageStyle,
   StoryCard,
+  StoryTime,
   WorldLocation,
   WorldNpc,
 } from '../../types';
 import { AvatarImage } from '../ui/AvatarImage';
 import { FileDropTarget } from '../ui/FileDropTarget';
 import { KeywordsInput } from '../ui/KeywordsInput';
-import { locationKeywords, npcKeywords } from '../../services/llm/logic';
+import { locationKeywords, npcKeywords, DEFAULT_STORY_TIME, MONTH_NAMES, WEEKDAY_NAMES } from '../../services/llm/logic';
 import { useToast } from '../ui/ToastProvider';
 import { findPromptConflicts, removeConflicts, type PromptConflict } from '../../services/llm/promptConflicts';
 import { PromptConflictReview } from './PromptConflictReview';
@@ -977,6 +978,81 @@ export function CardEditorModal({
             <p className="text-[11px] text-[#706D64]">
               How replies look in the chat. Text messages read <code>**Name 14:24**</code> headers and{' '}
               <code>&gt; </code> lines as bubbles; pair it with custom prompts that ask for that format.
+            </p>
+          </section>
+
+          <section className="space-y-2 border-t border-[#23232B] pt-4">
+            <label className="flex items-start gap-2.5">
+              <input
+                type="checkbox"
+                checked={Boolean(draft.story_start)}
+                onChange={(e) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    story_start: e.target.checked ? (prev.story_start ?? { ...DEFAULT_STORY_TIME }) : undefined,
+                  }))
+                }
+                className="mt-0.5 h-4 w-4 accent-[#D99B3E]"
+              />
+              <span className="text-xs font-semibold text-[#ECEAE4]">Story start time</span>
+            </label>
+            {draft.story_start && (
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <label className="block">
+                  <span className="block text-[10px] text-[#706D64]">Month</span>
+                  <select
+                    value={MONTH_NAMES.includes(draft.story_start.month) ? draft.story_start.month : MONTH_NAMES[0]}
+                    onChange={(e) => setDraft((prev) => ({ ...prev, story_start: prev.story_start ? { ...prev.story_start, month: e.target.value } : undefined }))}
+                    className="mt-0.5 w-full rounded-md border border-[#282832] bg-[#0E0E12] px-2 py-1.5 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                  >
+                    {MONTH_NAMES.map((m) => (
+                      <option key={m} value={m}>{m}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="block text-[10px] text-[#706D64]">Day</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={draft.story_start.day}
+                    onChange={(e) => setDraft((prev) => ({ ...prev, story_start: prev.story_start ? { ...prev.story_start, day: Math.max(1, Number(e.target.value) || 1) } : undefined }))}
+                    className="mt-0.5 w-full rounded-md border border-[#282832] bg-[#0E0E12] px-2 py-1.5 font-mono text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                  />
+                </label>
+                <label className="block">
+                  <span className="block text-[10px] text-[#706D64]">Weekday</span>
+                  <select
+                    value={WEEKDAY_NAMES.includes(draft.story_start.weekday) ? draft.story_start.weekday : WEEKDAY_NAMES[0]}
+                    onChange={(e) => setDraft((prev) => ({ ...prev, story_start: prev.story_start ? { ...prev.story_start, weekday: e.target.value } : undefined }))}
+                    className="mt-0.5 w-full rounded-md border border-[#282832] bg-[#0E0E12] px-2 py-1.5 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                  >
+                    {WEEKDAY_NAMES.map((w) => (
+                      <option key={w} value={w}>{w}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="block">
+                  <span className="block text-[10px] text-[#706D64]">Time (24h)</span>
+                  <input
+                    type="time"
+                    value={draft.story_start.time}
+                    onChange={(e) =>
+                      setDraft((prev) => {
+                        if (!prev.story_start || !e.target.value) return prev;
+                        const st: StoryTime = { ...prev.story_start, time: e.target.value };
+                        return { ...prev, story_start: { ...st, label: `${st.month} - Day ${st.day} - ${st.weekday} - ${st.time}` } };
+                      })
+                    }
+                    className="mt-0.5 w-full rounded-md border border-[#282832] bg-[#0E0E12] px-2 py-1.5 font-mono text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                  />
+                </label>
+              </div>
+            )}
+            <p className="text-[11px] text-[#706D64]">
+              Where the story clock starts for new chats on this card. Unset ={' '}
+              {DEFAULT_STORY_TIME.label}. The AI advances it each reply and the chat headers show it.
             </p>
           </section>
 

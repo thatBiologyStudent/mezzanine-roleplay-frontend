@@ -454,6 +454,25 @@ export function ModelLibraryPanel({ draft, setDraft }: ModelLibraryPanelProps) {
                       </select>
                     </label>
                   )}
+                  <label
+                    className="flex items-center gap-1 text-[10px] text-[#706D64]"
+                    title="This model rejects sampling controls (temperature, top_p, penalties): send none of them and skip the sampling profile for it."
+                  >
+                    <input
+                      type="checkbox"
+                      checked={m.omit_sampling_params === true}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          saved_text_models: prev.saved_text_models.map((x) =>
+                            x.id === m.id ? { ...x, omit_sampling_params: e.target.checked } : x
+                          ),
+                        }))
+                      }
+                      className="h-3 w-3 accent-[#D99B3E]"
+                    />
+                    No sampling
+                  </label>
                   <button
                     type="button"
                     onClick={() =>
