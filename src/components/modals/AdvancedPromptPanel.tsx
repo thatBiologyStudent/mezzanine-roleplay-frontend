@@ -1,6 +1,12 @@
 import { useState } from 'react';
 import { ArrowDown, ArrowUp, Lock, RotateCcw } from 'lucide-react';
-import { getEnterToSend, setEnterToSend } from '../../utils/device';
+import {
+  canToggleFullscreen,
+  getAndroidFullscreen,
+  getEnterToSend,
+  setAndroidFullscreen,
+  setEnterToSend,
+} from '../../utils/device';
 import { DEFAULT_ADVANCED_SETTINGS, PROMPT_BLOCK_META } from '../../services/llm/promptDefaults';
 import type { AdvancedPromptSettings, AppSettings, FinalInstructionsPlacement } from '../../types';
 import { useEmbedderState } from '../../services/memory/recall';
@@ -114,6 +120,7 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
         </label>
 
         <EnterToSendToggle />
+        {canToggleFullscreen() && <FullscreenToggle />}
         {toggle(
           'Combine background scans',
           'One request for the automatic scans (memories, how people see you, your progress, story summary) instead of two or three. Turn off if your memory model struggles with the combined output.',
@@ -501,6 +508,30 @@ function EnterToSendToggle() {
         checked={on}
         onChange={(e) => {
           setEnterToSend(e.target.checked);
+          setOn(e.target.checked);
+        }}
+        className="mt-0.5 h-4 w-4 shrink-0 accent-[#D99B3E]"
+      />
+    </label>
+  );
+}
+
+function FullscreenToggle() {
+  const [on, setOn] = useState(getAndroidFullscreen);
+  return (
+    <label className="flex cursor-pointer items-start justify-between gap-3 rounded-lg border border-[#24242E] bg-[#15151B] p-3.5">
+      <span>
+        <span className="block text-xs font-semibold text-[#ECEAE4]">Fullscreen</span>
+        <span className="mt-0.5 block text-[11px] leading-relaxed text-[#9C988D]">
+          Hides the status and navigation bars. Swipe in from the top or bottom edge to show them for a moment. This
+          device only; on by default.
+        </span>
+      </span>
+      <input
+        type="checkbox"
+        checked={on}
+        onChange={(e) => {
+          setAndroidFullscreen(e.target.checked);
           setOn(e.target.checked);
         }}
         className="mt-0.5 h-4 w-4 shrink-0 accent-[#D99B3E]"
