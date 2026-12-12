@@ -39,6 +39,8 @@ class MainActivity : TauriActivity() {
   private fun applyFullscreen() {
     val controller = WindowCompat.getInsetsController(window, window.decorView)
     if (fullscreenEnabled()) {
+      // Both bars. Android then spends the first edge swipe on showing them, so the back gesture takes two
+      // swipes; the app's own buttons cover going back, so that's fine.
       controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
       controller.hide(WindowInsetsCompat.Type.systemBars())
     } else {

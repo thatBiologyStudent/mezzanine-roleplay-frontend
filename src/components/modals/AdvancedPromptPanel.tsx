@@ -523,8 +523,8 @@ function FullscreenToggle() {
       <span>
         <span className="block text-xs font-semibold text-[#ECEAE4]">Fullscreen</span>
         <span className="mt-0.5 block text-[11px] leading-relaxed text-[#9C988D]">
-          Hides the status and navigation bars. Swipe in from the top or bottom edge to show them for a moment. This
-          device only; on by default.
+          Hides the status and navigation bars. Swipe in from an edge to show them for a moment (the back gesture
+          then takes a second swipe). This device only; on by default.
         </span>
       </span>
       <input
