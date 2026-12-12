@@ -23,6 +23,8 @@ import { buildPortraitPrompt, extractSceneImagePrompt, generateImageWithProfile 
 import {
   completeText,
   runCharacterStateUpdate,
+  runKeywordFixScan,
+  runMaintenanceScan,
   runMemoryExtraction,
   runRollingSummary,
   streamChatCompletion,
@@ -32,6 +34,7 @@ import { enforceBannedPhrases, findBannedHits, parseBannedList } from './service
 import {
   assemblePromptMessages,
   buildForkedChatMessages,
+  compareStoryTime,
   exportChatToMarkdown,
   flattenSpeakerMarkers,
   getActiveBranchMessages,
@@ -56,6 +59,9 @@ import {
   cardRelationKey,
   npcMentioned,
   unwrapAsteriskNarration,
+  STORY_TIME_ENFORCE_NOTE,
+  DEFAULT_STORY_TIME,
+  storyTimeJumpTooLarge,
 } from './services/llm/logic';
 import { conflictFields, findPromptConflicts, removeConflicts, type PromptConflict } from './services/llm/promptConflicts';
 import { PromptConflictReview } from './components/modals/PromptConflictReview';
@@ -85,10 +91,22 @@ import type {
   LorebookEntry,
   MemoryEntry,
   StoryCard,
+  StoryTime,
   UserPersona,
   WorldLocation,
   WorldNpc,
 } from './types';
+
+/** Thrown when a reply's <story_time/> is missing or moves the story clock backwards. */
+class StoryTimeRejectedError extends Error {
+  constructor(
+    readonly fallback: StoryTime | null,
+    /** The reply's cleaned text, kept so the retry can persist it if the tag stays missing. */
+    readonly cleanContent: string
+  ) {
+    super('The <story_time/> tag was missing, unreadable, moved the clock backwards, or jumped implausibly far ahead.');
+  }
+}
 
 function StudioShell() {
   const { notify, confirm } = useToast();
@@ -122,6 +140,7 @@ function StudioShell() {
   const [streamingMessageId, setStreamingMessageId] = useState<string | null>(null);
   const [visualizingMessageId, setVisualizingMessageId] = useState<string | null>(null);
   const [isExtractingMemory, setIsExtractingMemory] = useState(false);
+  const [isFixingKeywords, setIsFixingKeywords] = useState(false);
   const [isUpdatingSummary, setIsUpdatingSummary] = useState(false);
   const [generatingNpcId, setGeneratingNpcId] = useState<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -184,7 +203,10 @@ function StudioShell() {
     if (!dbReady || cards.length === 0 || pendingChatId) return;
 
     if (!activeCardId || !cards.some((c) => c.id === activeCardId)) {
-      const firstCard = cards[0];
+      // Default to the card owning the most recent conversation (chats are newest-first),
+      // not merely the most recently edited card.
+      const newestChat = chats[0];
+      const firstCard = (newestChat && cards.find((c) => c.id === newestChat.card_id)) || cards[0];
       setActiveCardId(firstCard.id);
       const firstChat = chats.find((ch) => ch.card_id === firstCard.id);
       setActiveChatId(firstChat?.id ?? null);
@@ -357,6 +379,8 @@ function StudioShell() {
         rolling_summary: '',
         auto_visualize_every: 0,
         spicy_override: 'inherit',
+        // The story clock starts where the card says, else at the default start.
+        current_story_time: card.story_start ?? DEFAULT_STORY_TIME,
         chat_npcs: [],
         chat_locations: [],
         // Worlds start with only the people the greeting brings on stage.
@@ -916,6 +940,7 @@ function StudioShell() {
           model: utility.model,
           recentTranscript,
           existingMemoriesSummary: existingMems.map((m) => `- ${m.content}`).join('\n'),
+          maxOutputTokens: utility.maxOutputTokens,
         });
 
         const now = Date.now();
@@ -997,6 +1022,7 @@ function StudioShell() {
           previousSummary: freshChat.rolling_summary,
           recentTranscript,
           maxWords: freshChat.summary_max_words,
+          maxOutputTokens: utility.maxOutputTokens,
         });
 
         await db.chats.update(chat.id, {
@@ -1076,6 +1102,7 @@ function StudioShell() {
           baseUrl: utility.baseUrl,
           apiKey: utility.apiKey,
           model: utility.model,
+          maxOutputTokens: utility.maxOutputTokens,
           userName: persona.name,
           worldName: scene.name,
           people: people.map((p) => ({ name: p.name, previous: relations[p.key]?.note ?? '' })),
@@ -1212,6 +1239,133 @@ function StudioShell() {
     [notify, settings]
   );
 
+  /**
+   * Consolidated maintenance: one utility call covering memory extraction, relations and
+   * the rolling summary (Settings → Advanced toggle falls back to the separate runners).
+   */
+  const maintenanceRunningRef = useRef<Set<string>>(new Set());
+  const runConsolidatedMaintenance = useCallback(
+    async (
+      chat: ChatSession,
+      branch: ChatMessage[],
+      card: StoryCard,
+      spicyFlag: boolean,
+      memDue: boolean,
+      sumDue: boolean
+    ) => {
+      const { utility, ok } = utilityReady(spicyFlag, chat);
+      if (!ok) return;
+      if (maintenanceRunningRef.current.has(chat.id)) return;
+      maintenanceRunningRef.current.add(chat.id);
+      try {
+        const freshChat = (await db.chats.get(chat.id)) ?? chat;
+        const { scene, all: castCards } = resolveChatCast(card, freshChat);
+        const persona =
+          personas.find((p) => p.id === freshChat.persona_id) ?? activePersona;
+        const windowSize = Math.max(
+          memDue ? freshChat.memory_interval : 0,
+          sumDue ? freshChat.summary_interval : 0,
+          8
+        );
+        const window = branch.slice(-windowSize);
+        const windowText = window.map((m) => m.content).join('\n');
+        const recentTranscript = window
+          .map((m) => `${speakerLabel(m, scene, freshChat)}: ${flattenSpeakerMarkers(m.content)}`)
+          .join('\n\n');
+        const existingMems = await db.memories.where('chat_id').equals(chat.id).toArray();
+        const progressScene = (await db.cards.get(scene.id)) ?? scene;
+        const relations = freshChat.npc_relations ?? {};
+        // Characters of the chat always count; world NPCs only when they are around.
+        const people: Array<{ key: string; name: string }> = castCards
+          .filter((c) => c.type === 'character')
+          .map((c) => ({ key: cardRelationKey(c.id), name: c.name }));
+        if (scene.type === 'world') {
+          const freshScene = (await db.cards.get(scene.id)) ?? scene;
+          for (const r of getChatRoster(freshScene, freshChat)) {
+            if (r.active || npcMentioned(r.npc.name, windowText)) {
+              people.push({ key: r.npc.id, name: r.npc.name });
+            }
+          }
+        }
+        const result = await runMaintenanceScan({
+          baseUrl: utility.baseUrl,
+          apiKey: utility.apiKey,
+          model: utility.model,
+          maxOutputTokens: utility.maxOutputTokens,
+          userName: persona.name,
+          worldName: scene.name,
+          people: people.map((p) => ({ name: p.name, previous: relations[p.key]?.note ?? '' })),
+          existingMemories: existingMems.map((m) => `- ${m.content}`).join('\n'),
+          previousProgress: progressScene.persona_progress?.[persona.id] ?? '',
+          previousSummary: freshChat.rolling_summary,
+          recentTranscript,
+          summaryMaxWords: freshChat.summary_max_words,
+        });
+        const now = Date.now();
+        if (result.memories.length > 0) {
+          await db.memories.bulkPut(
+            result.memories.map((d) => ({
+              id: `mem-${crypto.randomUUID().slice(0, 10)}`,
+              chat_id: chat.id,
+              content: d.content,
+              keywords: d.keywords,
+              pinned: false,
+              source: 'auto' as const,
+              created_at: now,
+              updated_at: now,
+            }))
+          );
+        }
+        const patch: Partial<ChatSession> = {};
+        if (Object.keys(result.relations).length > 0) {
+          patch.npc_relations = { ...relations };
+          for (const [name, note] of Object.entries(result.relations)) {
+            const person =
+              people.find((p) => p.name.toLowerCase() === name.trim().toLowerCase()) ??
+              people.find((p) => npcMentioned(p.name, name));
+            if (person) patch.npc_relations[person.key] = { note, updated_at: now };
+          }
+        }
+        if (memDue) patch.last_memory_msg_count = branch.length;
+        if (sumDue) {
+          patch.last_summary_msg_count = branch.length;
+          patch.rolling_summary = result.summary || freshChat.rolling_summary;
+        }
+        await db.chats.update(chat.id, patch);
+        if (result.progress) {
+          await db.cards.update(scene.id, {
+            persona_progress: {
+              ...(progressScene.persona_progress ?? {}),
+              [persona.id]: result.progress,
+            },
+          });
+        }
+        if (result.memories.length > 0) {
+          notify({
+            type: 'success',
+            title: `Auto-scan saved ${result.memories.length} new ${
+              result.memories.length === 1 ? 'memory' : 'memories'
+            }`,
+          });
+        }
+      } catch (err) {
+        // Mark the windows as scanned either way so a broken utility model doesn't retry every turn.
+        const patch: Partial<ChatSession> = {};
+        if (memDue) patch.last_memory_msg_count = branch.length;
+        if (sumDue) patch.last_summary_msg_count = branch.length;
+        await db.chats.update(chat.id, patch);
+        notify({
+          type: 'warning',
+          title: 'Automatic maintenance scan failed',
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        maintenanceRunningRef.current.delete(chat.id);
+      }
+    },
+    [activePersona, notify, personas, resolveChatCast, speakerLabel, utilityReady]
+  );
+
   /** Run the automatic memory scan / summary if their message intervals have elapsed. */
   const runAutoMaintenance = useCallback(
     (chat: ChatSession, branch: ChatMessage[], card: StoryCard, spicyFlag: boolean) => {
@@ -1219,15 +1373,28 @@ function StudioShell() {
       // A counter larger than the branch means the user switched branches; restart the count.
       const memBase = chat.last_memory_msg_count > len ? 0 : chat.last_memory_msg_count;
       const sumBase = chat.last_summary_msg_count > len ? 0 : chat.last_summary_msg_count;
-      if (chat.memory_interval > 0 && len - memBase >= chat.memory_interval) {
+      const memDue = chat.memory_interval > 0 && len - memBase >= chat.memory_interval;
+      const sumDue = chat.summary_interval > 0 && len - sumBase >= chat.summary_interval;
+      if (!memDue && !sumDue) return;
+      if (settings.advanced.consolidate_maintenance !== false) {
+        void runConsolidatedMaintenance(chat, branch, card, spicyFlag, memDue, sumDue);
+        return;
+      }
+      if (memDue) {
         void runMemoryExtractionForChat(chat, branch, card, spicyFlag, false);
         void runCharacterStateForChat(chat, branch, card, spicyFlag, false);
       }
-      if (chat.summary_interval > 0 && len - sumBase >= chat.summary_interval) {
+      if (sumDue) {
         void runRollingSummaryForChat(chat, branch, card, spicyFlag, false);
       }
     },
-    [runMemoryExtractionForChat, runRollingSummaryForChat, runCharacterStateForChat]
+    [
+      runMemoryExtractionForChat,
+      runRollingSummaryForChat,
+      runCharacterStateForChat,
+      runConsolidatedMaintenance,
+      settings.advanced.consolidate_maintenance,
+    ]
   );
 
   /** Move NPCs in or out of the scene after a world reply. Returns the updated chat. */
@@ -1364,15 +1531,25 @@ function StudioShell() {
     primaryCard: StoryCard,
     historyBranch: ChatMessage[],
     parentMessageId: string | null,
-    opts: { respondAs?: string; regenReason?: string; continueScene?: boolean; direction?: string } = {}
+    opts: {
+      respondAs?: string;
+      regenReason?: string;
+      continueScene?: boolean;
+      direction?: string;
+      /** Set on the one automatic retry after a rejected <story_time/>. */
+      isStoryTimeRetry?: boolean;
+      /** Retry in place: reuse this message id instead of creating a sibling. */
+      reuseMessageId?: string;
+    } = {}
   ) => {
     const { scene: card, group: groupCards, all: castCards } = resolveChatCast(primaryCard, chat);
     const spicyFlag = isEffectiveSpicyMode(settings, chat);
-    const { provider, sampling, spicyAppendix: appendix } = resolveActiveTextProvider(
+    const { provider, sampling, spicyAppendix: appendix, savedModel } = resolveActiveTextProvider(
       settings,
       spicyFlag,
       chat
     );
+    const omitSampling = savedModel?.omit_sampling_params === true;
 
     const isLocal =
       provider.base_url.includes('127.0.0.1') || provider.base_url.includes('localhost');
@@ -1387,7 +1564,7 @@ function StudioShell() {
     }
 
     const now = Date.now();
-    const assistantMsgId = `msg-${crypto.randomUUID().slice(0, 10)}`;
+    const assistantMsgId = opts.reuseMessageId ?? `msg-${crypto.randomUUID().slice(0, 10)}`;
     const assistantMsg: ChatMessage = {
       id: assistantMsgId,
       chat_id: chat.id,
@@ -1430,7 +1607,8 @@ function StudioShell() {
       allowSceneImages: settings.advanced.ai_scene_visualization,
       groupCards,
       respondAs: opts.respondAs,
-      regenReason: opts.regenReason,
+      // The story-time retry keeps the user's feedback out; the enforced tag note takes its slot.
+      regenReason: opts.isStoryTimeRetry ? STORY_TIME_ENFORCE_NOTE : opts.regenReason,
       continueScene: opts.continueScene,
       direction: opts.direction,
     });
@@ -1444,6 +1622,14 @@ function StudioShell() {
     let finalRaw = '';
     let reasoning = '';
     let usage: ChatMessage['usage'];
+    // The app's formatting rules apply (no card takeover): a reply wrapped in asterisks
+    // throughout is narration in the wrong style, not one long thought. Declared here so
+    // the story-time rejection path in the catch block can use it too.
+    const appFormatting =
+      !(card.custom_prompts && (card.type === 'world' || groupCards.length === 0)) &&
+      Boolean(settings.advanced.formatting_rules.trim()) &&
+      (card.message_style ?? 'prose') === 'prose';
+    const houseStyleFix = (text: string) => (appFormatting ? unwrapAsteriskNarration(text) : text);
     recordSentPrompt({
       messageId: assistantMsgId,
       model: provider.model,
@@ -1460,6 +1646,7 @@ function StudioShell() {
         model: provider.model,
         messages: assembled.messages,
         sampling,
+        omitSampling,
         signal: controller.signal,
         onToken: (_delta, fullText) => {
           finalRaw = fullText;
@@ -1482,14 +1669,7 @@ function StudioShell() {
         },
       });
 
-      // The app's formatting rules apply (no card takeover): a reply wrapped in asterisks
-      // throughout is narration in the wrong style, not one long thought.
-      const appFormatting =
-        !(card.custom_prompts && (card.type === 'world' || groupCards.length === 0)) &&
-        Boolean(settings.advanced.formatting_rules.trim()) &&
-        (card.message_style ?? 'prose') === 'prose';
-      const houseStyleFix = (text: string) => (appFormatting ? unwrapAsteriskNarration(text) : text);
-      const { cleanContent, spawnedNpcs, spawnedLocations, sceneImagePrompt, threadsOpened, threadsResolved, movedTo, malformedTags } =
+      const { cleanContent, spawnedNpcs, spawnedLocations, sceneImagePrompt, threadsOpened, threadsResolved, movedTo, malformedTags, storyTime } =
         parseStructuredTags(finalRaw);
       if (malformedTags.length > 0) {
         const what: Record<string, string> = {
@@ -1505,6 +1685,25 @@ function StudioShell() {
           title: 'A tag in this reply was malformed',
           description: `Couldn't read the ${malformedTags.map((t) => what[t] ?? t).join(', ')} tag, so it was skipped. Fix it with Edit, or regenerate.`,
         });
+      }
+      // In-story time: while tracking is on, the reply must carry a valid <story_time/>
+      // that does not move the story clock backwards. One automatic retry; after that the
+      // reply is kept with the last known story time carried forward.
+      const tracking = chat.story_time_enabled !== false;
+      const baseStoryTime = chat.current_story_time ?? null;
+      const storyTimeBad =
+        tracking &&
+        (!storyTime ||
+          (baseStoryTime != null &&
+            (compareStoryTime(storyTime, baseStoryTime) < 0 ||
+              // A jump of hours in one exchange is the model rushing the clock; reject it
+              // unless the reply itself skips time (sleep, travel, "days later"…).
+              storyTimeJumpTooLarge(baseStoryTime, storyTime, cleanContent))));
+      if (storyTimeBad) {
+        throw new StoryTimeRejectedError(
+          chat.current_story_time ?? null,
+          houseStyleFix(cleanContent)
+        );
       }
       const spawnedNames: string[] = [];
       const spawnedLocationNames: string[] = [];
@@ -1622,11 +1821,16 @@ function StudioShell() {
         content: houseStyleFix(cleanContent) || '(Empty response)',
         reasoning: reasoning.trim() || undefined,
         usage,
+        story_time: tracking ? (storyTime ?? undefined) : undefined,
         spawned_npc_names: spawnedNames.length > 0 ? spawnedNames : undefined,
         spawned_location_names: spawnedLocationNames.length > 0 ? spawnedLocationNames : undefined,
         updated_at: Date.now(),
       };
       await db.messages.put(finalizedMsg);
+      if (tracking && storyTime) {
+        await db.chats.update(chat.id, { current_story_time: storyTime });
+        freshChat = { ...freshChat, current_story_time: storyTime };
+      }
 
       // World Mode: catch characters and places the model introduced without a tag, in the background.
       if (card.type === 'world' && npcScanModel?.ok) {
@@ -1793,6 +1997,34 @@ function StudioShell() {
           await db.messages.delete(assistantMsgId);
         }
         notify({ type: 'info', title: 'Generation stopped' });
+      } else if (err instanceof StoryTimeRejectedError) {
+        if (!opts.isStoryTimeRetry) {
+          notify({
+            type: 'info',
+            title: 'Reply rejected: implausible story time',
+            description: 'The <story_time/> tag was missing, backwards, or jumped too far ahead. Regenerating once…',
+          });
+          // Awaited, so this turn's cleanup below runs after the retry, not while it streams.
+          return await streamAssistantTurn(chat, primaryCard, historyBranch, parentMessageId, {
+            ...opts,
+            isStoryTimeRetry: true,
+            reuseMessageId: assistantMsgId,
+          });
+        }
+        // Second failure: keep the reply, header carries the last known story time.
+        await db.messages.put({
+          ...assistantMsg,
+          content: houseStyleFix(err.cleanContent) || '(Empty response)',
+          reasoning: reasoning.trim() || undefined,
+          usage,
+          story_time: err.fallback ?? undefined,
+          updated_at: Date.now(),
+        });
+        notify({
+          type: 'warning',
+          title: 'Story time still missing',
+          description: 'Kept the reply; the header shows the last known in-story time.',
+        });
       } else {
         await db.messages.delete(assistantMsgId);
         notify({
@@ -1869,11 +2101,26 @@ function StudioShell() {
     });
   };
 
+  /** The story clock as of the end of `history` (last stamped message, else the card's start). */
+  const storyClockAt = (history: ChatMessage[]): StoryTime => {
+    let t: StoryTime | undefined;
+    for (const m of history) if (m.story_time) t = m.story_time;
+    return t ?? sceneCard?.story_start ?? DEFAULT_STORY_TIME;
+  };
+
+  /** A reply written from an earlier point in the story starts from that point's clock, not the later branch's. */
+  const rewindClockFor = async (chat: ChatSession, history: ChatMessage[]): Promise<ChatSession> => {
+    const at = storyClockAt(history);
+    await db.chats.update(chat.id, { current_story_time: at });
+    return { ...chat, current_story_time: at };
+  };
+
   const handleRegenerateMessage = async (message: ChatMessage, reason?: string) => {
     if (!activeCard || !activeChat || isStreaming) return;
     const msgIdx = branchMessages.findIndex((m) => m.id === message.id);
     const historyBefore = msgIdx > 0 ? branchMessages.slice(0, msgIdx) : [];
-    await streamAssistantTurn(activeChat, activeCard, historyBefore, message.parent_id, {
+    const chat = await rewindClockFor(activeChat, historyBefore);
+    await streamAssistantTurn(chat, activeCard, historyBefore, message.parent_id, {
       regenReason: reason,
       respondAs: message.respond_as,
       direction: message.director_note,
@@ -1888,7 +2135,7 @@ function StudioShell() {
     const msgIdx = branchMessages.findIndex((m) => m.id === message.id);
     if (msgIdx < 0) return;
     const history = [...branchMessages.slice(0, msgIdx), message];
-    const chat = (await db.chats.get(activeChat.id)) ?? activeChat;
+    const chat = await rewindClockFor((await db.chats.get(activeChat.id)) ?? activeChat, history);
     await streamAssistantTurn(chat, activeCard, history, message.id);
   };
 
@@ -1897,7 +2144,8 @@ function StudioShell() {
     if (!activeCard || !activeChat) return null;
     const { scene: card, group: groupCards, all: castCards } = resolveChatCast(activeCard, activeChat);
     const spicyFlag = isEffectiveSpicyMode(settings, activeChat);
-    const { provider, sampling, spicyAppendix } = resolveActiveTextProvider(settings, spicyFlag, activeChat);
+    const { provider, sampling, spicyAppendix, savedModel } = resolveActiveTextProvider(settings, spicyFlag, activeChat);
+    const omitSampling = savedModel?.omit_sampling_params === true;
     const isLocal = provider.base_url.includes('127.0.0.1') || provider.base_url.includes('localhost');
     if (!provider.api_key.trim() && !isLocal) {
       notify({
@@ -1923,7 +2171,7 @@ function StudioShell() {
       allowSceneImages: false,
       groupCards,
     });
-    return { provider, sampling, messages: assembled.messages };
+    return { provider, sampling, messages: assembled.messages, omitSampling };
   };
 
   /** Continue a reply that stopped early: the model writes on from where it ends, appended to it. */
@@ -1948,6 +2196,7 @@ function StudioShell() {
         model: prep.provider.model,
         messages: [...prep.messages, { role: 'system', content: CONTINUE_REPLY_INSTRUCTION }],
         sampling: prep.sampling,
+        omitSampling: prep.omitSampling,
         signal: controller.signal,
         onToken: (_delta, fullText) => {
           added = fullText;
@@ -2036,8 +2285,11 @@ function StudioShell() {
     // Swiping to another opening of a world chat that hasn't started: reset who is on stage.
     const notStarted = allChatMessages.every((m) => m.parent_id === null);
     const openingNpcs = sceneCard?.type === 'world' ? sceneCard.npcs : [];
+    // The clock follows the branch on screen.
+    const shownBranch = getActiveBranchMessages(allChatMessages, nextActiveChildren);
     await db.chats.update(activeChat.id, {
       active_children: nextActiveChildren,
+      current_story_time: storyClockAt(shownBranch),
       updated_at: Date.now(),
       ...(message.parent_id === null && notStarted && openingNpcs.length > 0
         ? { npc_scene_overrides: openingScenePresence(openingNpcs, target.content) }
@@ -2128,6 +2380,15 @@ function StudioShell() {
     }
 
     await db.messages.bulkDelete(Array.from(toDelete));
+
+    // The story clock follows the branch: deleting the latest reply rewinds it to the last
+    // remaining message's time, so the next reply advances from there instead of the deleted one.
+    const remaining = allChatMessages.filter((m) => !toDelete.has(m.id));
+    const freshBranch = getActiveBranchMessages(remaining, activeChat.active_children);
+    let rewound: StoryTime | undefined;
+    for (const m of freshBranch) if (m.story_time) rewound = m.story_time;
+    await db.chats.update(activeChat.id, { current_story_time: rewound ?? sceneCard?.story_start ?? DEFAULT_STORY_TIME });
+
     notify({ type: 'info', title: 'Message removed' });
   };
 
@@ -2316,6 +2577,60 @@ function StudioShell() {
     notify({ type: 'success', title: 'Memory saved' });
   };
 
+  // Re-extract distinctive trigger keywords for all memories of the active chat in one request.
+  const handleFixMemoryKeywords = useCallback(async () => {
+    if (!activeChat) return;
+    const { utility, ok } = utilityReady(effectiveSpicy, activeChat);
+    if (!ok) {
+      notify({
+        type: 'warning',
+        title: 'API key required to fix keywords',
+        description: 'Configure your Text or Utility provider key in Settings first.',
+      });
+      return;
+    }
+    const mems = await db.memories.where('chat_id').equals(activeChat.id).toArray();
+    if (mems.length === 0) {
+      notify({ type: 'info', title: 'No memories to fix', description: 'This chat has no memories yet.' });
+      return;
+    }
+    setIsFixingKeywords(true);
+    try {
+      const results = await runKeywordFixScan({
+        baseUrl: utility.baseUrl,
+        apiKey: utility.apiKey,
+        model: utility.model,
+        memories: mems.map((m) => ({ id: m.id, content: m.content })),
+        maxOutputTokens: utility.maxOutputTokens,
+      });
+      const byId = new Map(results.map((r) => [r.id, r.keywords]));
+      const now = Date.now();
+      let fixed = 0;
+      await db.transaction('rw', db.memories, async () => {
+        for (const m of mems) {
+          const kw = byId.get(m.id);
+          if (kw && kw.length > 0) {
+            fixed += 1;
+            await db.memories.update(m.id, { keywords: kw, updated_at: now });
+          }
+        }
+      });
+      notify({
+        type: 'success',
+        title: `Keywords refreshed for ${fixed} of ${mems.length} ${mems.length === 1 ? 'memory' : 'memories'}`,
+        description: 'Distinctive, non-shared trigger keywords re-extracted with the utility model.',
+      });
+    } catch (err) {
+      notify({
+        type: 'error',
+        title: 'Keyword fix failed',
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setIsFixingKeywords(false);
+    }
+  }, [activeChat, effectiveSpicy, notify, utilityReady]);
+
   const sidebarNode = (
     <LibrarySidebar
       cards={cards}
@@ -2353,6 +2668,7 @@ function StudioShell() {
       matchedLoreIds={assembledPreview.matchedLoreIds}
       effectiveSpicy={effectiveSpicy}
       isExtractingMemory={isExtractingMemory}
+      isFixingKeywords={isFixingKeywords}
       isUpdatingSummary={isUpdatingSummary}
       generatingNpcId={generatingNpcId}
       onEditCard={() =>
@@ -2396,6 +2712,7 @@ function StudioShell() {
         db.memories.update(id, { ...patch, updated_at: Date.now() })
       }
       onDeleteMemory={(id) => db.memories.delete(id)}
+      onFixMemoryKeywords={() => void handleFixMemoryKeywords()}
       onRunMemoryExtractionNow={() =>
         activeChat &&
         activeCard &&

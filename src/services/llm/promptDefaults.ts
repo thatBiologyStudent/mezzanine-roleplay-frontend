@@ -73,6 +73,7 @@ export const DEFAULT_ADVANCED_SETTINGS: AdvancedPromptSettings = {
   ai_scene_min_gap: 3,
   banned_phrases: '',
   banned_mode: 'fix',
+  consolidate_maintenance: true,
 };
 
 /** Merge stored advanced settings with defaults so new fields / blocks appear after upgrades. */

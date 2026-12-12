@@ -71,6 +71,8 @@ export interface StoryCard {
   custom_prompts?: boolean;
   /** How replies look in the chat (text thread, journal, …). Default: prose. */
   message_style?: MessageStyle;
+  /** Where the story's clock starts for new chats on this card; unset = January - Day 1 - Monday - 12:00. */
+  story_start?: StoryTime;
   /** The persona last used with this card; new chats start with it. */
   preferred_persona_id?: string;
   /** Per persona: how that persona's story in this card is going (injected into prompts). */
@@ -166,6 +168,17 @@ export interface SceneImageAttachment {
 
 export type MessageRole = 'user' | 'assistant' | 'system';
 
+/** In-story time of a reply, shown in its header while time tracking is on. */
+export interface StoryTime {
+  month: string;
+  day: number;
+  weekday: string;
+  /** Clock time in the story, "HH:MM" (24h). */
+  time: string;
+  /** Ready-to-show "Month - Day(n) - Weekday - Time" label. */
+  label: string;
+}
+
 export interface ChatMessage {
   id: string;
   chat_id: string;
@@ -194,6 +207,8 @@ export interface ChatMessage {
   respond_as?: string;
   /** Director mode: the one-turn direction this reply was written with (never shown as dialogue). */
   director_note?: string;
+  /** In-story time of this reply (<story_time/> tag; missing on old replies, carry the last known one forward). */
+  story_time?: StoryTime;
   /** Token counts the provider reported for the request that wrote this reply. */
   usage?: { prompt_tokens: number; completion_tokens: number; reasoning_tokens?: number; cached_tokens?: number };
 }
@@ -266,6 +281,12 @@ export interface ChatSession {
   show_backgrounds?: boolean;
   /** Generate a backdrop automatically when the scene enters a location without one. */
   auto_backgrounds?: boolean;
+  /** In-story time tracking in message headers (default on; off = show the real clock). */
+  story_time_enabled?: boolean;
+  /** The story's latest known time; the model advances it each reply via <story_time/>. */
+  current_story_time?: StoryTime;
+  /** How quickly the story moves through its plot: 1 = linger, 5 = brisk. Default 3. */
+  pacing?: number;
   created_at: number;
   updated_at: number;
 }
@@ -334,6 +355,8 @@ export interface SavedTextModel {
   reasoning_effort?: ReasoningEffort;
   /** From the provider's model list: false when it says the model takes no reasoning setting. */
   supports_reasoning?: boolean;
+  /** This model rejects sampling controls (top_p, temperature, penalties…): send none of them. */
+  omit_sampling_params?: boolean;
 }
 
 export type FinalInstructionsPlacement = 'system_end' | 'user_note' | 'system_prompt';
@@ -425,6 +448,8 @@ export interface AdvancedPromptSettings {
   banned_phrases: string;
   /** fix: rewrite offending sentences after each reply; mark: only flag them. */
   banned_mode: 'fix' | 'mark';
+  /** One combined request for the memory/relations/summary scans instead of separate ones. Required: an optional field would leak undefined into AdvancedPromptPanel's string-key union. */
+  consolidate_maintenance: boolean;
 }
 
 export interface SamplingParams {

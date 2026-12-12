@@ -1067,7 +1067,7 @@ export function SettingsModal({
                           blobId={persona.avatar_blob_id}
                           fallbackUrl={persona.fallback_avatar_url}
                           name={persona.name}
-                          sizeClass="h-12 w-12"
+                          sizeClass="h-14 w-14"
                         />
                       </FileDropTarget>
                       <div className="min-w-0 flex-1 space-y-2">

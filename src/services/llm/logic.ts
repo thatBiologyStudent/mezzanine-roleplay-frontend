@@ -12,6 +12,7 @@ import type {
   MemoryEntry,
   StoryCard,
   StoryThread,
+  StoryTime,
   UserPersona,
 } from '../../types';
 
@@ -257,11 +258,13 @@ export interface ParsedStructuredTags {
   threadsResolved: string[];
   /** A known location the scene moved to (<move_to name="..."/>). */
   movedTo: string | null;
+  /** The reply's in-story time (<story_time .../>); null when the tag is missing or unreadable. */
+  storyTime: StoryTime | null;
   /** Tags still too broken to read after repair (their names). */
   malformedTags: string[];
 }
 
-const STRUCTURED_TAG_NAMES = ['new_npc', 'new_location', 'scene_image', 'thread_open', 'thread_resolve', 'move_to'];
+const STRUCTURED_TAG_NAMES = ['new_npc', 'new_location', 'scene_image', 'thread_open', 'thread_resolve', 'move_to', 'story_time'];
 
 /**
  * Fix the usual ways a model mangles a tag before it is read: a `<` left at the end of the
@@ -341,6 +344,11 @@ export function parseStructuredTags(rawContent: string): ParsedStructuredTags {
   content = stripTag(content, 'move_to', (attrs) => {
     if (attrs.name) movedTo = attrs.name;
   });
+  let storyTime: StoryTime | null = null;
+  content = stripTag(content, 'story_time', (attrs) => {
+    // The first readable tag wins; a second one is ignored.
+    if (!storyTime) storyTime = parseStoryTimeTag(attrs);
+  });
 
   // A lone `<` left at a line end with nothing after it.
   content = content.replace(/[ \t]*<[ \t]*(?=\r?\n|$)/g, '');
@@ -354,6 +362,7 @@ export function parseStructuredTags(rawContent: string): ParsedStructuredTags {
     threadsOpened,
     threadsResolved,
     movedTo,
+    storyTime,
   };
 }
 
@@ -404,6 +413,134 @@ export const THREAD_FORGOTTEN_AFTER = 20;
 
 export const THREAD_INSTRUCTION =
   'Track open plot hooks. When the story opens a new goal, promise, mystery or unfinished business that should be followed up later, append on a new line at the very end:\n<thread_open title="Short title, max 8 words" />\nWhen one of the open threads listed under Open Story Threads is clearly completed or settled, append:\n<thread_resolve title="Its exact title" />\nUse these only for real plot hooks, rarely; most replies need neither.';
+
+// ---------- Story time ----------
+
+export const MONTH_NAMES = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+
+export const WEEKDAY_NAMES = [
+  'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday',
+];
+
+function canonicalName(list: string[], value: string): string {
+  const hit = list.find((n) => n.toLowerCase() === value.trim().toLowerCase());
+  return hit ?? value.trim();
+}
+
+function timeToMinutes(time: string): number {
+  const m = /^(\d{1,2}):(\d{2})$/.exec(time.trim());
+  if (!m) return -1;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  if (h > 23 || min > 59) return -1;
+  return h * 60 + min;
+}
+
+/** Build a StoryTime from <story_time/> attributes; null when any part is missing or malformed. */
+export function parseStoryTimeTag(attrs: Record<string, string>): StoryTime | null {
+  const month = (attrs.month ?? '').trim();
+  const day = Math.round(Number(attrs.day));
+  const weekday = (attrs.weekday ?? '').trim();
+  const time = (attrs.time ?? '').trim();
+  if (!month || !Number.isFinite(day) || day <= 0 || !weekday || timeToMinutes(time) < 0) return null;
+  return {
+    month: canonicalName(MONTH_NAMES, month),
+    day,
+    weekday: canonicalName(WEEKDAY_NAMES, weekday),
+    time,
+    label: `${canonicalName(MONTH_NAMES, month)} - Day ${day} - ${canonicalName(WEEKDAY_NAMES, weekday)} - ${time}`,
+  };
+}
+
+/**
+ * Order two in-story times: -1 when `a` is before `b`. Months and weekdays compare by the
+ * canonical name order; an unknown name sorts after all known ones, so it never reads as
+ * "before" a known time unless day or clock time says so.
+ */
+export function compareStoryTime(a: StoryTime, b: StoryTime): number {
+  const monthIndex = (m: string) => {
+    const i = MONTH_NAMES.findIndex((n) => n.toLowerCase() === m.trim().toLowerCase());
+    return i >= 0 ? i : MONTH_NAMES.length;
+  };
+  const byMonth = monthIndex(a.month) - monthIndex(b.month);
+  if (byMonth !== 0) return byMonth;
+  if (a.day !== b.day) return a.day - b.day;
+  return timeToMinutes(a.time) - timeToMinutes(b.time);
+}
+
+export const STORY_TIME_INSTRUCTION =
+  'Keep track of the story\'s own clock. At the very end of every reply, after every other tag, ' +
+  'append the current in-story date and time on a new line:\n' +
+  '<story_time month="Month name" day="Day of the month" weekday="Weekday name" time="HH:MM" />\n' +
+  'Advance the clock by MINUTES, not hours: one exchange of dialogue is a few minutes at most. ' +
+  'Jump forward (hours, a new day, a new month) ONLY when the scene clearly skips time — sleep, travel, ' +
+  '"the next morning", "days later". Never move the time backwards and never repeat an earlier one.';
+
+/** Where the clock starts when a card sets no start time: January - Day 1 - Monday - 12:00. */
+export const DEFAULT_STORY_TIME: StoryTime = {
+  month: 'January',
+  day: 1,
+  weekday: 'Monday',
+  time: '12:00',
+  label: 'January - Day 1 - Monday - 12:00',
+};
+
+/** A reply may not move the clock further than this in one turn, unless the text skips time. */
+export const STORY_TIME_MAX_JUMP_MINUTES = 6 * 60;
+
+/** Words that justify a large clock jump (sleep, travel, explicit time skip). */
+const TIME_SKIP_CUES = /\b(sleep|slept|sleeping|night|nightfall|dawn|morning|woke|woken|travel|travelled|traveled|journey|hours? later|days? later|weeks? later|next day)\b/i;
+
+/**
+ * Approximate minutes between two in-story times (months count as 30 days). For the jump cap only.
+ */
+export function storyTimeDiffMinutes(a: StoryTime, b: StoryTime): number {
+  const monthIndex = (m: string) => {
+    const i = MONTH_NAMES.findIndex((n) => n.toLowerCase() === m.trim().toLowerCase());
+    return i >= 0 ? i : MONTH_NAMES.length;
+  };
+  const dayOfYear = (t: StoryTime) => monthIndex(t.month) * 30 + t.day;
+  return (dayOfYear(b) - dayOfYear(a)) * 24 * 60 + (timeToMinutes(b.time) - timeToMinutes(a.time));
+}
+
+/** True when `next` jumps further from `prev` than one conversation turn reasonably takes. */
+export function storyTimeJumpTooLarge(prev: StoryTime, next: StoryTime, replyText: string): boolean {
+  if (compareStoryTime(next, prev) < 0) return true;
+  const jump = storyTimeDiffMinutes(prev, next);
+  return jump > STORY_TIME_MAX_JUMP_MINUTES && !TIME_SKIP_CUES.test(replyText);
+}
+
+/** The model must emit a valid, forward-moving <story_time/>: the reason a rejected reply is resent. */
+export const STORY_TIME_ENFORCE_NOTE =
+  'Your reply was rejected because its <story_time/> tag was missing, unreadable, moved the story\'s ' +
+  'clock backwards, or jumped more than a few hours ahead in a single exchange. Write the reply again, ' +
+  'unchanged in content, and end it with a valid ' +
+  '<story_time month="Month name" day="Day of the month" weekday="Weekday name" time="HH:MM" /> ' +
+  'tag that advances the clock by minutes from its last value (hours only when the scene skips time).';
+
+// ---------- Pacing ----------
+
+/** What each 1-5 pacing level tells the model (Story tab slider). */
+export const PACING_LEVELS = [
+  'Very slow: linger on the current moment and its atmosphere; let several replies pass before the plot moves at all.',
+  'Slow: small, quiet steps; favour character moments over plot progress.',
+  'Balanced: let the plot advance at a natural, unhurried pace.',
+  'Quick: move the story noticeably forward in this reply.',
+  'Brisk: push the plot ahead; do not linger, bring in the next development.',
+];
+
+/** Short names for the pacing slider ticks, same order as PACING_LEVELS. */
+export const PACING_NAMES = ['Very slow', 'Slow', 'Balanced', 'Quick', 'Brisk'];
+
+/** "Pacing (2/5): favour character moments …" from the chat's slider; empty when unset. */
+export function pacingInstruction(pacing: number | undefined): string {
+  if (pacing === undefined) return '';
+  const level = Math.min(5, Math.max(1, Math.round(pacing)));
+  return `Pacing (${level}/5): ${PACING_LEVELS[level - 1]}`;
+}
 
 /** "Write about 250-450 words" from the settings; empty when turned off. */
 export function responseLengthInstruction(
@@ -901,14 +1038,64 @@ export function matchMemories(
     .join('\n')
     .toLowerCase();
 
+  const corpusStems = new Set(tokenize(recentCorpus).map(stemWord));
+
   return memories.filter((mem) => {
     if (mem.pinned) return true;
     if (!mem.keywords || mem.keywords.length === 0) return false;
-    return mem.keywords.some((kw) => {
-      const normalized = kw.trim().toLowerCase();
-      return normalized.length > 0 && recentCorpus.includes(normalized);
-    });
+    return mem.keywords.some((kw) => keywordMatches(kw, corpusStems));
   });
+}
+
+/** Little words that carry no meaning on their own; a keyword phrase is matched on the rest. */
+const KEYWORD_FILLER = new Set(
+  (
+    'a an the and or but if then than so to of in on at by for from with without into onto over under ' +
+    'about after before during while when whenever where which who whom whose what that this these those ' +
+    'is are was were be been being am do does did done have has had having will would shall should can could may might must ' +
+    'i me my mine we us our you your he him his she her hers it its they them their there here ' +
+    'not no nor very just also too only even still again ever never always some any all each every ' +
+    'up down out off as such own same other another'
+  ).split(' ')
+);
+
+function tokenize(text: string): string[] {
+  return (
+    text
+      .toLowerCase()
+      .replace(/[’‘]/g, "'")
+      .match(/[\p{L}\p{N}]+(?:'[\p{L}]+)?/gu) ?? []
+  ).map((w) => w.replace(/'(s|re|ve|ll|d|m|t)$/, ''));
+}
+
+/** Crude English stem so "sleeps", "sleeping" and "slept"-free forms line up: refusing/refuses → refus. */
+function stemWord(word: string): string {
+  let w = word;
+  if (w.length > 4 && w.endsWith('ies')) return `${w.slice(0, -3)}y`;
+  for (const suffix of ['ing', 'ed', 'es', 'e', 's']) {
+    if (w.length - suffix.length >= 3 && w.endsWith(suffix)) {
+      w = w.slice(0, -suffix.length);
+      break;
+    }
+  }
+  // "stopped" → "stopp" → "stop"
+  if (w.length > 3 && w[w.length - 1] === w[w.length - 2] && !/[aeiou]/.test(w[w.length - 1])) w = w.slice(0, -1);
+  return w;
+}
+
+/**
+ * A keyword matches when every meaningful word in it appears somewhere in the scanned messages,
+ * in any common form. Single words still match on whole words only ("key" never matches "keyboard").
+ */
+export function keywordMatches(keyword: string, corpusStems: Set<string>): boolean {
+  const words = tokenize(keyword);
+  if (words.length === 0) return false;
+  const meaningful = words.filter((w) => !KEYWORD_FILLER.has(w));
+  // A keyword made only of filler ("he's") would match everything: ignore it.
+  if (meaningful.length === 0) return false;
+  const found = meaningful.filter((w) => corpusStems.has(stemWord(w))).length;
+  // Long phrases rarely come back word for word: one of three or more words may be missing.
+  return meaningful.length >= 3 ? found >= meaningful.length - 1 : found === meaningful.length;
 }
 
 export function matchLorebookEntries(
@@ -1205,6 +1392,13 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
           if (getChatLocations(card, chat).length > 0) rules.push(MOVE_TO_INSTRUCTION);
         }
         rules.push(THREAD_INSTRUCTION);
+        if (chat.story_time_enabled !== false) {
+          const now = chat.current_story_time;
+          rules.push(
+            STORY_TIME_INSTRUCTION +
+              (now ? `\nThe story currently stands at ${now.label}. Advance from there.` : '')
+          );
+        }
         if (allowSceneImages && adv.scene_image_instruction.trim()) {
           rules.push(macro(adv.scene_image_instruction.trim()));
         }
@@ -1269,6 +1463,7 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
     locationReminderText,
     formattingActive ? `${FORMATTING_REMINDER}\n${adv.formatting_rules.trim()}` : '',
     responseLengthInstruction(adv),
+    pacingInstruction(chat.pacing),
     bannedPromptSection(parseBannedList(adv.banned_phrases)),
   ].filter(Boolean);
   const postHistoryMsg: OpenAIMessage | null =

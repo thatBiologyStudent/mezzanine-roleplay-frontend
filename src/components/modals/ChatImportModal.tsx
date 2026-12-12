@@ -375,6 +375,7 @@ export function ChatImportModal({ cards, personas, settings, onClose, onImported
                 previousSummary: summary,
                 recentTranscript: chunks[i],
                 maxWords: summaryWords,
+                maxOutputTokens: utility.maxOutputTokens,
               })) || summary;
           } catch (err) {
             notify({

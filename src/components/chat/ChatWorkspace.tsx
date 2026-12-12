@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getEnterToSend } from '../../utils/device';
 import {
   Clapperboard,
@@ -22,9 +22,10 @@ import type {
   SavedImageModel,
   SavedTextModel,
   StoryCard,
+  StoryTime,
   UserPersona,
 } from '../../types';
-import { getChatRoster, getSiblingsForMessage } from '../../services/llm/logic';
+import { getChatRoster, getSiblingsForMessage, DEFAULT_STORY_TIME } from '../../services/llm/logic';
 import { AvatarImage } from '../ui/AvatarImage';
 import { useBlobUrl } from '../../hooks/useBlobUrl';
 import { MessageItem, type SpeakerPortrait } from './MessageItem';
@@ -137,6 +138,20 @@ export function ChatWorkspace({
   const [directorNote, setDirectorNote] = useState('');
   const backgroundUrl = useBlobUrl(backgroundBlobId);
   const isTexting = messageStyle === 'texting';
+  const storyTimeEnabled = chat?.story_time_enabled !== false;
+  // In-story time per message: each message shows the latest known <story_time>,
+  // carried forward over messages (greetings, yours) that carry no tag of their own.
+  const storyTimeByMessage = useMemo(() => {
+    const map = new Map<string, StoryTime>();
+    // Messages without their own tag inherit the nearest earlier story time; chats that
+    // predate the tag start from the chat's clock, else the card's start, else the default.
+    let carry: StoryTime | undefined = chat?.current_story_time ?? sceneCard?.story_start ?? DEFAULT_STORY_TIME;
+    for (const msg of branchMessages) {
+      if (msg.story_time) carry = msg.story_time;
+      if (carry) map.set(msg.id, carry);
+    }
+    return map;
+  }, [branchMessages, chat?.current_story_time, sceneCard?.story_start]);
   const [respondAs, setRespondAs] = useState('');
   const isGroup = groupCards.length > 0;
   const castCharacters = [sceneCard, ...groupCards].filter(
@@ -419,6 +434,8 @@ export function ChatWorkspace({
                   onEdit={onEditMessage}
                   onRegenerate={onRegenerateMessage}
                   onResend={isStreaming ? undefined : onResendMessage}
+                  storyTime={storyTimeEnabled ? storyTimeByMessage.get(msg.id) : undefined}
+                  storyTimeEnabled={storyTimeEnabled}
                   onFork={onForkFromMessage}
                   onDelete={onDeleteMessage}
                   onVisualize={onVisualizeMessage}

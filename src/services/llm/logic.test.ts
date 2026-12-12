@@ -81,6 +81,36 @@ test('matchMemories respects per-chat scan_depth and always includes pinned memo
   assert.equal(deep.length, 3);
 });
 
+test('matchMemories matches on word boundaries, not substrings', () => {
+  const msgs: ChatMessage[] = [
+    { id: '1', chat_id: 'c1', parent_id: null, role: 'user', content: 'The keyboard clattered. Monkeys ate the bananas.', created_at: 1, updated_at: 1 },
+  ];
+  const memories: MemoryEntry[] = [
+    // "key" must not match "keyboard"; "monkey" matches the plural "monkeys"
+    { id: 'm1', chat_id: 'c1', content: 'A key', keywords: ['key'], pinned: false, source: 'auto', created_at: 1, updated_at: 1 },
+    { id: 'm2', chat_id: 'c1', content: 'Monkeys', keywords: ['monkey'], pinned: false, source: 'auto', created_at: 1, updated_at: 1 },
+    { id: 'm3', chat_id: 'c1', content: 'Banana', keywords: ['banana'], pinned: false, source: 'auto', created_at: 1, updated_at: 1 },
+  ];
+  const hit = matchMemories(memories, msgs, 5).map((m) => m.id).sort();
+  assert.deepEqual(hit, ['m2', 'm3']);
+});
+
+test('matchMemories matches phrase keywords on their meaningful words, in any word form', () => {
+  const msgs: ChatMessage[] = [
+    { id: '1', chat_id: 'c1', parent_id: null, role: 'assistant', content: "He refuses to sleep again. When he's finally asleep, the dreams start, and bad things happen.", created_at: 1, updated_at: 1 },
+  ];
+  const mem = (id: string, keywords: string[]): MemoryEntry => ({ id, chat_id: 'c1', content: id, keywords, pinned: false, source: 'auto', created_at: 1, updated_at: 1 });
+  const memories = [
+    mem('asleep', ["when he's asleep"]),
+    mem('refusing', ['refusing sleep']),
+    mem('long', ['bad things happen to men']), // 3 of 4 meaningful words: still a match
+    mem('filler', ["he's", 'when']), // only filler words: never matches
+    mem('absent', ['silver locket']),
+  ];
+  const hit = matchMemories(memories, msgs, 5).map((m) => m.id).sort();
+  assert.deepEqual(hit, ['asleep', 'long', 'refusing']);
+});
+
 test('assemblePromptMessages injects Rolling Summary, Author Note at depth N, World NPCs, and Spicy appendix', () => {
   const card: StoryCard = {
     id: 'w1',

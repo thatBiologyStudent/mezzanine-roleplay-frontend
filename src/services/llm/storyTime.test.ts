@@ -1,0 +1,111 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  assemblePromptMessages,
+  compareStoryTime,
+  parseStructuredTags,
+  pacingInstruction,
+  storyTimeDiffMinutes,
+  storyTimeJumpTooLarge,
+  DEFAULT_STORY_TIME,
+} from './logic';
+import type { ChatMessage, ChatSession, StoryCard, StoryTime, UserPersona } from '../../types';
+
+test('a <story_time/> tag is read into a StoryTime and stripped from the reply', () => {
+  const raw = 'She nods slowly.\n\n<story_time month="March" day="14" weekday="Tuesday" time="19:45" />';
+  const parsed = parseStructuredTags(raw);
+  assert.equal(parsed.cleanContent, 'She nods slowly.');
+  assert.ok(parsed.storyTime);
+  assert.equal(parsed.storyTime!.month, 'March');
+  assert.equal(parsed.storyTime!.day, 14);
+  assert.equal(parsed.storyTime!.weekday, 'Tuesday');
+  assert.equal(parsed.storyTime!.time, '19:45');
+  assert.equal(parsed.storyTime!.label, 'March - Day 14 - Tuesday - 19:45');
+});
+
+test('a missing, malformed or backwards story time parses to null', () => {
+  assert.equal(parseStructuredTags('Just talk.').storyTime, null);
+  assert.equal(
+    parseStructuredTags('<story_time month="March" day="fourteenth" weekday="Tuesday" time="19:45" />').storyTime,
+    null
+  );
+  assert.equal(
+    parseStructuredTags('<story_time month="March" day="14" weekday="Tuesday" time="25:99" />').storyTime,
+    null
+  );
+});
+
+test('compareStoryTime orders by month, then day, then clock time', () => {
+  const t = (month: string, day: number, time: string) => ({
+    month,
+    day,
+    weekday: 'Tuesday',
+    time,
+    label: `${month} - Day ${day}`,
+  });
+  assert.ok(compareStoryTime(t('March', 3, '10:00'), t('April', 1, '09:00')) < 0);
+  assert.ok(compareStoryTime(t('March', 3, '10:00'), t('March', 4, '09:00')) < 0);
+  assert.ok(compareStoryTime(t('March', 3, '10:00'), t('March', 3, '11:30')) < 0);
+  assert.equal(compareStoryTime(t('March', 3, '10:00'), t('March', 3, '10:00')), 0);
+  assert.ok(compareStoryTime(t('March', 3, '10:00'), t('February', 28, '23:00')) > 0);
+});
+
+test('the story time rule is in the prompt only while tracking is on', () => {
+  const card: StoryCard = {
+    id: 'a', type: 'character', name: 'Aria', description: 'x', personality: '', scenario: '', first_message: '',
+    mes_example: '', system_prompt: '', visual_tags: '', lorebook: [], npcs: [], tags: [], created_at: 0, updated_at: 0,
+  };
+  const persona: UserPersona = { id: 'p', name: 'Rowan', bio: '', created_at: 0 };
+  const chat = (over: Partial<ChatSession>) =>
+    ({
+      id: 'c', card_id: 'a', title: 't', persona_id: 'p', active_leaf_id: null, active_children: {},
+      authors_note: '', authors_note_depth: 2, scan_depth: 4, memory_interval: 8, summary_interval: 12,
+      last_memory_msg_count: 0, last_summary_msg_count: 0, rolling_summary: '', auto_visualize_every: 0,
+      spicy_override: 'inherit', created_at: 0, updated_at: 0,
+      ...over,
+    }) as ChatSession;
+  const m = (id: string, role: 'user' | 'assistant'): ChatMessage => ({
+    id, chat_id: 'c', parent_id: null, role, content: 'hello', created_at: 0, updated_at: 0,
+  });
+  const prompt = (over: Partial<ChatSession>) =>
+    assemblePromptMessages({
+      card, chat: chat(over), branchMessages: [m('1', 'user')], memories: [], persona,
+      contextBudget: 8000, maxTokens: 400,
+    }).messages;
+  assert.ok(prompt({}).some((msg) => msg.content.includes('story_time')));
+  assert.ok(!prompt({ story_time_enabled: false }).some((msg) => msg.content.includes('story_time')));
+  assert.ok(prompt({ pacing: 2 }).some((msg) => msg.content.includes('Pacing (2/5)')));
+  assert.ok(!prompt({}).some((msg) => msg.content.includes('Pacing (')));
+});
+
+test('pacingInstruction clamps and skips unset values', () => {
+  assert.equal(pacingInstruction(undefined), '');
+  assert.ok(pacingInstruction(1).includes('Pacing (1/5)'));
+  assert.ok(pacingInstruction(99).includes('Pacing (5/5)'));
+});
+
+test('the default story start is January - Day 1 - Monday - 12:00', () => {
+  assert.equal(DEFAULT_STORY_TIME.label, 'January - Day 1 - Monday - 12:00');
+});
+
+test('storyTimeDiffMinutes measures jumps across time, day and month', () => {
+  const t = (day: number, time: string, month = 'March'): StoryTime => ({
+    month, day, weekday: 'Tuesday', time, label: `${month} - Day ${day} - Tuesday - ${time}`,
+  });
+  assert.equal(storyTimeDiffMinutes(t(14, '20:12'), t(14, '21:18')), 66);
+  assert.equal(storyTimeDiffMinutes(t(14, '23:30'), t(15, '00:30')), 60);
+  assert.equal(storyTimeDiffMinutes(t(30, '12:00', 'March'), t(1, '12:00', 'April')), 24 * 60);
+});
+
+test('a large jump is rejected unless the reply itself skips time', () => {
+  const prev: StoryTime = { month: 'March', day: 14, weekday: 'Tuesday', time: '20:12', label: '' };
+  const later: StoryTime = { month: 'March', day: 14, weekday: 'Tuesday', time: '21:18', label: '' };
+  // 66 minutes in one exchange is fine
+  assert.equal(storyTimeJumpTooLarge(prev, later, 'She pours the tea.'), false);
+  const far: StoryTime = { month: 'March', day: 15, weekday: 'Wednesday', time: '08:00', label: '' };
+  assert.equal(storyTimeJumpTooLarge(prev, far, 'They talk for a while.'), true);
+  assert.equal(storyTimeJumpTooLarge(prev, far, 'You fall asleep and wake at dawn.'), false);
+  assert.equal(storyTimeJumpTooLarge(prev, far, 'Days later, the letter arrives.'), false);
+  // backwards always rejected
+  assert.equal(storyTimeJumpTooLarge(later, prev, '…'), true);
+});

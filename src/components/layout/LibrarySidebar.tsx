@@ -55,16 +55,28 @@ export function LibrarySidebar({
 
   const filteredCards = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return cards.filter((card) => {
-      if (filterType !== 'all' && card.type !== filterType) return false;
-      if (!q) return true;
-      return (
-        card.name.toLowerCase().includes(q) ||
-        card.description.toLowerCase().includes(q) ||
-        card.tags.some((t) => t.toLowerCase().includes(q))
-      );
-    });
-  }, [cards, filterType, search]);
+    // Latest card first: the most recent chat activity decides the order.
+    const lastActivity = new Map<string, number>();
+    for (const chat of chats) {
+      const known = lastActivity.get(chat.card_id);
+      if (known === undefined || chat.updated_at > known) lastActivity.set(chat.card_id, chat.updated_at);
+    }
+    return cards
+      .filter((card) => {
+        if (filterType !== 'all' && card.type !== filterType) return false;
+        if (!q) return true;
+        return (
+          card.name.toLowerCase().includes(q) ||
+          card.description.toLowerCase().includes(q) ||
+          card.tags.some((t) => t.toLowerCase().includes(q))
+        );
+      })
+      .sort((a, b) => {
+        const aAt = Math.max(lastActivity.get(a.id) ?? 0, a.updated_at);
+        const bAt = Math.max(lastActivity.get(b.id) ?? 0, b.updated_at);
+        return bAt - aAt;
+      });
+  }, [cards, chats, filterType, search]);
 
   const activeCard = cards.find((c) => c.id === activeCardId) ?? null;
   const activeCardChats = useMemo(
