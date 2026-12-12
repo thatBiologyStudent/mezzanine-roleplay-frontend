@@ -2,7 +2,7 @@
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Mezzanine",
   "mainBinaryName": "Mezzanine",
-  "version": "0.1.7",
+  "version": "0.2.0",
   "identifier": "app.mezzanine.client",
   "build": {
     "frontendDist": "../dist",
