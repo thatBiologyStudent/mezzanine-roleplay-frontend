@@ -1,6 +1,10 @@
+import { useState } from 'react';
 import { ArrowDown, ArrowUp, Lock, RotateCcw } from 'lucide-react';
+import { getEnterToSend, setEnterToSend } from '../../utils/device';
 import { DEFAULT_ADVANCED_SETTINGS, PROMPT_BLOCK_META } from '../../services/llm/promptDefaults';
 import type { AdvancedPromptSettings, AppSettings, FinalInstructionsPlacement } from '../../types';
+import { useEmbedderState } from '../../services/memory/recall';
+import { EMBEDDING_MODEL_LABEL, loadEmbedder } from '../../services/memory/semantic';
 
 interface AdvancedPromptPanelProps {
   draft: AppSettings;
@@ -18,6 +22,7 @@ const textareaCls =
 
 export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProps) {
   const adv = draft.advanced;
+  const embedder = useEmbedderState();
   const patch = (p: Partial<AdvancedPromptSettings>) =>
     setDraft((prev) => ({ ...prev, advanced: { ...prev.advanced, ...p } }));
 
@@ -36,7 +41,11 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
         {adv[key] !== DEFAULT_ADVANCED_SETTINGS[key] && (
           <button
             type="button"
-            onClick={() => patch({ [key]: DEFAULT_ADVANCED_SETTINGS[key] } as Partial<AdvancedPromptSettings>)}
+            onClick={() =>
+              patch({
+                [key]: DEFAULT_ADVANCED_SETTINGS[key],
+              } as Partial<AdvancedPromptSettings>)
+            }
             className="inline-flex items-center gap-1 text-[11px] text-[#9C988D] hover:text-[#D99B3E]"
           >
             <RotateCcw className="h-3 w-3" /> Reset
@@ -53,15 +62,189 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
     </label>
   );
 
+  const toggle = (
+    title: string,
+    hint: string,
+    checked: boolean,
+    onChange: (v: boolean) => void,
+    extra?: React.ReactNode,
+  ) => (
+    <div className="rounded-lg border border-[#24242E] bg-[#15151B] p-3.5">
+      <label className="flex cursor-pointer items-start justify-between gap-3">
+        <span>
+          <span className="block text-xs font-semibold text-[#ECEAE4]">{title}</span>
+          <span className="mt-0.5 block text-[11px] leading-relaxed text-[#9C988D]">{hint}</span>
+        </span>
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          className="mt-0.5 h-4 w-4 shrink-0 accent-[#D99B3E]"
+        />
+      </label>
+      {extra}
+    </div>
+  );
+
   return (
     <div className="space-y-7">
       <section className="space-y-3">
+        <h3 className="text-sm font-semibold text-[#ECEAE4]">General</h3>
+        <label className="flex items-start justify-between gap-3 rounded-lg border border-[#24242E] bg-[#15151B] p-3.5">
+          <span>
+            <span className="block text-xs font-semibold text-[#ECEAE4]">Messages sent per request</span>
+            <span className="mt-0.5 block text-[11px] leading-relaxed text-[#9C988D]">
+              How many of the latest chat messages go with each request. 0 = as many as fit the context size. Older
+              messages still reach the model through the story summary and memories.
+            </span>
+          </span>
+          <input
+            type="number"
+            min={0}
+            max={1000}
+            value={adv.max_history_messages ?? 0}
+            onChange={(e) =>
+              patch({
+                max_history_messages: Math.max(0, Math.floor(Number(e.target.value) || 0)),
+              })
+            }
+            aria-label="Messages sent per request"
+            className="w-20 shrink-0 rounded-md border border-[#2A2A34] bg-[#0E0E12] px-2 py-1 text-right font-mono text-xs text-[#ECEAE4]"
+          />
+        </label>
+
+        <EnterToSendToggle />
+        {toggle(
+          'Combine background scans',
+          'One request for the automatic scans (memories, how people see you, your progress, story summary) instead of two or three. Turn off if your memory model struggles with the combined output.',
+          adv.consolidate_maintenance !== false,
+          (v) => patch({ consolidate_maintenance: v }),
+        )}
+        {toggle(
+          'Recall memories by meaning (experimental)',
+          '"He dozed off" finds a memory about sleep, not just matching words. Runs a small model that ships with the app, fully on this device and offline. Loading takes a few seconds the first time per session; until then, recall uses words only.',
+          adv.semantic_memory === true,
+          (v) => patch({ semantic_memory: v }),
+          <>
+            {adv.semantic_memory === true && (
+              <span className="mt-1 block text-[11px] text-[#706D64]">
+                {embedder.status === 'ready' && 'Model ready.'}
+                {embedder.status === 'loading' && 'Loading model…'}
+                {embedder.status === 'idle' && 'Model loads when needed.'}
+                {embedder.status === 'failed' && (
+                  <>
+                    Model could not load ({embedder.error}). Recall uses words only.{' '}
+                    <button
+                      type="button"
+                      onClick={() => void loadEmbedder()}
+                      className="text-[#D99B3E] hover:underline"
+                    >
+                      Retry
+                    </button>
+                  </>
+                )}
+              </span>
+            )}
+            <span className="mt-1 block text-[10px] text-[#5C5A53]">
+              Model: {EMBEDDING_MODEL_LABEL}. Runtime: transformers.js by Hugging Face (Apache-2.0).
+            </span>
+          </>,
+        )}
+        {toggle(
+          'AI scene visualization',
+          'The AI decides when a moment is worth illustrating and requests an image itself. Uses your image backend (costs per image). Off by default.',
+          adv.ai_scene_visualization,
+          (v) => patch({ ai_scene_visualization: v }),
+          adv.ai_scene_visualization ? (
+            <span className="mt-2 flex items-center justify-between gap-3">
+              <span className="text-[11px] text-[#CFCBC0]">Minimum replies between AI-requested images</span>
+              <input
+                type="number"
+                min={0}
+                max={50}
+                value={adv.ai_scene_min_gap}
+                onChange={(e) =>
+                  patch({
+                    ai_scene_min_gap: Math.max(0, Number(e.target.value) || 0),
+                  })
+                }
+                aria-label="Minimum replies between AI-requested images"
+                className="w-16 rounded-md border border-[#2A2A34] bg-[#0E0E12] px-2 py-1 text-right font-mono text-xs text-[#ECEAE4]"
+              />
+            </span>
+          ) : null,
+        )}
+        {toggle(
+          'Scene backdrops',
+          'World chats: the current location is shown behind the messages. Make or redo a backdrop under World → Locations in the inspector.',
+          adv.show_backdrops !== false,
+          (v) => patch({ show_backdrops: v }),
+          adv.show_backdrops !== false ? (
+            <label className="mt-2 flex items-center justify-between gap-3">
+              <span className="text-[11px] text-[#CFCBC0]">
+                Generate one when the scene enters a place without one (uses your image model)
+              </span>
+              <input
+                type="checkbox"
+                checked={adv.auto_backdrops === true}
+                onChange={(e) => patch({ auto_backdrops: e.target.checked })}
+                aria-label="Generate a backdrop when entering a place without one"
+              />
+            </label>
+          ) : null,
+        )}
+        {toggle(
+          'Reply length',
+          'Asks for replies within a word range, sent with the final instructions.',
+          adv.response_length_enabled !== false,
+          (v) => patch({ response_length_enabled: v }),
+          adv.response_length_enabled !== false ? (
+            <span className="mt-2 block space-y-2">
+              {(
+                [
+                  ['response_words_min', 'At least'],
+                  ['response_words_max', 'At most'],
+                ] as const
+              ).map(([key, label]) => (
+                <span key={key} className="flex items-center gap-3 text-xs text-[#CFCBC0]">
+                  <span className="w-16 shrink-0">{label}</span>
+                  <input
+                    type="range"
+                    min={50}
+                    max={1500}
+                    step={25}
+                    aria-label={`Reply length: ${label.toLowerCase()}`}
+                    value={adv[key] ?? (key === 'response_words_min' ? 250 : 450)}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      const lo = key === 'response_words_min' ? v : Math.min(adv.response_words_min ?? 250, v);
+                      const hi = key === 'response_words_max' ? v : Math.max(adv.response_words_max ?? 450, v);
+                      patch({ response_words_min: lo, response_words_max: hi });
+                    }}
+                    className="flex-1 accent-[#D99B3E]"
+                  />
+                  <span className="w-20 shrink-0 text-right font-mono text-[#ECEAE4]">
+                    {adv[key] ?? (key === 'response_words_min' ? 250 : 450)} words
+                  </span>
+                </span>
+              ))}
+              <span className="block text-[11px] text-[#706D64]">
+                Sent as &ldquo;write about {adv.response_words_min ?? 250}
+                &ndash;{adv.response_words_max ?? 450} words&rdquo;. Keep Max Tokens above roughly 1.5&times; the upper
+                number, or replies get cut off.
+              </span>
+            </span>
+          ) : null,
+        )}
+      </section>
+
+      <section className="space-y-3 border-t border-[#23232B] pt-5">
         <div>
           <h3 className="text-sm font-semibold text-[#ECEAE4]">Prompt Assembly Order</h3>
           <p className="text-[11px] leading-relaxed text-[#706D64]">
-            The system prompt is built from these blocks, top to bottom. Disable a block to leave it
-            out. The story summary is always included. Author&apos;s Note is placed by depth in the chat,
-            and Post-History Instructions go after the last message.
+            The system prompt is built from these blocks, top to bottom. Disable a block to leave it out. The story
+            summary is always included. Author&apos;s Note is placed by depth in the chat, and Post-History Instructions
+            go after the last message.
           </p>
         </div>
         <ol className="space-y-1">
@@ -85,7 +268,7 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
                     onChange={(e) =>
                       patch({
                         block_order: adv.block_order.map((b) =>
-                          b.id === block.id ? { ...b, enabled: e.target.checked } : b
+                          b.id === block.id ? { ...b, enabled: e.target.checked } : b,
                         ),
                       })
                     }
@@ -127,89 +310,58 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
         </button>
       </section>
 
-      <section className="space-y-3 border-t border-[#23232B] pt-5">
-        <h3 className="text-sm font-semibold text-[#ECEAE4]">Background Maintenance</h3>
-        <label className="flex items-start gap-2.5">
-          <input
-            type="checkbox"
-            checked={adv.consolidate_maintenance !== false}
-            onChange={(e) => patch({ consolidate_maintenance: e.target.checked })}
-            className="mt-0.5 h-4 w-4 accent-[#D99B3E]"
-          />
-          <span className="text-[11px] leading-relaxed text-[#9C988D]">
-            Combine the automatic background scans (memories, how people see you, your progress, story
-            summary) into one request instead of two or three. Turn this off if your utility model
-            struggles with the combined output.
-          </span>
-        </label>
-      </section>
-
       <section className="space-y-4 border-t border-[#23232B] pt-5">
         <h3 className="text-sm font-semibold text-[#ECEAE4]">Prompt Templates &amp; Rules</h3>
         <p className="text-[11px] text-[#706D64]">
           Macros: <code className="font-mono text-[#CFCBC0]">{'{{char}}'}</code> card name,{' '}
-          <code className="font-mono text-[#CFCBC0]">{'{{user}}'}</code> persona name. A card&apos;s own
-          system prompt replaces the main template.
+          <code className="font-mono text-[#CFCBC0]">{'{{user}}'}</code> persona name. A card&apos;s own system prompt
+          replaces the main template.
         </p>
-        {field('character_main_prompt', 'Main Prompt: Character Cards', 'Used when a character card has no system prompt.')}
+        {field(
+          'character_main_prompt',
+          'Main Prompt: Character Cards',
+          'Used when a character card has no system prompt.',
+        )}
         {field('world_main_prompt', 'Main Prompt: World Cards', 'Used when a world card has no system prompt.')}
-        {field('group_main_prompt', 'Main Prompt: Group Chats', 'Used for group chats of several characters without a world. {{char}} = all character names.')}
-        {field('regeneration_instruction', 'Regenerate-with-Feedback Instruction', 'Sent after the history when you regenerate with feedback. {{reason}} = your feedback.', 3)}
-        {field('formatting_rules', 'Formatting Rules', 'How replies mark actions, thoughts, and speech. The chat colours speech orange and thoughts grey.', 5)}
+        {field(
+          'group_main_prompt',
+          'Main Prompt: Group Chats',
+          'Used for group chats of several characters without a world. {{char}} = all character names.',
+        )}
+        {field(
+          'regeneration_instruction',
+          'Regenerate-with-Feedback Instruction',
+          'Sent after the history when you regenerate with feedback. {{reason}} = your feedback.',
+          3,
+        )}
+        {field(
+          'formatting_rules',
+          'Formatting Rules',
+          'How replies mark actions, thoughts, and speech. The chat colours speech orange and thoughts grey.',
+          5,
+        )}
         {field('prose_rules', 'Prose Rules', 'Writing style, pacing, things to avoid.', 4)}
-        {field('custom_instructions', 'Custom Instructions', 'Anything else, inserted at the Custom Instructions block.', 3)}
-        {field('post_history_instructions', 'Post-History Instructions', 'Sent after the chat history, together with the card\'s final instructions, the formatting reminder and banned words (strongest influence).', 3)}
-        <div className="space-y-2 rounded-lg border border-[#282832] bg-[#141419] p-3">
-          <label className="flex items-center justify-between gap-3">
-            <span className="text-xs font-semibold text-[#ECEAE4]">Reply length</span>
-            <input
-              type="checkbox"
-              checked={adv.response_length_enabled !== false}
-              onChange={(e) => patch({ response_length_enabled: e.target.checked })}
-              className="h-4 w-4 shrink-0"
-            />
-          </label>
-          {adv.response_length_enabled !== false && (
-            <>
-              {(
-                [
-                  ['response_words_min', 'At least'],
-                  ['response_words_max', 'At most'],
-                ] as const
-              ).map(([key, label]) => (
-                <label key={key} className="flex items-center gap-3 text-xs text-[#CFCBC0]">
-                  <span className="w-16 shrink-0">{label}</span>
-                  <input
-                    type="range"
-                    min={50}
-                    max={1500}
-                    step={25}
-                    value={adv[key] ?? (key === 'response_words_min' ? 250 : 450)}
-                    onChange={(e) => {
-                      const v = Number(e.target.value);
-                      const lo = key === 'response_words_min' ? v : Math.min(adv.response_words_min ?? 250, v);
-                      const hi = key === 'response_words_max' ? v : Math.max(adv.response_words_max ?? 450, v);
-                      patch({ response_words_min: lo, response_words_max: hi });
-                    }}
-                    className="flex-1 accent-[#D99B3E]"
-                  />
-                  <span className="w-20 shrink-0 text-right font-mono text-[#ECEAE4]">
-                    {adv[key] ?? (key === 'response_words_min' ? 250 : 450)} words
-                  </span>
-                </label>
-              ))}
-              <span className="block text-[11px] text-[#706D64]">
-                Sent with the final instructions as &ldquo;write about {adv.response_words_min ?? 250}&ndash;{adv.response_words_max ?? 450} words&rdquo;.
-                Keep Max Tokens above roughly 1.5&times; the upper number, or replies get cut off.
-              </span>
-            </>
-          )}
-        </div>
+        {field(
+          'custom_instructions',
+          'Custom Instructions',
+          'Anything else, inserted at the Custom Instructions block.',
+          3,
+        )}
+        {field(
+          'post_history_instructions',
+          'Post-History Instructions',
+          "Sent after the chat history, together with the card's final instructions, the formatting reminder and banned words (strongest influence).",
+          3,
+        )}
         <label className="block space-y-1">
           <span className="text-xs font-semibold text-[#ECEAE4]">Where final instructions go</span>
           <select
             value={adv.final_instructions_placement ?? 'system_end'}
-            onChange={(e) => patch({ final_instructions_placement: e.target.value as FinalInstructionsPlacement })}
+            onChange={(e) =>
+              patch({
+                final_instructions_placement: e.target.value as FinalInstructionsPlacement,
+              })
+            }
             className="w-full rounded-md border border-[#2A2A34] bg-[#0E0E12] px-2.5 py-1.5 text-xs text-[#ECEAE4]"
           >
             <option value="system_end">System message after the history (default)</option>
@@ -217,8 +369,8 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
             <option value="system_prompt">End of the main system prompt</option>
           </select>
           <span className="block text-[11px] text-[#706D64]">
-            Some models treat a system message after your turn as an override and invent rules around it.
-            If a model follows formatting rules that aren&apos;t in your prompt, try another placement.
+            Some models treat a system message after your turn as an override and invent rules around it. If a model
+            follows formatting rules that aren&apos;t in your prompt, try another placement.
           </span>
         </label>
       </section>
@@ -229,8 +381,9 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
           One per line. Add a reason or replacement after a dash:{' '}
           <code className="font-mono text-[#CFCBC0]">arithmetic — only for actual maths</code>. A{' '}
           <code className="font-mono text-[#CFCBC0]">*</code> matches any word ending (
-          <code className="font-mono text-[#CFCBC0]">shiver* down * spine</code>). Lines starting with # are
-          ignored. The list goes near the end of the prompt, and every reply is checked afterwards.
+          <code className="font-mono text-[#CFCBC0]">shiver* down * spine</code>
+          ). Lines starting with # are ignored. The list goes near the end of the prompt, and every reply is checked
+          afterwards.
         </p>
         <textarea
           rows={6}
@@ -270,10 +423,25 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
         <p className="text-[11px] text-[#706D64]">
           The app parses these tags out of replies. Edit the wording, but keep the tag formats.
         </p>
-        {field('world_speaker_instruction', 'Speaker Sections (worlds & group chats)', 'Lets the chat show a name + portrait header whenever a character speaks.', 5)}
+        {field(
+          'world_speaker_instruction',
+          'Speaker Sections (worlds & group chats)',
+          'Lets the chat show a name + portrait header whenever a character speaks.',
+          5,
+        )}
         {field('world_npc_instruction', 'World: New NPC Tag', 'New NPCs join the chat (not the card).', 4)}
-        {field('world_location_instruction', 'World: New Location Tag', 'New locations are added to the chat and become the current location.', 4)}
-        {field('scene_image_instruction', 'AI Scene Image Tag', 'Only used when AI scene visualization is enabled below.', 4)}
+        {field(
+          'world_location_instruction',
+          'World: New Location Tag',
+          'New locations are added to the chat and become the current location.',
+          4,
+        )}
+        {field(
+          'scene_image_instruction',
+          'AI Scene Image Tag',
+          'Only used when AI scene visualization is on (top of this tab).',
+          4,
+        )}
       </section>
 
       <section className="space-y-4 border-t border-[#23232B] pt-5">
@@ -286,7 +454,11 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
               min={0}
               max={50}
               value={adv.default_memory_interval}
-              onChange={(e) => patch({ default_memory_interval: Math.max(0, Number(e.target.value) || 0) })}
+              onChange={(e) =>
+                patch({
+                  default_memory_interval: Math.max(0, Number(e.target.value) || 0),
+                })
+              }
               className="mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-2.5 py-1.5 font-mono text-xs text-[#ECEAE4]"
             />
           </label>
@@ -297,7 +469,11 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
               min={0}
               max={60}
               value={adv.default_summary_interval}
-              onChange={(e) => patch({ default_summary_interval: Math.max(0, Number(e.target.value) || 0) })}
+              onChange={(e) =>
+                patch({
+                  default_summary_interval: Math.max(0, Number(e.target.value) || 0),
+                })
+              }
               className="mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-2.5 py-1.5 font-mono text-xs text-[#ECEAE4]"
             />
           </label>
@@ -305,36 +481,30 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
         <p className="text-[11px] text-[#706D64]">
           Applies to new chats. Change an existing chat&apos;s intervals in the inspector&apos;s Memory tab (0 = off).
         </p>
-
-        <label className="flex items-start justify-between gap-3 rounded-lg border border-[#2E2A20] bg-[#15130F] p-3.5">
-          <span>
-            <span className="block text-xs font-semibold text-[#F6E8CC]">AI scene visualization (opt-in)</span>
-            <span className="mt-0.5 block text-[11px] leading-relaxed text-[#B5A88E]">
-              The AI decides when a moment is worth illustrating and requests an image itself. Uses
-              your image backend (costs per image). Off by default.
-            </span>
-          </span>
-          <input
-            type="checkbox"
-            checked={adv.ai_scene_visualization}
-            onChange={(e) => patch({ ai_scene_visualization: e.target.checked })}
-            className="mt-0.5 h-4 w-4 shrink-0"
-          />
-        </label>
-        {adv.ai_scene_visualization && (
-          <label className="flex items-center justify-between gap-3">
-            <span className="text-xs text-[#CFCBC0]">Minimum replies between AI-requested images</span>
-            <input
-              type="number"
-              min={0}
-              max={50}
-              value={adv.ai_scene_min_gap}
-              onChange={(e) => patch({ ai_scene_min_gap: Math.max(0, Number(e.target.value) || 0) })}
-              className="w-16 rounded-md border border-[#2A2A34] bg-[#0E0E12] px-2 py-1 text-right font-mono text-xs text-[#ECEAE4]"
-            />
-          </label>
-        )}
       </section>
     </div>
+  );
+}
+
+function EnterToSendToggle() {
+  const [on, setOn] = useState(getEnterToSend);
+  return (
+    <label className="flex cursor-pointer items-start justify-between gap-3 rounded-lg border border-[#24242E] bg-[#15151B] p-3.5">
+      <span>
+        <span className="block text-xs font-semibold text-[#ECEAE4]">Enter sends the message</span>
+        <span className="mt-0.5 block text-[11px] leading-relaxed text-[#9C988D]">
+          Off: Enter makes a new line and you send with the Send button. This device only; off by default on phones.
+        </span>
+      </span>
+      <input
+        type="checkbox"
+        checked={on}
+        onChange={(e) => {
+          setEnterToSend(e.target.checked);
+          setOn(e.target.checked);
+        }}
+        className="mt-0.5 h-4 w-4 shrink-0 accent-[#D99B3E]"
+      />
+    </label>
   );
 }

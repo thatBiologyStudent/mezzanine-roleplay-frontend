@@ -246,6 +246,8 @@ export interface ChatSession {
   authors_note: string;
   authors_note_depth: number;
   scan_depth: number;
+  /** Most memories sent with a reply, pinned ones not counted. Default 8. */
+  memory_limit?: number;
   memory_interval: number;
   summary_interval: number;
   last_memory_msg_count: number;
@@ -444,12 +446,20 @@ export interface AdvancedPromptSettings {
   ai_scene_visualization: boolean;
   /** Minimum assistant replies between AI-triggered images. */
   ai_scene_min_gap: number;
+  /** World chats: show the current location's backdrop behind the messages. */
+  show_backdrops: boolean;
+  /** World chats: generate a backdrop when the scene enters a location without one. */
+  auto_backdrops: boolean;
   /** Banned words/phrases, one per line; "phrase — note"; * = any word ending. */
   banned_phrases: string;
   /** fix: rewrite offending sentences after each reply; mark: only flag them. */
   banned_mode: 'fix' | 'mark';
   /** One combined request for the memory/relations/summary scans instead of separate ones. Required: an optional field would leak undefined into AdvancedPromptPanel's string-key union. */
   consolidate_maintenance: boolean;
+  /** Recall memories by meaning too, with a small local embedding model (downloaded on first use). */
+  semantic_memory: boolean;
+  /** At most this many recent chat messages go with each request (0 = as many as fit the context). */
+  max_history_messages: number;
 }
 
 export interface SamplingParams {

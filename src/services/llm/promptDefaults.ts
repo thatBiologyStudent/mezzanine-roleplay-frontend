@@ -71,9 +71,13 @@ export const DEFAULT_ADVANCED_SETTINGS: AdvancedPromptSettings = {
   default_summary_interval: 12,
   ai_scene_visualization: false,
   ai_scene_min_gap: 3,
+  show_backdrops: true,
+  auto_backdrops: false,
   banned_phrases: '',
   banned_mode: 'fix',
   consolidate_maintenance: true,
+  semantic_memory: false,
+  max_history_messages: 0,
 };
 
 /** Merge stored advanced settings with defaults so new fields / blocks appear after upgrades. */

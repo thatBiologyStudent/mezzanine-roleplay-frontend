@@ -518,7 +518,7 @@ export function ModelLibraryPanel({ draft, setDraft }: ModelLibraryPanelProps) {
               ))}
               {imageConns.length === 0 && (
                 <>
-                  <option value="sfw">Typed into Image Generation profile</option>
+                  <option value="sfw">Typed into Images profile</option>
                   <option value="spicy">Typed into Spicy Image profile</option>
                 </>
               )}

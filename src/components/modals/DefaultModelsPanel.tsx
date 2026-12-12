@@ -50,7 +50,7 @@ export function DefaultModelsPanel({ draft, setDraft, onOpenModels }: DefaultMod
   const fallbackText = (task: TextTask): string => {
     switch (task) {
       case 'chat':
-        return 'Text Providers fields';
+        return 'Providers fields';
       case 'chat_spicy':
         return 'Spicy Mode fields (or Chat SFW if blank)';
       case 'utility':
@@ -128,7 +128,7 @@ export function DefaultModelsPanel({ draft, setDraft, onOpenModels }: DefaultMod
           <ImageIcon className="h-4 w-4 text-[#D99B3E]" /> Images
         </h3>
         <p className="text-[11px] text-[#706D64]">
-          Connection details (URL, key, size) come from the Image Generation / Spicy image profile for
+          Connection details (URL, key, size) come from the Images / Spicy image profile for
           the model&apos;s backend.
         </p>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

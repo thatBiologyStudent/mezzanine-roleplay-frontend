@@ -433,7 +433,7 @@ export function sogniPauseMessage(reason: string, allowMature: boolean): string 
     case 'safety_review_required':
       return allowMature
         ? "Sogni's content filter stopped this image. Mature content needs an eligible Sogni account (subscription, Premium Spark or paying with SOGNI), and some models (GPT Image) refuse it regardless."
-        : 'Sogni flagged this prompt as mature. Turn on "Allow mature content" for this Sogni profile in Settings → Image Generation (needs an eligible Sogni account).';
+        : 'Sogni flagged this prompt as mature. Turn on "Allow mature content" for this Sogni profile in Settings → Images (needs an eligible Sogni account).';
     case 'insufficient_credit':
       return 'Sogni: not enough credit for this image. Top up in your Sogni dashboard.';
     case 'cost_approval_required':

@@ -32,7 +32,8 @@ Mezzanine plays character cards and whole worlds with any OpenAI-compatible mode
 - **Lorebooks** with keyword triggers, shared between cards.
 
 ### Memory that keeps up with long stories
-- **Memories** are pulled out of the chat automatically and brought back when they matter.
+- **Memories** are pulled out of the chat automatically and brought back when they matter: ranked by how well they fit the current scene, with a cap you set per chat and a recall log that shows why each one was picked.
+- **Recall by meaning** (experimental). A small model that ships with the app and runs offline on your device finds memories by what they mean, not just matching words.
 - **Rolling summary.** The story so far, kept in order and condensed as it grows, with a length you choose.
 - **Story threads.** Plot hooks the AI opens and settles by itself. Pin one to have it woven back in.
 - **How people see you.** Private notes on trust, grudges and debts for every character, updated as you play and only sent while that person is in the scene.
@@ -86,7 +87,7 @@ Mezzanine plays character cards and whole worlds with any OpenAI-compatible mode
 
 **Android (arm64):** add `https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend` in [Obtainium](https://github.com/ImranR98/Obtainium) and turn on **Include prereleases** to get updates automatically, or install the APK from the releases page.
 
-Then open **Settings → Text Providers**, add a connection with your API key, and pick a model.
+Then open **Settings → Providers**, add a connection with your API key, and pick a model.
 
 ## Build from source
 
@@ -106,3 +107,13 @@ Built with React, Vite, Tailwind, Dexie (IndexedDB) and Tauri 2.
 ## License
 
 Mezzanine is free software, licensed under the [GNU General Public License v3.0 or later](LICENSE).
+
+## Credits
+
+Recall by meaning uses these, bundled with the app and run fully offline:
+
+- [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) by sentence-transformers (Apache-2.0), in the ONNX conversion by [Xenova](https://huggingface.co/Xenova/all-MiniLM-L6-v2) (Apache-2.0)
+- [transformers.js](https://github.com/huggingface/transformers.js) by Hugging Face (Apache-2.0)
+- [ONNX Runtime Web](https://github.com/microsoft/onnxruntime) by Microsoft (MIT)
+
+Card search uses the [cardex](https://cardex.zip) archive.

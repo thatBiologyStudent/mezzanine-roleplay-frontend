@@ -1026,25 +1026,227 @@ export function locationReminder(currentName: string | null, hasKnownLocations: 
   return lines.join(' ');
 }
 
+/** How many memories a reply gets when the chat sets no limit (pinned ones come on top). */
+export const DEFAULT_MEMORY_LIMIT = 8;
+
+export interface RankedMemory {
+  memory: MemoryEntry;
+  score: number;
+  /** A distinctive keyword of the memory matched (one few memories share). */
+  keywordHit: boolean;
+  /** Meaning similarity to the scene, when the embedding model ran. */
+  similarity?: number;
+  /** What recalled it: shared words, meaning, or both. */
+  via: 'words' | 'meaning' | 'both';
+  /** Word match as a share of this turn's best word match (0–1); 0 when words did not count. */
+  words: number;
+}
+
+/** Why a memory goes with the next reply, for the Memory tab's recall log. */
+export interface RecallEntry {
+  id: string;
+  via: 'pinned' | RankedMemory['via'];
+  keywordHit: boolean;
+  similarity?: number;
+  /** The ranking score (0–1): the word share alone, or half words and half meaning when the model ran. */
+  score?: number;
+  words?: number;
+}
+
+export interface MemoryRecall {
+  memories: MemoryEntry[];
+  /** Pinned first, then best match first. */
+  log: RecallEntry[];
+  /** Matches left out because of the Max Recall limit. */
+  overLimit: number;
+  /** The meaning model scored this turn (false: words only). */
+  usedMeaning: boolean;
+}
+
+/**
+ * Meaning thresholds for all-MiniLM-L6-v2, measured on story memories: the closest memory to an
+ * unrelated scene scored at most 0.27; real matches scored 0.26–0.56, most above 0.33.
+ */
+export const SEMANTIC_MIN = 0.33;
+/** Below this, the meaning is unrelated-scene noise: a match on shared words alone is dropped. */
+export const SEMANTIC_VETO = 0.26;
+/** A meaning match must also be near the turn's best one; this drops memories that are mildly close to everything. */
+export const SEMANTIC_WINDOW = 0.08;
+const SEMANTIC_FLOOR = 0.22;
+/** A memory must score at least this share of the turn's best match to count as matched. */
+const RECALL_RELATIVE_MIN = 0.4;
+/** When nothing stands out, a small lead over the typical memory must not count as a full meaning match. */
+const SEMANTIC_MIN_SPAN = 0.15;
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((x, y) => x - y);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * Scores every memory against the recent messages, search-engine style (BM25): words of the
+ * memory's text and keywords that also turn up in the scene count, rare words a lot, words found
+ * in many memories very little. A keyword match adds a bonus. Returns the memories that clear the
+ * bar, best first. Pinned memories are left out here; matchMemories always adds them.
+ */
+export function rankMemories(
+  memories: MemoryEntry[],
+  branchMessages: ChatMessage[],
+  scanDepth: number,
+  similarity?: Map<string, number>
+): RankedMemory[] {
+  const pool = memories.filter((m) => !m.pinned);
+  if (pool.length === 0) return [];
+  const recent = branchMessages.slice(-Math.max(1, scanDepth));
+  const corpusStems = new Set(tokenize(recent.map((m) => m.content).join('\n')).map(stemWord));
+
+  // What the scene is about: newer messages weigh more than older ones.
+  const queryWeight = new Map<string, number>();
+  recent.forEach((message, index) => {
+    const weight = index >= recent.length - 2 ? 1 : 0.6;
+    for (const word of tokenize(message.content)) {
+      if (word.length < 3 || KEYWORD_FILLER.has(word)) continue;
+      const stem = stemWord(word);
+      queryWeight.set(stem, Math.max(queryWeight.get(stem) ?? 0, weight));
+    }
+  });
+
+  // Each memory as a bag of word stems; keyword words count double.
+  const docs = pool.map((memory) => {
+    const tf = new Map<string, number>();
+    const add = (text: string, times: number) => {
+      for (const word of tokenize(text)) {
+        if (word.length < 3 || KEYWORD_FILLER.has(word)) continue;
+        const stem = stemWord(word);
+        tf.set(stem, (tf.get(stem) ?? 0) + times);
+      }
+    };
+    add(memory.content, 1);
+    for (const keyword of memory.keywords ?? []) add(keyword, 2);
+    let length = 0;
+    for (const n of tf.values()) length += n;
+    return { memory, tf, length };
+  });
+
+  const total = docs.length;
+  const docFreq = new Map<string, number>();
+  for (const doc of docs) for (const stem of doc.tf.keys()) docFreq.set(stem, (docFreq.get(stem) ?? 0) + 1);
+  const idf = (n: number) => Math.log(1 + (total - n + 0.5) / (n + 0.5));
+  const avgLength = docs.reduce((sum, d) => sum + d.length, 0) / total || 1;
+  // A memory needs scene words worth at least one word shared by only a few memories.
+  const minEvidence = idf(Math.max(2, Math.round(total * 0.03)));
+  // A keyword only singles a memory out if few memories share its words; a main character's name,
+  // kept as a keyword on most memories, says nothing about which one fits the scene.
+  const distinctLimit = Math.max(3, Math.round(total * 0.1));
+  const keywordSpread = (keyword: string) => {
+    const stems = tokenize(keyword)
+      .filter((w) => !KEYWORD_FILLER.has(w))
+      .map(stemWord);
+    // A phrase is as distinctive as its rarest word ("green rope" vs "Marius").
+    return stems.length === 0 ? total : Math.min(...stems.map((st) => docFreq.get(st) ?? 1));
+  };
+  const k1 = 1.2;
+  const b = 0.75;
+
+  const lexical: Array<Omit<RankedMemory, 'via' | 'words'> & { passes: boolean }> = [];
+  for (const doc of docs) {
+    let score = 0;
+    let evidence = 0;
+    for (const [stem, count] of doc.tf) {
+      const weight = queryWeight.get(stem);
+      if (!weight) continue;
+      const termIdf = idf(docFreq.get(stem) ?? 1);
+      evidence += termIdf;
+      score += weight * termIdf * ((count * (k1 + 1)) / (count + k1 * (1 - b + (b * doc.length) / avgLength)));
+    }
+    // The matched keyword shared by the fewest memories decides: its bonus shrinks as it spreads.
+    const spreads = (doc.memory.keywords ?? []).filter((kw) => keywordMatches(kw, corpusStems)).map(keywordSpread);
+    const spread = spreads.length > 0 ? Math.min(...spreads) : undefined;
+    if (spread !== undefined) score += idf(spread);
+    // Only a distinctive keyword lets a memory through on its own (and past the meaning veto).
+    const keywordHit = spread !== undefined && spread <= distinctLimit;
+    const passes = score > 0 && (keywordHit || evidence >= minEvidence);
+    lexical.push({ memory: doc.memory, score, keywordHit, passes });
+  }
+
+  let ranked: RankedMemory[];
+  if (similarity && similarity.size > 0) {
+    // Text and meaning, half each: text scores relative to the best text match, meaning on its own scale.
+    const topLexical = Math.max(0, ...lexical.filter((r) => r.passes).map((r) => r.score));
+    const sims = lexical.map((r) => similarity.get(r.memory.id)).filter((x): x is number => x !== undefined);
+    const topSimilarity = Math.max(-1, ...sims);
+    // Memories of one story all resemble its scenes a little: meaning counts only above what is typical here.
+    // A handful of memories says too little about what is typical; they keep the fixed floor.
+    const typical = sims.length >= 8 ? Math.max(SEMANTIC_FLOOR, median(sims)) : SEMANTIC_FLOOR;
+    const span = Math.max(SEMANTIC_MIN_SPAN, topSimilarity - typical);
+    ranked = [];
+    for (const r of lexical) {
+      const sim = similarity.get(r.memory.id);
+      const meaningPasses = sim !== undefined && sim >= SEMANTIC_MIN && sim >= topSimilarity - SEMANTIC_WINDOW;
+      // Shared words but unrelated meaning ("next town" vs "next keeper"): noise, unless a keyword of its own matched.
+      const textPasses = r.passes && (r.keywordHit || sim === undefined || sim >= SEMANTIC_VETO);
+      if (!textPasses && !meaningPasses) continue;
+      const text = textPasses && topLexical > 0 ? r.score / topLexical : 0;
+      const meaning = sim === undefined ? 0 : Math.min(1, Math.max(0, (sim - typical) / span));
+      const via = textPasses && meaningPasses ? 'both' : meaningPasses ? 'meaning' : 'words';
+      ranked.push({ memory: r.memory, score: 0.5 * text + 0.5 * meaning, keywordHit: r.keywordHit, similarity: sim, via, words: text });
+    }
+  } else {
+    const topLexical = Math.max(0, ...lexical.filter((r) => r.passes).map((r) => r.score));
+    ranked = lexical
+      .filter((r) => r.passes)
+      .map(({ passes: _passes, ...r }) => ({ ...r, via: 'words' as const, words: topLexical > 0 ? r.score / topLexical : 0 }));
+  }
+  ranked.sort((x, y) => y.score - x.score);
+  // Far weaker than the best match: background, not recall. Tuned on real chats: below 40% of the best
+  // were memories of the same story but not of this scene.
+  const top = ranked[0]?.score ?? 0;
+  return ranked.filter((r) => r.score >= top * RECALL_RELATIVE_MIN);
+}
+
+/** The memories a reply gets: every pinned one, plus the best-ranked others up to the limit, and why. */
+export function recallMemories(
+  memories: MemoryEntry[],
+  branchMessages: ChatMessage[],
+  scanDepth: number,
+  limit: number = DEFAULT_MEMORY_LIMIT,
+  similarity?: Map<string, number>
+): MemoryRecall {
+  const ranked = rankMemories(memories, branchMessages, scanDepth, similarity);
+  const kept = ranked.slice(0, Math.max(0, limit));
+  const picked = new Set(kept.map((r) => r.memory.id));
+  const log: RecallEntry[] = [
+    ...memories.filter((m) => m.pinned).map((m) => ({ id: m.id, via: 'pinned' as const, keywordHit: false, similarity: similarity?.get(m.id) })),
+    ...kept.map((r) => ({
+      id: r.memory.id,
+      via: r.via,
+      keywordHit: r.keywordHit,
+      similarity: r.similarity,
+      // Without the model the raw word score has no fixed scale; its share of the best match does.
+      score: r.similarity === undefined ? r.words : r.score,
+      words: r.words,
+    })),
+  ];
+  return {
+    // Keep the stored order, so the prompt reads the same from turn to turn.
+    memories: memories.filter((mem) => mem.pinned || picked.has(mem.id)),
+    log,
+    overLimit: ranked.length - kept.length,
+    usedMeaning: !!similarity && similarity.size > 0,
+  };
+}
+
+/** The memories a reply gets: every pinned one, plus the best-ranked others up to the limit. */
 export function matchMemories(
   memories: MemoryEntry[],
   branchMessages: ChatMessage[],
-  scanDepth: number
+  scanDepth: number,
+  limit: number = DEFAULT_MEMORY_LIMIT,
+  similarity?: Map<string, number>
 ): MemoryEntry[] {
-  const depth = Math.max(1, scanDepth);
-  const recentCorpus = branchMessages
-    .slice(-depth)
-    .map((m) => m.content)
-    .join('\n')
-    .toLowerCase();
-
-  const corpusStems = new Set(tokenize(recentCorpus).map(stemWord));
-
-  return memories.filter((mem) => {
-    if (mem.pinned) return true;
-    if (!mem.keywords || mem.keywords.length === 0) return false;
-    return mem.keywords.some((kw) => keywordMatches(kw, corpusStems));
-  });
+  return recallMemories(memories, branchMessages, scanDepth, limit, similarity).memories;
 }
 
 /** Little words that carry no meaning on their own; a keyword phrase is matched on the rest. */
@@ -1156,11 +1358,15 @@ export interface AssemblePromptInput {
   continueScene?: boolean;
   /** Director mode: an out-of-character direction for this one reply. */
   direction?: string;
+  /** Meaning similarity of each memory to the scene (semantic recall), when available. */
+  memorySimilarity?: Map<string, number>;
 }
 
 export interface AssembledPromptResult {
   messages: OpenAIMessage[];
   matchedMemoryIds: string[];
+  /** Why each sent memory was picked (Memory tab recall log). */
+  memoryRecall: MemoryRecall;
   matchedLoreIds: string[];
   estimatedTokens: number;
   prunedMessageCount: number;
@@ -1212,7 +1418,8 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
     branchMessages,
     chat.scan_depth
   );
-  const matchedMems = matchMemories(memories, branchMessages, chat.scan_depth);
+  const recall = recallMemories(memories, branchMessages, chat.scan_depth, chat.memory_limit ?? DEFAULT_MEMORY_LIMIT, input.memorySimilarity);
+  const matchedMems = recall.memories;
   /** What NPC and location keywords are looked for in: the same recent messages as lorebooks. */
   const recentText = branchMessages
     .slice(-Math.max(1, chat.scan_depth))
@@ -1484,8 +1691,11 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
 
   const keptHistory: OpenAIMessage[] = [];
   let runningTokens = 0;
+  // An optional cap on how many messages go along; older ones live on in the summary and memories.
+  const historyLimit = Math.max(0, Math.floor(Number(adv.max_history_messages) || 0));
 
   for (let i = historyRaw.length - 1; i >= 0; i -= 1) {
+    if (historyLimit > 0 && keptHistory.length >= historyLimit) break;
     const msg = historyRaw[i];
     const msgTokens = 4 + estimateTokens(msg.content);
     if (keptHistory.length > 0 && runningTokens + msgTokens > availableForHistory) {
@@ -1538,6 +1748,7 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
   return {
     messages: finalMessages,
     matchedMemoryIds: matchedMems.map((m) => m.id),
+    memoryRecall: recall,
     matchedLoreIds: matchedLore.map((l) => l.id),
     estimatedTokens: estimateMessagesTokens(finalMessages),
     prunedMessageCount,

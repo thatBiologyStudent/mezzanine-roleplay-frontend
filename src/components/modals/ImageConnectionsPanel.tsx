@@ -23,7 +23,7 @@ const DEFAULT_URLS: Record<ImageBackendType, string> = {
 function usersOf(draft: AppSettings, id: string): string[] {
   return [
     ...draft.saved_image_models.filter((m) => m.connection_id === id).map((m) => m.label || m.model),
-    ...(draft.image_profile.connection_id === id ? ['Image Generation profile'] : []),
+    ...(draft.image_profile.connection_id === id ? ['Images profile'] : []),
     ...(draft.spicy_image_profile.connection_id === id ? ['Spicy Image profile'] : []),
   ];
 }

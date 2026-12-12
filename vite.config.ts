@@ -2,6 +2,7 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import type {IncomingMessage, ServerResponse} from 'http';
 import {defineConfig, type Plugin} from 'vite';
 
@@ -58,12 +59,55 @@ function corsRelayPlugin(): Plugin {
   };
 }
 
+/**
+ * Ships the ONNX runtime used by the optional meaning-based memory recall with the app (served at
+ * /ort/), so it never comes from a CDN. Taken from the installed onnxruntime-web, so the runtime
+ * always matches the version transformers.js was built against.
+ *
+ * The .wasm ships gzipped and is unpacked in the app (src/services/memory/semantic.ts): the desktop
+ * build brotli-compresses every bundled file, fails to unpack this one, and then silently serves
+ * index.html in its place. Vite's own unused copy of the wasm (ORT references it as a fallback)
+ * is dropped so the app doesn't carry 27 MB twice.
+ */
+const ORT_MJS = 'ort-wasm-simd-threaded.asyncify.mjs';
+const ORT_WASM = 'ort-wasm-simd-threaded.asyncify.wasm';
+function onnxRuntimePlugin(): Plugin {
+  const ortDir = path.resolve(__dirname, 'node_modules/onnxruntime-web/dist');
+  let gzipped: Buffer | undefined;
+  const wasmGz = () => (gzipped ??= zlib.gzipSync(fs.readFileSync(path.join(ortDir, ORT_WASM)), { level: 9 }));
+  return {
+    name: 'mezzanine-onnx-runtime',
+    configureServer(server) {
+      server.middlewares.use('/ort', (req, res, next) => {
+        const name = (req.url ?? '').split('?')[0].replace(/^\//, '');
+        if (name === ORT_MJS) {
+          res.setHeader('content-type', 'text/javascript');
+          fs.createReadStream(path.join(ortDir, name)).pipe(res);
+        } else if (name === `${ORT_WASM}.gz`) {
+          res.setHeader('content-type', 'application/octet-stream');
+          res.end(wasmGz());
+        } else {
+          next();
+        }
+      });
+    },
+    generateBundle(_options, bundle) {
+      for (const fileName of Object.keys(bundle)) {
+        if (/^assets\/ort-wasm.*\.wasm$/.test(fileName)) delete bundle[fileName];
+      }
+      this.emitFile({ type: 'asset', fileName: `ort/${ORT_MJS}`, source: fs.readFileSync(path.join(ortDir, ORT_MJS)) });
+      this.emitFile({ type: 'asset', fileName: `ort/${ORT_WASM}.gz`, source: wasmGz() });
+    },
+  };
+}
+
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
       corsRelayPlugin(),
+      onnxRuntimePlugin(),
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

@@ -315,6 +315,14 @@ export function normalizeSettings(stored: Partial<AppSettings> | undefined | nul
   return deriveImageConnections(withText, Array.isArray(stored.image_connections) ? stored.image_connections : []);
 }
 
+export interface MemoryVectorRecord {
+  memory_id: string;
+  chat_id: string;
+  model: string;
+  hash: string;
+  vector: number[];
+}
+
 export class FolioDatabase extends Dexie {
   cards!: Table<StoryCard, string>;
   chats!: Table<ChatSession, string>;
@@ -326,6 +334,8 @@ export class FolioDatabase extends Dexie {
   lorebooks!: Table<Lorebook, string>;
   tombstones!: Table<Tombstone, string>;
   syncMeta!: Table<SyncMetaRecord, string>;
+  /** Embedding vectors of memories for meaning-based recall. A local cache: never synced or backed up. */
+  memoryVectors!: Table<MemoryVectorRecord, string>;
   readonly clock: SyncClock;
   private localChangeListeners = new Set<() => void>();
 
@@ -374,6 +384,10 @@ export class FolioDatabase extends Dexie {
             });
         }
       });
+
+    this.version(4).stores({
+      memoryVectors: 'memory_id, chat_id',
+    });
 
     installSyncHooks(this, {
       clock: this.clock,
