@@ -86,6 +86,11 @@
   padding-top: env(safe-area-inset-top, 0px);
 }
 
+/* Android fullscreen with a centered camera hole: use the strip beside it (see utils/device.ts). */
+.android-fullscreen-top .safe-pt {
+  padding-top: 0;
+}
+
 .safe-pb {
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }

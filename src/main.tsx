@@ -4,10 +4,12 @@ import './index.css';
 import { installAndroidBackHandler, installExternalLinkHandler, installTauriFetch } from './services/platform/tauri';
 import { db } from './db';
 import { sweepUnusedImages } from './services/media/imageCleanup';
+import { watchAndroidFullscreenLayout } from './utils/device';
 
 installTauriFetch();
 installAndroidBackHandler();
 installExternalLinkHandler();
+watchAndroidFullscreenLayout();
 // No browser context menu (Refresh, Back, Print…) in the app. It stays in text fields for
 // cut/copy/paste and on selected text for copy. App components can still handle onContextMenu.
 document.addEventListener('contextmenu', (e) => {
