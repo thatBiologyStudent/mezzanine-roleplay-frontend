@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  ArtStyle,
   ChatSession,
   ImageBackendType,
   ImageConnection,
@@ -7,6 +8,7 @@ import type {
   SavedImageModel,
   SavedTextModel,
   SamplingParams,
+  StoryCard,
   TextConnection,
   TextProviderConfig,
   TextProviderPresetId,
@@ -426,6 +428,28 @@ export const IMAGE_BACKEND_LABELS: Record<ImageBackendType, string> = {
   comfyui: 'ComfyUI',
   sogni: 'Sogni',
 };
+
+/**
+ * The art style for a chat's images: the chat's own pick, else the card's, else the global
+ * default. Returns undefined for 'none' / unknown ids, meaning no style is injected.
+ */
+export function resolveChatArtStyle(
+  settings: AppSettings,
+  chat?: Pick<ChatSession, 'art_style_id'> | null,
+  card?: Pick<StoryCard, 'art_style_id'> | null
+): ArtStyle | undefined {
+  const id = chat?.art_style_id || card?.art_style_id || settings.advanced.default_art_style_id || 'none';
+  if (id === 'none') return undefined;
+  return settings.art_styles.find((s) => s.id === id);
+}
+
+/** The art style for a card's own portraits; unset card falls back to the global default. */
+export function resolveCardArtStyle(
+  settings: AppSettings,
+  card?: Pick<StoryCard, 'art_style_id'> | null
+): ArtStyle | undefined {
+  return resolveChatArtStyle(settings, null, card);
+}
 
 /** Whether a backend takes a key (OpenAI-compatible key, Sogni token); local ones do not. */
 export function imageBackendUsesKey(backend: ImageBackendType): boolean {

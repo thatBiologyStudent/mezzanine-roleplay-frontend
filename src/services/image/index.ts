@@ -1,4 +1,4 @@
-import type { ImageProfileConfig, StoryCard } from '../../types';
+import type { ArtStyle, ImageProfileConfig, StoryCard } from '../../types';
 import { completeText } from '../llm/client';
 import { base64ToBlob } from '../platform/files';
 import { platformFetch, readHttpErrorDetail } from '../platform/http';
@@ -638,6 +638,19 @@ export function fallbackPortraitPrompt(
       } Soft rim lighting, detailed face, shallow depth of field.`;
 }
 
+/** System-prompt line telling the extractor model which art style to aim for ('' when none). */
+export function artStyleInstruction(artStyle: ArtStyle | undefined): string {
+  const style = artStyle?.prompt.trim();
+  return style ? `Render everything in this art style: ${style}.` : '';
+}
+
+/** Append the art style to a finished prompt so it always reaches the image model. */
+export function applyArtStyleToPrompt(prompt: string, artStyle: ArtStyle | undefined, tagBased: boolean): string {
+  const style = artStyle?.prompt.trim();
+  if (!style || !prompt.trim()) return prompt;
+  return tagBased ? `${prompt.trim()}, ${style}` : `${prompt.trim()} Rendered in this art style: ${style}.`;
+}
+
 /**
  * Turn a character's or NPC's sheet into a real portrait prompt: one subject, face visible,
  * appearance spelled out (image models don't know names), background and style from the world.
@@ -647,12 +660,14 @@ export async function buildPortraitPrompt(params: {
   imageProfile: ImageProfileConfig;
   subject: PortraitSubject;
   setting?: PortraitSetting | null;
+  /** Art style to render in; appended to the prompt and named in the extractor instructions. */
+  artStyle?: ArtStyle;
   signal?: AbortSignal;
 }): Promise<{ prompt: string; fallbackReason?: string }> {
   const { promptModel, imageProfile, subject } = params;
   const setting = params.setting ?? null;
   const tagBased = imageProfile.backend === 'a1111' || imageProfile.backend === 'comfyui';
-  const fallback = () => fallbackPortraitPrompt(subject, setting, tagBased);
+  const fallback = () => applyArtStyleToPrompt(fallbackPortraitPrompt(subject, setting, tagBased), params.artStyle, tagBased);
 
   if (!subject.visualTags.trim() && !subject.description.trim()) {
     return { prompt: fallback(), fallbackReason: 'No visual tags or description to work from.' };
@@ -687,6 +702,7 @@ export async function buildPortraitPrompt(params: {
           role: 'system',
           content: [
             imageProfile.prompt_extractor_instructions,
+            artStyleInstruction(params.artStyle),
             isWorld
               ? 'You write a prompt for key art of a fictional setting.'
               : 'You write a prompt for a character portrait. The image model has never read the story and does not know any names, so never use names: describe the person.',
@@ -717,7 +733,7 @@ export async function buildPortraitPrompt(params: {
     });
     const cleaned = raw.replace(/^["'`]+|["'`]+$/g, '').replace(/^(prompt|image prompt)\s*:\s*/i, '').trim();
     if (!cleaned) throw new Error('The model returned an empty prompt.');
-    return { prompt: cleaned };
+    return { prompt: applyArtStyleToPrompt(cleaned, params.artStyle, tagBased) };
   } catch (err) {
     if (params.signal?.aborted) throw err;
     return {
@@ -739,6 +755,8 @@ export async function extractSceneImagePrompt(params: {
   location?: { name: string; description: string } | null;
   /** The moment the story model picked (its <scene_image> prompt); people still get described by look. */
   moment?: string;
+  /** Art style to render in; appended to the prompt and named in the extractor instructions. */
+  artStyle?: ArtStyle;
 }): Promise<{ prompt: string; fallbackReason?: string }> {
   const { utilityProvider, imageProfile, card, recentMessagesText } = params;
   const moment = params.moment?.trim() || '';
@@ -770,7 +788,7 @@ export async function extractSceneImagePrompt(params: {
 
   const fallbackPrompt = () => {
     const excerpt = recentMessagesText.split('\n').slice(-6).join(' ').replace(/\s+/g, ' ').slice(-360);
-    return [
+    const base = [
       moment,
       ...subjects.map((c) => c.look),
       persona ? persona.look : '',
@@ -779,6 +797,7 @@ export async function extractSceneImagePrompt(params: {
     ]
       .filter(Boolean)
       .join(', ');
+    return applyArtStyleToPrompt(base, params.artStyle, isTagBased);
   };
 
   const isLocal =
@@ -802,6 +821,7 @@ export async function extractSceneImagePrompt(params: {
           role: 'system',
           content: [
             imageProfile.prompt_extractor_instructions,
+            artStyleInstruction(params.artStyle),
             'You write the prompt for an image generator that has never read this story and does not know any names.',
             moment
               ? 'Depict the moment described under "Moment to depict" (the story\'s own choice), as it happens in the latest message.'
@@ -827,7 +847,7 @@ export async function extractSceneImagePrompt(params: {
     });
     const cleaned = prompt.replace(/^["'`]+|["'`]+$/g, '').replace(/^(prompt|image prompt)\s*:\s*/i, '').trim();
     if (!cleaned) throw new Error('The model returned an empty prompt.');
-    return { prompt: cleaned };
+    return { prompt: applyArtStyleToPrompt(cleaned, params.artStyle, isTagBased) };
   } catch (err) {
     return {
       prompt: fallbackPrompt(),

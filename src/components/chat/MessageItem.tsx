@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   GitFork,
+  History,
   Image as ImageIcon,
   Loader2,
   MessageSquareText,
@@ -63,6 +64,8 @@ interface MessageItemProps {
   storyTimeEnabled?: boolean;
   onFork: (messageId: string) => void;
   onDelete: (message: ChatMessage) => void;
+  /** Rewind: delete every message after this one and reset time/memories/summary. */
+  onRewind: (message: ChatMessage) => void;
   onVisualize: (message: ChatMessage, customPrompt?: string) => void;
   onScan?: (message: ChatMessage) => void;
   onSaveSceneImage: (message: ChatMessage) => void;
@@ -90,6 +93,7 @@ export function MessageItem({
   storyTimeEnabled = true,
   onFork,
   onDelete,
+  onRewind,
   onVisualize,
   onScan,
   onSaveSceneImage,
@@ -495,6 +499,7 @@ export function MessageItem({
                   ]),
               { label: 'Token breakdown', icon: <BarChart3 />, onSelect: () => setTokensOpen(true) },
               { label: 'Fork chat from here', icon: <GitFork />, onSelect: () => onFork(message.id) },
+              { label: 'Rewind to here', icon: <History />, onSelect: () => onRewind(message), danger: true, hint: 'Deletes every message after this one and resets time, memories and summary' },
               { label: 'Delete', icon: <Trash2 />, onSelect: () => onDelete(message), danger: true },
             ]}
           />

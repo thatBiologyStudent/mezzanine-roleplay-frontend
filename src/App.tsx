@@ -58,6 +58,9 @@ import {
   ROOT_PARENT_KEY,
   applyThreadTags,
   cardRelationKey,
+  collectDescendantIds,
+  stateAt,
+  withStateSnapshot,
   npcMentioned,
   unwrapAsteriskNarration,
   DEFAULT_STORY_TIME,
@@ -78,6 +81,8 @@ import {
   isEffectiveSpicyMode,
   resolveActiveImageProfile,
   resolveActiveTextProvider,
+  resolveCardArtStyle,
+  resolveChatArtStyle,
   resolveTaskTextModel,
   resolveUtilityTextProvider,
 } from './services/llm/presets';
@@ -755,11 +760,13 @@ function StudioShell() {
       setGeneratingNpcId(npc.id);
       try {
         const imgProfile = resolveActiveImageProfile(settings, spicyFlag, chatForModel);
+        const ownerCard = world ?? (target.source === 'card' ? cards.find((c) => c.id === target.cardId) : undefined) ?? null;
         const { prompt: promptText, fallbackReason } = await buildPortraitPrompt({
           promptModel: resolveTaskTextModel(settings, 'scene_prompt', spicyFlag, chatForModel),
           imageProfile: imgProfile,
           subject: { name: npc.name, kind: 'npc', visualTags: npc.visual_tags, description: npc.short_description },
           setting: world ? { name: world.name, visualTags: world.visual_tags, description: world.description } : null,
+          artStyle: resolveCardArtStyle(settings, ownerCard),
         });
         if (fallbackReason) {
           notify({ type: 'warning', title: `Simple portrait prompt for ${npc.name}`, description: fallbackReason });
@@ -778,7 +785,7 @@ function StudioShell() {
         setGeneratingNpcId(null);
       }
     },
-    [notify, settings]
+    [cards, notify, settings]
   );
 
   const speakerLabel = useCallback(
@@ -812,6 +819,7 @@ function StudioShell() {
       setVisualizingMessageId(message.id);
       try {
         const imgProfile = resolveActiveImageProfile(settings, spicyFlag, targetChat);
+        const artStyle = resolveChatArtStyle(settings, targetChat, targetCard);
         let finalPrompt = customPrompt?.trim() || '';
 
         // Everyone who can be on screen, described by look (image models know no names).
@@ -865,6 +873,7 @@ function StudioShell() {
             location: currentLocation
               ? { name: currentLocation.name, description: currentLocation.description }
               : null,
+            artStyle,
           });
           finalPrompt = extracted.prompt;
           if (extracted.fallbackReason) {
@@ -1048,6 +1057,10 @@ function StudioShell() {
         await db.chats.update(chat.id, {
           rolling_summary: updated || freshChat.rolling_summary,
           last_summary_msg_count: branch.length,
+          // Snapshot the new summary so a rewind can restore the story as of this point.
+          ...(updated
+            ? { state_history: withStateSnapshot(freshChat.state_history ?? freshChat.summary_history, branch.length, Date.now(), { summary: updated }) }
+            : {}),
           updated_at: Date.now(),
         });
         notify({
@@ -1140,7 +1153,15 @@ function StudioShell() {
           nextRelations[person.key] = { note, updated_at: now };
           changed += 1;
         }
-        if (changed > 0) await db.chats.update(chat.id, { npc_relations: nextRelations });
+        if (changed > 0 || update.progress) {
+          await db.chats.update(chat.id, {
+            ...(changed > 0 ? { npc_relations: nextRelations } : {}),
+            // Snapshot the progress note so a rewind can restore it (relations are rewound by updated_at).
+            ...(update.progress
+              ? { state_history: withStateSnapshot(freshChat.state_history ?? freshChat.summary_history, branch.length, now, { progress: update.progress }) }
+              : {}),
+          });
+        }
         if (update.progress) {
           await db.cards.update(scene.id, {
             persona_progress: { ...(progressCard.persona_progress ?? {}), [persona.id]: update.progress },
@@ -1350,6 +1371,14 @@ function StudioShell() {
         if (sumDue) {
           patch.last_summary_msg_count = branch.length;
           patch.rolling_summary = result.summary || freshChat.rolling_summary;
+          if (result.summary || result.progress) {
+            patch.state_history = withStateSnapshot(
+              freshChat.state_history ?? freshChat.summary_history,
+              branch.length,
+              now,
+              { ...(result.summary ? { summary: result.summary } : {}), ...(result.progress ? { progress: result.progress } : {}) }
+            );
+          }
         }
         await db.chats.update(chat.id, patch);
         if (result.progress) {
@@ -2396,6 +2425,82 @@ function StudioShell() {
     notify({ type: 'info', title: 'Message removed' });
   };
 
+  /** Rewind: delete every message after this one on the branch and reset clock, memories and summary. */
+  const handleRewindToMessage = async (message: ChatMessage) => {
+    if (!activeChat) return;
+    const descendants = collectDescendantIds(allChatMessages, message.id);
+    if (descendants.size === 0) {
+      notify({
+        type: 'info',
+        title: 'Nothing after this message',
+        description: 'This is the latest message on the active branch.',
+      });
+      return;
+    }
+    const ok = await confirm({
+      title: 'Rewind to this message?',
+      description: `Deletes the ${descendants.size} message${descendants.size === 1 ? '' : 's'} after this one and resets the story clock, memories and summary to this point. This can't be undone.`,
+      confirmLabel: 'Rewind',
+      destructive: true,
+    });
+    if (!ok) return;
+
+    await db.messages.bulkDelete(Array.from(descendants));
+
+    // Branch pointers: drop children that pointed into the deleted subtree, land on the rewind target.
+    const prunedChildren: Record<string, string> = {};
+    for (const [parent, child] of Object.entries(activeChat.active_children)) {
+      if (!descendants.has(child)) prunedChildren[parent] = child;
+    }
+    prunedChildren[message.parent_id ?? ROOT_PARENT_KEY] = message.id;
+
+    // The clock follows the remaining branch, ending at the rewind target's own time when known.
+    const remaining = allChatMessages.filter((m) => !descendants.has(m.id));
+    const freshBranch = getActiveBranchMessages(remaining, prunedChildren);
+    let rewound: StoryTime | undefined;
+    for (const m of freshBranch) if (m.story_time) rewound = m.story_time;
+
+    // Memories extracted after the rewind point described events that no longer happened.
+    const mems = await db.memories.where('chat_id').equals(activeChat.id).toArray();
+    const staleMemIds = mems.filter((m) => m.created_at > message.created_at).map((m) => m.id);
+
+    // Restore summary and progress as of the rewind point instead of clearing them, so the start of
+    // a long conversation stays in the prompt; without a snapshot the next scan rebuilds from the start.
+    const freshChat = (await db.chats.get(activeChat.id)) ?? activeChat;
+    const st = stateAt(freshChat.state_history ?? freshChat.summary_history, freshBranch.length);
+
+    // Relations carry updated_at: keep only the ones last touched at or before the rewind target.
+    const prunedRelations: typeof freshChat.npc_relations = {};
+    for (const [key, rel] of Object.entries(freshChat.npc_relations ?? {})) {
+      if (rel.updated_at <= message.created_at) prunedRelations[key] = rel;
+    }
+
+    await db.transaction('rw', [db.chats, db.memories], async () => {
+      await db.chats.update(activeChat.id, {
+        active_children: prunedChildren,
+        active_leaf_id: message.id,
+        current_story_time: rewound ?? sceneCard?.story_start ?? DEFAULT_STORY_TIME,
+        rolling_summary: st.summary ?? '',
+        last_summary_msg_count: st.summary_at ?? 0,
+        last_memory_msg_count: freshBranch.length,
+        npc_relations: prunedRelations,
+        updated_at: Date.now(),
+      });
+      if (staleMemIds.length > 0) await db.memories.bulkDelete(staleMemIds);
+    });
+    if (st.progress !== undefined && sceneCard) {
+      await db.cards.update(sceneCard.id, {
+        persona_progress: { ...(sceneCard.persona_progress ?? {}), [activeChat.persona_id]: st.progress },
+      });
+    }
+
+    notify({
+      type: 'success',
+      title: 'Rewound the story',
+      description: `Removed ${descendants.size} later message${descendants.size === 1 ? '' : 's'}${staleMemIds.length > 0 ? ` and ${staleMemIds.length} memor${staleMemIds.length === 1 ? 'y' : 'ies'}` : ''}. Clock, summary, relations, progress and memory scan reset to this point.`,
+    });
+  };
+
   const handleSaveSceneImage = async (message: ChatMessage) => {
     if (!message.scene_image) return;
     const rec = await db.mediaBlobs.get(message.scene_image.blob_id);
@@ -2672,6 +2777,8 @@ function StudioShell() {
       matchedMemoryIds={assembledPreview.matchedMemoryIds}
       matchedLoreIds={assembledPreview.matchedLoreIds}
       effectiveSpicy={effectiveSpicy}
+      artStyles={settings.art_styles}
+      defaultArtStyleId={settings.advanced.default_art_style_id}
       isExtractingMemory={isExtractingMemory}
       isFixingKeywords={isFixingKeywords}
       memoryRecall={assembledPreview.memoryRecall}
@@ -2820,6 +2927,7 @@ function StudioShell() {
         onImpersonate={handleImpersonate}
         onForkFromMessage={handleForkFromMessage}
         onDeleteMessage={handleDeleteMessage}
+        onRewindToMessage={handleRewindToMessage}
         onVisualizeMessage={(msg, customPrompt) => void visualizeMessage(msg, customPrompt)}
         onScanMessage={
           activeCard?.type === 'world'

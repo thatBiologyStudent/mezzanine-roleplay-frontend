@@ -70,6 +70,7 @@ interface ChatWorkspaceProps {
   onImpersonate: (draft: string, onText: (text: string) => void) => Promise<void>;
   onForkFromMessage: (messageId: string) => void;
   onDeleteMessage: (message: ChatMessage) => void;
+  onRewindToMessage: (message: ChatMessage) => void;
   onVisualizeMessage: (message: ChatMessage, customPrompt?: string) => void;
   /** World chats: look for named characters and places in a reply that the chat doesn't have yet. */
   onScanMessage?: (message: ChatMessage) => void;
@@ -122,6 +123,7 @@ export function ChatWorkspace({
   onImpersonate,
   onForkFromMessage,
   onDeleteMessage,
+  onRewindToMessage,
   onVisualizeMessage,
   onScanMessage,
   onSaveSceneImage,
@@ -446,6 +448,7 @@ export function ChatWorkspace({
                   storyTimeEnabled={storyTimeEnabled}
                   onFork={onForkFromMessage}
                   onDelete={onDeleteMessage}
+                  onRewind={onRewindToMessage}
                   onVisualize={onVisualizeMessage}
                   onScan={onScanMessage}
                   onSaveSceneImage={onSaveSceneImage}

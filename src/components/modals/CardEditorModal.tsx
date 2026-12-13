@@ -28,7 +28,7 @@ import {
   type WizardCardDraft,
   type FieldAssistAction,
 } from '../../services/llm/client';
-import { resolveActiveImageProfile, resolveTaskTextModel } from '../../services/llm/presets';
+import { resolveActiveImageProfile, resolveCardArtStyle, resolveTaskTextModel } from '../../services/llm/presets';
 import { WizardChatPanel } from './WizardChatPanel';
 import { characterToWorldBrief } from '../../services/llm/wizardChat';
 import { pickFile } from '../../services/platform/files';
@@ -443,6 +443,7 @@ export function CardEditorModal({
       imageProfile: resolveActiveImageProfile(settings, effectiveSpicy),
       subject,
       setting,
+      artStyle: resolveCardArtStyle(settings, draft),
     });
     if (fallbackReason) {
       notify({ type: 'warning', title: 'Used a simple portrait prompt', description: fallbackReason });
@@ -799,6 +800,26 @@ export function CardEditorModal({
             </div>
 
             <div className="flex-1 space-y-3">
+              <label className="block">
+                <span className="text-xs font-medium text-[#CFCBC0]">Art Style (portraits & this card&apos;s chats)</span>
+                <select
+                  value={draft.art_style_id ?? ''}
+                  onChange={(e) =>
+                    setDraft((prev) => ({ ...prev, art_style_id: e.target.value || undefined }))
+                  }
+                  aria-label="Art style for this card"
+                  className="mt-1 w-full rounded-lg border border-[#282832] bg-[#0E0E12] px-3 py-2 text-sm text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                >
+                  <option value="">
+                    Default ({settings.art_styles.find((s) => s.id === settings.advanced.default_art_style_id)?.label ?? 'None'})
+                  </option>
+                  {(settings.art_styles ?? []).map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <label className="block">
                   <span className="text-xs font-medium text-[#CFCBC0]">

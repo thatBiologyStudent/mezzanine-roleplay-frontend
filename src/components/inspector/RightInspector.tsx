@@ -27,6 +27,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type {
+  ArtStyle,
   ChatSession,
   StoryThread,
   StoryTime,
@@ -43,6 +44,7 @@ import {
   getChatLocations,
   getChatRoster,
   isThreadForgotten,
+  HOSTILITY_NAMES,
   PACING_NAMES,
   MONTH_NAMES,
   WEEKDAY_NAMES,
@@ -78,6 +80,9 @@ interface RightInspectorProps {
   matchedMemoryIds: string[];
   matchedLoreIds: string[];
   effectiveSpicy: boolean;
+  /** Selectable art styles (Settings → Images); the chat's pick overrides the default. */
+  artStyles: ArtStyle[];
+  defaultArtStyleId: string;
   isExtractingMemory: boolean;
   isUpdatingSummary: boolean;
   generatingNpcId: string | null;
@@ -132,6 +137,8 @@ export function RightInspector({
   matchedMemoryIds,
   matchedLoreIds,
   effectiveSpicy,
+  artStyles,
+  defaultArtStyleId,
   isExtractingMemory,
   isUpdatingSummary,
   generatingNpcId,
@@ -1019,6 +1026,28 @@ export function RightInspector({
                   </span>
                 </div>
               </label>
+              <label className="block">
+                <span className="block text-[11px] text-[#9C988D]">
+                  World attitude: how the world treats you (middle = model default)
+                </span>
+                <div className="mt-1 flex items-center gap-2">
+                  <span className="w-14 shrink-0 text-[10px] text-[#E36574]">Hostile</span>
+                  <input
+                    type="range"
+                    min={-2}
+                    max={2}
+                    step={1}
+                    value={chat.hostility ?? 0}
+                    onChange={(e) => onUpdateChat({ hostility: Number(e.target.value) })}
+                    aria-label="World hostility"
+                    className="flex-1 accent-[#D99B3E]"
+                  />
+                  <span className="w-20 shrink-0 text-right font-mono text-[11px] text-[#CFCBC0]">
+                    {HOSTILITY_NAMES[(chat.hostility ?? 0) + 2]}
+                  </span>
+                  <span className="w-12 shrink-0 text-right text-[10px] text-[#8FB59A]">Gentle</span>
+                </div>
+              </label>
             </div>
             {(() => {
               const threads = chat.threads ?? [];
@@ -1665,6 +1694,31 @@ export function RightInspector({
                   className="w-16 rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 text-right font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
                 />
               </label>
+            </div>
+
+            <div className="space-y-2 border-t border-[#23232B] pt-4">
+              <h3 className="text-xs font-semibold text-[#ECEAE4]">Art Style (images)</h3>
+              <select
+                value={chat.art_style_id ?? ''}
+                onChange={(e) =>
+                  onUpdateChat({ art_style_id: e.target.value || undefined })
+                }
+                aria-label="Art style for images in this chat"
+                className="w-full rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1.5 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+              >
+                <option value="">
+                  Default ({artStyles.find((s) => s.id === defaultArtStyleId)?.label ?? 'None'})
+                </option>
+                {artStyles.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+              <p className="text-[11px] leading-relaxed text-[#706D64]">
+                Appended to every scene image prompt in this chat. Add or edit styles in Settings →
+                Images → Art Styles.
+              </p>
             </div>
 
             <div className="space-y-2.5 border-t border-[#23232B] pt-4">
