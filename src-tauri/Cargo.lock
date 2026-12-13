@@ -1110,6 +1110,7 @@ dependencies = [
  "tauri-plugin-log",
  "tauri-plugin-opener",
  "tiny_http",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Copy, Minus, Square, X } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
 import { isTauriRuntime } from '../../services/platform/http';
 
 /**
@@ -28,9 +29,10 @@ const INTERACTIVE =
 /**
  * Drag the window by any part of a `data-window-drag` row that is not a control; double-click maximises / restores.
  *
- * The drag starts only once the mouse moves with the button held. Tauri marks a drag as running when asked to
- * start one and only clears that mark when Windows reports a finished move, so asking on a plain click (no
- * move follows) left the mark set and every later drag was ignored: "undraggable after clicking something".
+ * The drag starts once the mouse moves with the button held, through our own `window_drag` command
+ * (src-tauri/src/window_drag.rs), which asks Windows only while the button is really still down. Tauri's
+ * `startDragging` keeps a "drag running" mark that a late request (page busy after launch or a chat switch,
+ * button already released) left set for good, and every later drag was ignored.
  */
 export function useWindowDragging(enabled: boolean) {
   useEffect(() => {
@@ -47,7 +49,7 @@ export function useWindowDragging(enabled: boolean) {
       }
       if (Math.abs(e.screenX - start.x) + Math.abs(e.screenY - start.y) < 4) return;
       start = null;
-      void win?.startDragging();
+      invoke('window_drag').catch(() => {});
     };
     const onUp = () => {
       start = null;
