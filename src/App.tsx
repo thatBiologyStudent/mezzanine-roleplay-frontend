@@ -60,9 +60,12 @@ import {
   cardRelationKey,
   npcMentioned,
   unwrapAsteriskNarration,
-  STORY_TIME_ENFORCE_NOTE,
   DEFAULT_STORY_TIME,
-  storyTimeJumpTooLarge,
+  storyTimeVerdict,
+  storyClockPrompt,
+  storyTimeFromCheck,
+  advanceStoryTime,
+  STORY_TIME_FALLBACK_MINUTES,
 } from './services/llm/logic';
 import { conflictFields, findPromptConflicts, removeConflicts, type PromptConflict } from './services/llm/promptConflicts';
 import { PromptConflictReview } from './components/modals/PromptConflictReview';
@@ -84,7 +87,6 @@ import {
   saveBlobFile,
   saveTextFile,
 } from './services/platform/files';
-import { useWindowDragging, usesCustomTitleBar } from './components/layout/WindowTitleBar';
 import type {
   AppSettings,
   CardType,
@@ -99,17 +101,7 @@ import type {
   WorldLocation,
   WorldNpc,
 } from './types';
-
-/** Thrown when a reply's <story_time/> is missing or moves the story clock backwards. */
-class StoryTimeRejectedError extends Error {
-  constructor(
-    readonly fallback: StoryTime | null,
-    /** The reply's cleaned text, kept so the retry can persist it if the tag stays missing. */
-    readonly cleanContent: string
-  ) {
-    super('The <story_time/> tag was missing, unreadable, moved the clock backwards, or jumped implausibly far ahead.');
-  }
-}
+import { useWindowDragging, usesCustomTitleBar } from './components/layout/WindowTitleBar';
 
 function StudioShell() {
   const { notify, confirm } = useToast();
@@ -1564,8 +1556,6 @@ function StudioShell() {
       regenReason?: string;
       continueScene?: boolean;
       direction?: string;
-      /** Set on the one automatic retry after a rejected <story_time/>. */
-      isStoryTimeRetry?: boolean;
       /** Retry in place: reuse this message id instead of creating a sibling. */
       reuseMessageId?: string;
     } = {}
@@ -1637,8 +1627,7 @@ function StudioShell() {
       allowSceneImages: settings.advanced.ai_scene_visualization,
       groupCards,
       respondAs: opts.respondAs,
-      // The story-time retry keeps the user's feedback out; the enforced tag note takes its slot.
-      regenReason: opts.isStoryTimeRetry ? STORY_TIME_ENFORCE_NOTE : opts.regenReason,
+      regenReason: opts.regenReason,
       continueScene: opts.continueScene,
       direction: opts.direction,
     });
@@ -1699,7 +1688,7 @@ function StudioShell() {
         },
       });
 
-      const { cleanContent, spawnedNpcs, spawnedLocations, sceneImagePrompt, threadsOpened, threadsResolved, movedTo, malformedTags, storyTime } =
+      const { cleanContent, spawnedNpcs, spawnedLocations, sceneImagePrompt, threadsOpened, threadsResolved, movedTo, malformedTags, storyTime: taggedStoryTime } =
         parseStructuredTags(finalRaw);
       if (malformedTags.length > 0) {
         const what: Record<string, string> = {
@@ -1716,24 +1705,35 @@ function StudioShell() {
           description: `Couldn't read the ${malformedTags.map((t) => what[t] ?? t).join(', ')} tag, so it was skipped. Fix it with Edit, or regenerate.`,
         });
       }
-      // In-story time: while tracking is on, the reply must carry a valid <story_time/>
-      // that does not move the story clock backwards. One automatic retry; after that the
-      // reply is kept with the last known story time carried forward.
+      // In-story time: take the reply's own <story_time/> when it is readable and plausible. When it is
+      // missing, backwards or a big unexplained jump, a short separate call reads the reply and sets the
+      // clock (the reply itself is kept: regenerating it would resend the whole context).
       const tracking = chat.story_time_enabled !== false;
       const baseStoryTime = chat.current_story_time ?? null;
-      const storyTimeBad =
-        tracking &&
-        (!storyTime ||
-          (baseStoryTime != null &&
-            (compareStoryTime(storyTime, baseStoryTime) < 0 ||
-              // A jump of hours in one exchange is the model rushing the clock; reject it
-              // unless the reply itself skips time (sleep, travel, "days later"…).
-              storyTimeJumpTooLarge(baseStoryTime, storyTime, cleanContent))));
-      if (storyTimeBad) {
-        throw new StoryTimeRejectedError(
-          chat.current_story_time ?? null,
-          houseStyleFix(cleanContent)
-        );
+      let storyTime = taggedStoryTime;
+      if (tracking && storyTimeVerdict(baseStoryTime, taggedStoryTime, cleanContent) === 'check') {
+        const prev = baseStoryTime ?? taggedStoryTime;
+        if (!prev) {
+          storyTime = null; // No clock yet and no readable tag: nothing to go on.
+        } else {
+          try {
+            const { utility, ok } = utilityReady(spicyFlag, chat);
+            const model = ok
+              ? utility
+              : { baseUrl: provider.base_url, apiKey: provider.api_key, model: provider.model };
+            const answer = await completeText({
+              ...model,
+              messages: storyClockPrompt(prev, taggedStoryTime, cleanContent),
+              temperature: 0.1,
+              maxTokens: 300,
+              reasoningEffort: 'low',
+              timeoutMs: 30000,
+            });
+            storyTime = storyTimeFromCheck(prev, answer);
+          } catch {
+            storyTime = advanceStoryTime(prev, STORY_TIME_FALLBACK_MINUTES);
+          }
+        }
       }
       const spawnedNames: string[] = [];
       const spawnedLocationNames: string[] = [];
@@ -2027,34 +2027,6 @@ function StudioShell() {
           await db.messages.delete(assistantMsgId);
         }
         notify({ type: 'info', title: 'Generation stopped' });
-      } else if (err instanceof StoryTimeRejectedError) {
-        if (!opts.isStoryTimeRetry) {
-          notify({
-            type: 'info',
-            title: 'Reply rejected: implausible story time',
-            description: 'The <story_time/> tag was missing, backwards, or jumped too far ahead. Regenerating once…',
-          });
-          // Awaited, so this turn's cleanup below runs after the retry, not while it streams.
-          return await streamAssistantTurn(chat, primaryCard, historyBranch, parentMessageId, {
-            ...opts,
-            isStoryTimeRetry: true,
-            reuseMessageId: assistantMsgId,
-          });
-        }
-        // Second failure: keep the reply, header carries the last known story time.
-        await db.messages.put({
-          ...assistantMsg,
-          content: houseStyleFix(err.cleanContent) || '(Empty response)',
-          reasoning: reasoning.trim() || undefined,
-          usage,
-          story_time: err.fallback ?? undefined,
-          updated_at: Date.now(),
-        });
-        notify({
-          type: 'warning',
-          title: 'Story time still missing',
-          description: 'Kept the reply; the header shows the last known in-story time.',
-        });
       } else {
         await db.messages.delete(assistantMsgId);
         notify({

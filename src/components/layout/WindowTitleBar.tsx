@@ -19,25 +19,59 @@ async function loadWindow() {
   return getCurrentWindow();
 }
 
-const INTERACTIVE = 'button, a, input, select, textarea, label, [role="tab"], [role="button"], [contenteditable="true"]';
+/** Spread on a header row to let it move the window (Windows app only); see useWindowDragging. */
+export const windowDragRegion: { 'data-window-drag'?: '' } = usesCustomTitleBar() ? { 'data-window-drag': '' } : {};
+
+const INTERACTIVE =
+  'button, a, input, select, textarea, label, summary, [role="tab"], [role="button"], [role="link"], [role="menuitem"], [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
 
 /**
- * Lets the header rows marked `data-window-drag` move the window. Tauri's own drag attribute only reacts when
- * the pressed element carries it, so text, logos and padding inside a row did nothing; here any part of a
- * marked row that is not a control drags, and a double-click maximises / restores.
+ * Drag the window by any part of a `data-window-drag` row that is not a control; double-click maximises / restores.
+ *
+ * The drag starts only once the mouse moves with the button held. Tauri marks a drag as running when asked to
+ * start one and only clears that mark when Windows reports a finished move, so asking on a plain click (no
+ * move follows) left the mark set and every later drag was ignored: "undraggable after clicking something".
  */
 export function useWindowDragging(enabled: boolean) {
   useEffect(() => {
     if (!enabled || !isTauriRuntime()) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (e.button !== 0) return;
+    let win: AppWindow | null = null;
+    void loadWindow().then((w) => (win = w));
+    let start: { x: number; y: number } | null = null;
+
+    const onMove = (e: MouseEvent) => {
+      if (!start) return;
+      if ((e.buttons & 1) === 0) {
+        start = null;
+        return;
+      }
+      if (Math.abs(e.screenX - start.x) + Math.abs(e.screenY - start.y) < 4) return;
+      start = null;
+      void win?.startDragging();
+    };
+    const onUp = () => {
+      start = null;
+    };
+    const onDown = (e: MouseEvent) => {
+      if (e.button !== 0 || !win) return;
       const target = e.target as Element | null;
       if (!target?.closest('[data-window-drag]') || target.closest(INTERACTIVE)) return;
-      e.preventDefault();
-      void loadWindow().then((w) => (e.detail === 2 ? w.toggleMaximize() : w.startDragging()));
+      e.preventDefault(); // no text selection while dragging
+      if (e.detail === 2) {
+        start = null;
+        void win.toggleMaximize();
+        return;
+      }
+      start = { x: e.screenX, y: e.screenY };
     };
-    document.addEventListener('mousedown', onMouseDown);
-    return () => document.removeEventListener('mousedown', onMouseDown);
+    document.addEventListener('mousedown', onDown);
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+    return () => {
+      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+    };
   }, [enabled]);
 }
 

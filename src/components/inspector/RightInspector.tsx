@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { SavedTextarea } from '../ui/SavedTextarea';
 import {
   ArrowUpToLine,
   BookMarked,
@@ -55,7 +56,7 @@ import { useBlobUrl } from '../../hooks/useBlobUrl';
 import { AvatarImage } from '../ui/AvatarImage';
 import { FileDropTarget } from '../ui/FileDropTarget';
 import { DEFAULT_SUMMARY_WORDS, SUMMARY_WORDS_MAX, SUMMARY_WORDS_MIN } from '../../services/llm/client';
-import { WindowControls, usesCustomTitleBar } from '../layout/WindowTitleBar';
+import { WindowControls, usesCustomTitleBar, windowDragRegion } from '../layout/WindowTitleBar';
 
 const customTitleBar = usesCustomTitleBar();
 /** Next to the window buttons, tabs size to their labels so "Memory" fits. */
@@ -253,7 +254,7 @@ export function RightInspector({
       aria-label="Story Inspector, Memories, and Author's Note"
       className="flex h-full w-full flex-col border-l border-[#23232B] bg-[#101014] safe-pt safe-pb safe-pr"
     >
-      <div data-window-drag className="flex items-center justify-between gap-2 border-b border-[#23232B] px-3 py-3">
+      <div {...windowDragRegion} className="flex items-center justify-between gap-2 border-b border-[#23232B] px-3 py-3">
         <div
           role="tablist"
           aria-label="Inspector sections"
@@ -904,8 +905,8 @@ export function RightInspector({
                 <span className="text-[11px] leading-relaxed text-[#9C988D]">
                   Track in-story time in message headers
                   {chat.current_story_time ? ` (now: ${chat.current_story_time.label})` : ''}. Off shows the
-                  real clock instead. The AI must end every reply with its <code>&lt;story_time/&gt;</code> tag;
-                  replies without one are regenerated once.
+                  real clock instead. The AI ends each reply with a <code>&lt;story_time/&gt;</code> tag; when it is
+                  missing or doesn't fit the reply, a short check reads the reply and sets the clock.
                 </span>
               </label>
               {chat.story_time_enabled !== false && (
@@ -1208,14 +1209,14 @@ export function RightInspector({
                       <li key={p.key}>
                         <label className="block">
                           <span className="text-[11px] font-semibold text-[#CFCBC0]">{p.name}</span>
-                          <textarea
+                          <SavedTextarea
                             rows={2}
                             value={chat.npc_relations?.[p.key]?.note ?? ''}
-                            onChange={(e) =>
+                            onSave={(text) =>
                               onUpdateChat({
                                 npc_relations: {
                                   ...(chat.npc_relations ?? {}),
-                                  [p.key]: { note: e.target.value, updated_at: Date.now() },
+                                  [p.key]: { note: text, updated_at: Date.now() },
                                 },
                               })
                             }
@@ -1239,11 +1240,11 @@ export function RightInspector({
                   Kept per persona on this {sceneCard.type === 'world' ? 'world' : 'card'} and carried into new
                   chats. New chats with this card start as the persona you last played.
                 </p>
-                <textarea
+                <SavedTextarea
                   id="persona-progress"
                   rows={4}
                   value={sceneCard.persona_progress?.[persona.id] ?? ''}
-                  onChange={(e) => onUpdateProgress(e.target.value)}
+                  onSave={onUpdateProgress}
                   placeholder="Standing, achievements, allies, goals… (filled in automatically as you play)"
                   className="w-full rounded-lg border border-[#262630] bg-[#141419] p-2.5 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#706D64] focus:border-[#D99B3E] focus:outline-none"
                 />
@@ -1364,10 +1365,10 @@ export function RightInspector({
               >
                 Rolling Story Summary
               </label>
-              <textarea
+              <SavedTextarea
                 id="rolling-summary-input"
-                value={chat.rolling_summary}
-                onChange={(e) => onUpdateChat({ rolling_summary: e.target.value })}
+                value={chat.rolling_summary ?? ''}
+                onSave={(text) => onUpdateChat({ rolling_summary: text })}
                 rows={4}
                 placeholder="Story So Far summary — always injected into the prompt when present…"
                 className="w-full rounded-lg border border-[#262630] bg-[#141419] p-2.5 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#706D64] focus:border-[#D99B3E] focus:outline-none"
@@ -1618,10 +1619,10 @@ export function RightInspector({
                 Injected silently into the message list at depth N turns from the bottom to guide
                 pacing, atmosphere, or immediate plot beats.
               </p>
-              <textarea
+              <SavedTextarea
                 id="authors-note-textarea"
-                value={chat.authors_note}
-                onChange={(e) => onUpdateChat({ authors_note: e.target.value })}
+                value={chat.authors_note ?? ''}
+                onSave={(text) => onUpdateChat({ authors_note: text })}
                 rows={5}
                 placeholder="e.g., Maintain slow-burn tension; let rain intensify outside the skylight…"
                 className="w-full rounded-lg border border-[#262630] bg-[#141419] p-2.5 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#706D64] focus:border-[#D99B3E] focus:outline-none"

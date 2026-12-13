@@ -29,7 +29,7 @@ import { getChatRoster, getSiblingsForMessage, DEFAULT_STORY_TIME } from '../../
 import { AvatarImage } from '../ui/AvatarImage';
 import { useBlobUrl } from '../../hooks/useBlobUrl';
 import { MessageItem, type SpeakerPortrait } from './MessageItem';
-import { WindowControls, usesCustomTitleBar } from '../layout/WindowTitleBar';
+import { WindowControls, usesCustomTitleBar, windowDragRegion } from '../layout/WindowTitleBar';
 
 const customTitleBar = usesCustomTitleBar();
 
@@ -242,7 +242,7 @@ export function ChatWorkspace({
     <main className="flex h-full min-w-0 flex-1 flex-col bg-[#0B0B0D] safe-pt safe-pt-strip">
       {/* Top Studio Bar */}
       <header
-        data-window-drag
+        {...windowDragRegion}
         className="flex shrink-0 items-center justify-between gap-3 border-b border-[#212129] bg-[#0F0F13] px-3.5 py-2.5 sm:px-5"
       >
         <div className="flex min-w-0 items-center gap-2.5">

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import type { CardType, ChatSession, StoryCard } from '../../types';
 import { AvatarImage } from '../ui/AvatarImage';
+import { windowDragRegion } from './WindowTitleBar';
 
 interface LibrarySidebarProps {
   cards: StoryCard[];
@@ -95,8 +96,8 @@ export function LibrarySidebar({
       aria-label="Library and Sessions"
       className="flex h-full w-full flex-col border-r border-[#23232B] bg-[#101014] safe-pt safe-pb safe-pl"
     >
-      <div data-window-drag className="flex items-center justify-between border-b border-[#23232B] px-4 py-3.5">
-        <div data-window-drag className="flex items-center gap-2.5 min-w-0">
+      <div {...windowDragRegion} className="flex items-center justify-between border-b border-[#23232B] px-4 py-3.5">
+        <div {...windowDragRegion} className="flex items-center gap-2.5 min-w-0">
           <img src="/mezzanine-logo.png" alt="" aria-hidden="true" className="h-7 w-auto shrink-0" />
           <span className="font-display text-lg font-semibold tracking-tight text-[#ECEAE4] whitespace-nowrap">
             Mezzanine
