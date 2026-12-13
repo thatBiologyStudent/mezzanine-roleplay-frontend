@@ -86,6 +86,7 @@ import {
   resolveTaskTextModel,
   resolveUtilityTextProvider,
 } from './services/llm/presets';
+import { configureProviderConcurrency, DEFAULT_MAX_PARALLEL } from './services/platform/http';
 import {
   pickFile,
   sanitizeFilename,
@@ -198,6 +199,15 @@ function StudioShell() {
     setActiveChatId(chat.id);
     setPendingChatId(null);
   }, [pendingChatId, chats]);
+
+  // Push per-provider parallel limits into the request queue (keyed by host, so all
+  // models and connections on the same provider share one pool).
+  useEffect(() => {
+    configureProviderConcurrency([
+      ...(settings.text_connections ?? []),
+      ...(settings.image_connections ?? []),
+    ].map((c) => ({ baseUrl: c.base_url, limit: c.max_parallel ?? DEFAULT_MAX_PARALLEL })));
+  }, [settings.text_connections, settings.image_connections]);
 
   // Ensure valid active card & chat selection once DB loads
   useEffect(() => {

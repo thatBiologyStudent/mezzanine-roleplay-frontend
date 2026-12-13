@@ -356,6 +356,8 @@ export interface TextConnection {
   preset: TextProviderPresetId;
   base_url: string;
   api_key: string;
+  /** Max simultaneous requests to this host; all models/connections on the same host share it. Unset = default. */
+  max_parallel?: number;
 }
 
 /** An entry in the saved text model library, pickable per chat. */
@@ -407,6 +409,8 @@ export interface ImageConnection {
   base_url: string;
   /** API key (OpenAI-compatible) or bearer token (Sogni); empty for local A1111 / ComfyUI. */
   api_key: string;
+  /** Max simultaneous requests to this host. Unset = default. */
+  max_parallel?: number;
 }
 
 export type PromptBlockId =

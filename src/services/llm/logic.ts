@@ -30,6 +30,12 @@ export interface ParsedSpawnedNpc {
 
 export const ROOT_PARENT_KEY = '__root__';
 
+/**
+ * Share of the context budget the prompt may actually fill. estimateTokens runs high, so 97%
+ * of the estimated budget still leaves real headroom for the provider's own accounting.
+ */
+export const CONTEXT_HEADROOM = 0.97;
+
 export function estimateTokens(text: string): number {
   if (!text) return 0;
   return Math.ceil(text.length / 3.8);
@@ -1850,9 +1856,13 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
   const fixedMessages = [systemMessage, authorsNoteMsg, postHistoryMsg].filter(
     (m): m is OpenAIMessage => m !== null
   );
+  // The headroom is the total reserve: it covers the output cap while that cap fits inside
+  // the 3% slice; only a larger maxTokens takes a bigger slice of the budget.
   const availableForHistory = Math.max(
     512,
-    contextBudget - maxTokens - estimateMessagesTokens(fixedMessages)
+    contextBudget -
+      Math.max(Math.floor(contextBudget * (1 - CONTEXT_HEADROOM)), maxTokens) -
+      estimateMessagesTokens(fixedMessages)
   );
 
   const historyRaw: OpenAIMessage[] = branchMessages.map((m) => ({

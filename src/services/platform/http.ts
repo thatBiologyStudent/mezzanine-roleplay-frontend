@@ -6,6 +6,64 @@ export function registerPlatformFetch(impl: FetchImpl | null): void {
   customFetchImpl = impl;
 }
 
+/** Default simultaneous requests per host when no connection sets a limit. */
+export const DEFAULT_MAX_PARALLEL = 4;
+
+interface HostSlot {
+  active: number;
+  queue: (() => void)[];
+}
+
+const hostSlots = new Map<string, HostSlot>();
+const hostLimits = new Map<string, number>();
+
+/**
+ * Per-host parallel request limits, keyed by the connection base URL's host so every model
+ * and connection on the same provider shares one pool. Called from App when settings change.
+ */
+export function configureProviderConcurrency(entries: { baseUrl: string; limit: number }[]): void {
+  hostLimits.clear();
+  for (const e of entries) {
+    const host = hostOf(e.baseUrl);
+    if (host && Number.isFinite(e.limit) && e.limit > 0) hostLimits.set(host, Math.floor(e.limit));
+  }
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return '';
+  }
+}
+
+function acquireSlot(host: string): Promise<() => void> {
+  const limit = hostLimits.get(host) ?? DEFAULT_MAX_PARALLEL;
+  let slot = hostSlots.get(host);
+  if (!slot) {
+    slot = { active: 0, queue: [] };
+    hostSlots.set(host, slot);
+  }
+  if (slot.active < limit) {
+    slot.active += 1;
+    return Promise.resolve(() => releaseSlot(host));
+  }
+  return new Promise((resolve) => {
+    slot!.queue.push(() => resolve(() => releaseSlot(host)));
+  });
+}
+
+function releaseSlot(host: string): void {
+  const slot = hostSlots.get(host);
+  if (!slot) return;
+  slot.active -= 1;
+  const next = slot.queue.shift();
+  if (next) {
+    slot.active += 1;
+    next();
+  }
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && ('__TAURI_INTERNALS__' in window || '__TAURI__' in window);
 }
@@ -39,34 +97,39 @@ export async function platformFetch(
 ): Promise<Response> {
   const { timeoutMs, viaRelay, signal: externalSignal, ...init } = options;
 
+  // Queue per host: every request through platformFetch waits for a free slot, so no
+  // call site can bypass the provider's parallel limit. Keyed on the original URL.
+  const release = await acquireSlot(hostOf(url));
+
   let controller: AbortController | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let signal = externalSignal;
 
-  if (timeoutMs && timeoutMs > 0) {
-    controller = new AbortController();
-    const onExternalAbort = () => controller?.abort();
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        controller.abort();
-      } else {
-        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-      }
-    }
-    signal = controller.signal;
-    timer = setTimeout(() => {
-      controller?.abort();
-    }, timeoutMs);
-  }
-
-  const impl: FetchImpl = customFetchImpl ?? ((input, reqInit) => window.fetch(input, reqInit));
-  const useRelay = Boolean(viaRelay) && !customFetchImpl && !isTauriRuntime();
-  const requestUrl = useRelay ? `/__proxy?url=${encodeURIComponent(url)}` : url;
-  const requestInit: RequestInit = useRelay
-    ? { ...init, headers: { ...(init.headers as Record<string, string> | undefined), 'x-folio-proxy': '1' } }
-    : init;
-
   try {
+    // The timeout starts only once the request leaves the queue, not while waiting for a slot.
+    if (timeoutMs && timeoutMs > 0) {
+      controller = new AbortController();
+      const onExternalAbort = () => controller?.abort();
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          controller.abort();
+        } else {
+          externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+        }
+      }
+      signal = controller.signal;
+      timer = setTimeout(() => {
+        controller?.abort();
+      }, timeoutMs);
+    }
+
+    const impl: FetchImpl = customFetchImpl ?? ((input, reqInit) => window.fetch(input, reqInit));
+    const useRelay = Boolean(viaRelay) && !customFetchImpl && !isTauriRuntime();
+    const requestUrl = useRelay ? `/__proxy?url=${encodeURIComponent(url)}` : url;
+    const requestInit: RequestInit = useRelay
+      ? { ...init, headers: { ...(init.headers as Record<string, string> | undefined), 'x-folio-proxy': '1' } }
+      : init;
+
     const response = await impl(requestUrl, { ...requestInit, signal });
     return response;
   } catch (err) {
@@ -92,6 +155,7 @@ export async function platformFetch(
     if (timer) {
       clearTimeout(timer);
     }
+    release();
   }
 }
 
