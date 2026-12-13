@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { getPresetMeta, hostLabel, TEXT_PROVIDER_PRESETS } from '../../services/llm/presets';
+import { DEFAULT_MAX_PARALLEL } from '../../services/platform/http';
 import type { AppSettings, TextConnection, TextProviderPresetId } from '../../types';
 import { useToast } from '../ui/ToastProvider';
 
@@ -143,6 +144,25 @@ Switch them to another connection (Model Library, Spicy Text Profile) or delete 
                   onChange={(e) => patch(c.id, { api_key: e.target.value })}
                   placeholder={c.preset === 'custom' ? 'Optional for local servers' : 'Paste API key…'}
                   className={`${inputCls} font-mono`}
+                />
+              </label>
+              <label className="block">
+                <span className="text-[11px] text-[#9C988D]">Max parallel requests</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  value={c.max_parallel ?? ''}
+                  placeholder={String(DEFAULT_MAX_PARALLEL)}
+                  onChange={(e) =>
+                    patch(c.id, {
+                      max_parallel: e.target.value
+                        ? Math.max(1, Math.min(16, Number(e.target.value) || 1))
+                        : undefined,
+                    })
+                  }
+                  title="Simultaneous requests to this host. All models on the same provider share this limit; extra requests wait in a queue."
+                  className={`${inputCls} font-mono tabular-nums`}
                 />
               </label>
             </div>

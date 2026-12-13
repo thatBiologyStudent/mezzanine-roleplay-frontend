@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { hostLabel, IMAGE_BACKEND_LABELS, imageBackendUsesKey } from '../../services/llm/presets';
+import { DEFAULT_MAX_PARALLEL } from '../../services/platform/http';
 import type { AppSettings, ImageBackendType, ImageConnection } from '../../types';
 import { useToast } from '../ui/ToastProvider';
 
@@ -145,6 +146,25 @@ export function ImageConnectionsPanel({ draft, setDraft }: ImageConnectionsPanel
                     />
                   </label>
                 )}
+                <label className="block">
+                  <span className="text-[11px] text-[#9C988D]">Max parallel requests</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={c.max_parallel ?? ''}
+                    placeholder={String(DEFAULT_MAX_PARALLEL)}
+                    onChange={(e) =>
+                      patch(c.id, {
+                        max_parallel: e.target.value
+                          ? Math.max(1, Math.min(16, Number(e.target.value) || 1))
+                          : undefined,
+                      })
+                    }
+                    title="Simultaneous requests to this host; extra requests wait in a queue."
+                    className={`${inputCls} font-mono tabular-nums`}
+                  />
+                </label>
               </div>
               <p className="mt-1.5 text-[10px] text-[#706D64]">
                 {hostLabel(c.base_url)} · {users.length > 0 ? `used by ${users.join(', ')}` : 'not used yet'}
