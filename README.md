@@ -7,7 +7,7 @@
 **A local-first roleplay client for Windows and Android.**
 Bring your own model, keep your stories on your own devices.
 
-<a href="https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases/download/v0.2.2/Mezzanine_0.2.2_x64-setup.exe"><img src="https://img.shields.io/badge/Download-Windows-D99B3E?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows" height="40" /></a>
+<a href="https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases/download/v0.2.3/Mezzanine_0.2.3_x64-setup.exe"><img src="https://img.shields.io/badge/Download-Windows-D99B3E?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows" height="40" /></a>
 &nbsp;
 <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend"><img src="https://img.shields.io/badge/Get_it_on-Obtainium-6750A4?style=for-the-badge&logo=android&logoColor=white" alt="Get it on Obtainium" height="40" /></a>
 
