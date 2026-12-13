@@ -1,6 +1,7 @@
 mod storage;
 mod sync;
 mod update;
+mod window_drag;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -18,7 +19,8 @@ pub fn run() {
       storage::storage_info,
       storage::storage_pick,
       storage::storage_set,
-      update::install_update
+      update::install_update,
+      window_drag::window_drag
     ])
     .setup(|app| {
       // The window is created here, not from the config, so a chosen data folder
