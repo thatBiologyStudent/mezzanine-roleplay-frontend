@@ -7,6 +7,11 @@ import {
   pacingInstruction,
   storyTimeDiffMinutes,
   storyTimeJumpTooLarge,
+  storyTimeVerdict,
+  advanceStoryTime,
+  storyTimeFromCheck,
+  storyClockPrompt,
+  QUIET_CAST_RULE,
   DEFAULT_STORY_TIME,
 } from './logic';
 import type { ChatMessage, ChatSession, StoryCard, StoryTime, UserPersona } from '../../types';
@@ -108,4 +113,47 @@ test('a large jump is rejected unless the reply itself skips time', () => {
   assert.equal(storyTimeJumpTooLarge(prev, far, 'Days later, the letter arrives.'), false);
   // backwards always rejected
   assert.equal(storyTimeJumpTooLarge(later, prev, '…'), true);
+});
+
+const at = (month: string, day: number, weekday: string, time: string): StoryTime => ({
+  month,
+  day,
+  weekday,
+  time,
+  label: `${month} - Day ${day} - ${weekday} - ${time}`,
+});
+
+test('a readable, plausible tag is kept; missing, backwards or unexplained big jumps get a clock check', () => {
+  const prev = at('October', 13, 'Friday', '06:14');
+  assert.equal(storyTimeVerdict(prev, at('October', 13, 'Friday', '07:20'), 'They ride for an hour.'), 'ok');
+  assert.equal(storyTimeVerdict(prev, null, 'Talk.'), 'check');
+  assert.equal(storyTimeVerdict(prev, at('October', 13, 'Friday', '05:00'), 'Talk.'), 'check');
+  assert.equal(storyTimeVerdict(prev, at('October', 14, 'Saturday', '06:14'), 'They talk.'), 'check');
+  assert.equal(storyTimeVerdict(null, at('October', 13, 'Friday', '06:14'), 'Talk.'), 'ok');
+});
+
+test('advanceStoryTime rolls over midnight, weekdays and month ends', () => {
+  assert.equal(advanceStoryTime(at('October', 13, 'Friday', '06:14'), 65).label, 'October - Day 13 - Friday - 07:19');
+  assert.equal(advanceStoryTime(at('October', 31, 'Sunday', '23:50'), 20).label, 'November - Day 1 - Monday - 00:10');
+  assert.equal(advanceStoryTime(at('December', 31, 'Friday', '12:00'), 24 * 60).label, 'January - Day 1 - Saturday - 12:00');
+  // A made-up calendar keeps its names and just counts days.
+  assert.equal(advanceStoryTime(at('Frostmoon', 3, 'Starday', '22:00'), 180).label, 'Frostmoon - Day 4 - Starday - 01:00');
+});
+
+test('the clock check takes a forward answer and falls back to a few minutes otherwise', () => {
+  const prev = at('October', 13, 'Friday', '06:14');
+  const good = storyTimeFromCheck(prev, '<story_time month="October" day="13" weekday="Friday" time="07:30" />');
+  assert.equal(good.label, 'October - Day 13 - Friday - 07:30');
+  assert.equal(storyTimeFromCheck(prev, 'no idea').label, 'October - Day 13 - Friday - 06:19');
+  assert.equal(
+    storyTimeFromCheck(prev, '<story_time month="October" day="12" weekday="Thursday" time="09:00" />').label,
+    'October - Day 13 - Friday - 06:19'
+  );
+  const prompt = storyClockPrompt(prev, null, 'They ride north.');
+  assert.match(prompt[1].content, /October - Day 13 - Friday - 06:14/);
+  assert.match(prompt[1].content, /They ride north\./);
+});
+
+test('world and group prompts say that present characters need not act every reply', () => {
+  assert.match(QUIET_CAST_RULE, /only when they have something new/);
 });

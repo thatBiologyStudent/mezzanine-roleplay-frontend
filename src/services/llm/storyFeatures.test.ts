@@ -82,6 +82,8 @@ test('prompt carries in-scene relations, progress, open threads and a director n
   assert.match(sys, /- Find the lighthouse key \(bring this back into the story soon\)/);
   assert.doesNotMatch(sys, /Old debt/);
   assert.match(sys, /<thread_open/);
+  assert.match(sys, /Being present does not mean taking part in every reply/);
+  assert.match(sys, /passes over an uneventful stretch/);
   const last = messages[messages.length - 1].content;
   assert.match(last, /Director's note for this reply only/);
   assert.match(last, /Make it rain and have someone knock\./);

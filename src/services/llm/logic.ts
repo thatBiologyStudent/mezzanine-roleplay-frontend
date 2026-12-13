@@ -414,6 +414,13 @@ export const THREAD_FORGOTTEN_AFTER = 20;
 export const THREAD_INSTRUCTION =
   'Track open plot hooks. When the story opens a new goal, promise, mystery or unfinished business that should be followed up later, append on a new line at the very end:\n<thread_open title="Short title, max 8 words" />\nWhen one of the open threads listed under Open Story Threads is clearly completed or settled, append:\n<thread_resolve title="Its exact title" />\nUse these only for real plot hooks, rarely; most replies need neither.';
 
+/** Being in the scene is not a duty to speak in every reply (world and group chats). */
+export const QUIET_CAST_RULE =
+  'Being present does not mean taking part in every reply. Give a character a section only when they have something new ' +
+  'to say or do right now; a character with nothing to add stays in the background or gets at most a passing mention in ' +
+  'the narration. Never restate what a character already said or did in earlier replies just to include them. ' +
+  'Usually one to three characters carry a reply.';
+
 // ---------- Story time ----------
 
 export const MONTH_NAMES = [
@@ -475,9 +482,10 @@ export const STORY_TIME_INSTRUCTION =
   'Keep track of the story\'s own clock. At the very end of every reply, after every other tag, ' +
   'append the current in-story date and time on a new line:\n' +
   '<story_time month="Month name" day="Day of the month" weekday="Weekday name" time="HH:MM" />\n' +
-  'Advance the clock by MINUTES, not hours: one exchange of dialogue is a few minutes at most. ' +
-  'Jump forward (hours, a new day, a new month) ONLY when the scene clearly skips time — sleep, travel, ' +
-  '"the next morning", "days later". Never move the time backwards and never repeat an earlier one.';
+  'Move the clock as far as the reply\'s events take: an exchange of dialogue is a few minutes. When the reply ' +
+  'passes over an uneventful stretch (the hour on the road after a fight, a wait, the walk home, a night\'s sleep), ' +
+  'say so briefly in the prose ("An hour later…", "By the time they reach the gate…") and move the clock by that much. ' +
+  'Never move the time backwards and never repeat an earlier one.';
 
 /** Where the clock starts when a card sets no start time: January - Day 1 - Monday - 12:00. */
 export const DEFAULT_STORY_TIME: StoryTime = {
@@ -488,7 +496,7 @@ export const DEFAULT_STORY_TIME: StoryTime = {
   label: 'January - Day 1 - Monday - 12:00',
 };
 
-/** A reply may not move the clock further than this in one turn, unless the text skips time. */
+/** A clock jump beyond this in one reply gets a second look, unless the text plainly skips time. */
 export const STORY_TIME_MAX_JUMP_MINUTES = 6 * 60;
 
 /** Words that justify a large clock jump (sleep, travel, explicit time skip). */
@@ -513,23 +521,102 @@ export function storyTimeJumpTooLarge(prev: StoryTime, next: StoryTime, replyTex
   return jump > STORY_TIME_MAX_JUMP_MINUTES && !TIME_SKIP_CUES.test(replyText);
 }
 
-/** The model must emit a valid, forward-moving <story_time/>: the reason a rejected reply is resent. */
-export const STORY_TIME_ENFORCE_NOTE =
-  'Your reply was rejected because its <story_time/> tag was missing, unreadable, moved the story\'s ' +
-  'clock backwards, or jumped more than a few hours ahead in a single exchange. Write the reply again, ' +
-  'unchanged in content, and end it with a valid ' +
-  '<story_time month="Month name" day="Day of the month" weekday="Weekday name" time="HH:MM" /> ' +
-  'tag that advances the clock by minutes from its last value (hours only when the scene skips time).';
+/**
+ * Whether a reply's own <story_time/> can be taken as is. 'check' means it is missing, unreadable,
+ * backwards, or a big jump the text doesn't explain: the clock is then worked out separately
+ * (checkStoryClock) instead of regenerating the whole reply.
+ */
+export function storyTimeVerdict(prev: StoryTime | null, next: StoryTime | null, replyText: string): 'ok' | 'check' {
+  if (!next) return 'check';
+  if (!prev) return 'ok';
+  return storyTimeJumpTooLarge(prev, next, replyText) ? 'check' : 'ok';
+}
+
+const MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/** `t` moved forward by `minutes`, rolling over days, weekdays and months (unknown month names just count days up). */
+export function advanceStoryTime(t: StoryTime, minutes: number): StoryTime {
+  const start = Math.max(0, timeToMinutes(t.time));
+  let total = start + Math.max(0, Math.round(minutes));
+  let daysOn = Math.floor(total / (24 * 60));
+  total %= 24 * 60;
+  let month = t.month;
+  let day = t.day;
+  let mi = MONTH_NAMES.indexOf(month);
+  const wi = WEEKDAY_NAMES.indexOf(t.weekday);
+  const weekday = wi >= 0 ? WEEKDAY_NAMES[(wi + daysOn) % 7] : t.weekday;
+  while (daysOn > 0) {
+    day += 1;
+    daysOn -= 1;
+    if (mi >= 0 && day > MONTH_DAYS[mi]) {
+      day = 1;
+      mi = (mi + 1) % 12;
+      month = MONTH_NAMES[mi];
+    }
+  }
+  const time = `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+  return { month, day, weekday, time, label: `${month} - Day ${day} - ${weekday} - ${time}` };
+}
+
+/** Minutes the clock moves when nothing better is known: one ordinary exchange. */
+export const STORY_TIME_FALLBACK_MINUTES = 5;
+
+/**
+ * A short prompt that asks a model where the in-story clock stands after one reply: the reply text
+ * and a few lines of instructions, tiny next to regenerating the reply with the whole context.
+ */
+export function storyClockPrompt(
+  prev: StoryTime,
+  proposed: StoryTime | null,
+  replyText: string
+): { role: 'system' | 'user'; content: string }[] {
+  return [
+    {
+      role: 'system',
+      content:
+        'You keep the in-story clock of a roleplay. Read the reply and decide the date and time at its end. ' +
+        'Talk takes a few minutes; travel, waiting, sleep or a time skip take as long as the text says or implies. ' +
+        'The clock never goes backwards. Answer with exactly one tag and nothing else:\n' +
+        '<story_time month="Month name" day="Day of the month" weekday="Weekday name" time="HH:MM" />',
+    },
+    {
+      role: 'user',
+      content:
+        `The clock stood at ${prev.label} when this reply began.` +
+        (proposed ? `\nThe writer suggested ${proposed.label}; keep it if the reply supports it.` : '') +
+        `\n\n<reply>\n${replyText.slice(-6000)}\n</reply>`,
+    },
+  ];
+}
+
+/**
+ * The checker's answer as the new story time. Anything unreadable, backwards or more than 60 days
+ * on falls back to a few minutes past `prev`, so one bad answer can't wreck the calendar.
+ */
+export function storyTimeFromCheck(prev: StoryTime, answer: string): StoryTime {
+  const tag = /<story_time\b([^>]*)\/?>/i.exec(answer);
+  const attrs: Record<string, string> = {};
+  if (tag) for (const m of tag[1].matchAll(/(\w+)\s*=\s*"([^"]*)"/g)) attrs[m[1].toLowerCase()] = m[2];
+  const next = tag ? parseStoryTimeTag(attrs) : null;
+  if (
+    next &&
+    compareStoryTime(next, prev) > 0 &&
+    storyTimeDiffMinutes(prev, next) <= 60 * 24 * 60
+  ) {
+    return next;
+  }
+  return advanceStoryTime(prev, STORY_TIME_FALLBACK_MINUTES);
+}
 
 // ---------- Pacing ----------
 
 /** What each 1-5 pacing level tells the model (Story tab slider). */
 export const PACING_LEVELS = [
-  'Very slow: linger on the current moment and its atmosphere; let several replies pass before the plot moves at all.',
-  'Slow: small, quiet steps; favour character moments over plot progress.',
-  'Balanced: let the plot advance at a natural, unhurried pace.',
-  'Quick: move the story noticeably forward in this reply.',
-  'Brisk: push the plot ahead; do not linger, bring in the next development.',
+  'Very slow: linger on the current moment and its atmosphere; let several replies pass before the plot moves at all. Skip time only when the characters do (sleep, a long journey).',
+  'Slow: small, quiet steps; favour character moments over plot progress. Skip time only when the characters do.',
+  'Balanced: let the plot advance at a natural, unhurried pace; pass over short uneventful stretches (a walk, a wait) in a sentence.',
+  'Quick: move the story noticeably forward in this reply; skip uneventful stretches (travel, waiting) and pick up at the next moment that matters.',
+  'Brisk: push the plot ahead; do not linger, skip straight past travel and waiting to the next development.',
 ];
 
 /** Short names for the pacing slider ticks, same order as PACING_LEVELS. */
@@ -1440,6 +1527,7 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
           const tpl = adv.group_main_prompt.trim();
           const parts = tpl ? [replaceMacros(tpl, castNames.join(', '), userName)] : [];
           parts.push(`Characters in this scene: ${castNames.join(', ')}.`);
+          parts.push(QUIET_CAST_RULE);
           return parts;
         }
         const tpl = isWorld ? adv.world_main_prompt : adv.character_main_prompt;
@@ -1515,6 +1603,7 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
               .join('\n')}\nThese people are not here. They do not appear, speak or act in this scene unless ${userName} goes to them or calls for them, or the story gives a clear reason for them to arrive; if one does arrive, show the arrival. Only the people listed under In the Current Scene are present.`
           );
         }
+        if (active.length > 0) parts.push(QUIET_CAST_RULE);
         if (roster.length > 0) {
           parts.push(
             'Everyone listed above already exists in this story. Never announce them with a <new_npc> tag, even when they appear for the first time; use their exact names.'
