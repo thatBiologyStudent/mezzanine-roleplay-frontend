@@ -73,6 +73,8 @@ export interface StoryCard {
   message_style?: MessageStyle;
   /** Where the story's clock starts for new chats on this card; unset = January - Day 1 - Monday - 12:00. */
   story_start?: StoryTime;
+  /** Art style for this card's portraits and as fallback for its chats' images; unset = global default. */
+  art_style_id?: string;
   /** The persona last used with this card; new chats start with it. */
   preferred_persona_id?: string;
   /** Per persona: how that persona's story in this card is going (injected into prompts). */
@@ -236,6 +238,15 @@ export interface NpcRelation {
   updated_at: number;
 }
 
+/** Story state as of a branch length, so a rewind can restore it. Legacy entries only carry `text` (= summary). */
+export interface StateSnapshot {
+  msg_count: number;
+  at: number;
+  summary?: string;
+  /** The persona's progress note on the scene card. */
+  progress?: string;
+}
+
 export interface ChatSession {
   id: string;
   card_id: string;
@@ -289,6 +300,14 @@ export interface ChatSession {
   current_story_time?: StoryTime;
   /** How quickly the story moves through its plot: 1 = linger, 5 = brisk. Default 3. */
   pacing?: number;
+  /** How the world treats the player: -2 = hostile, 0 = neutral (no injection), +2 = gentle. Default 0. */
+  hostility?: number;
+  /** Art style for this chat's images; unset = use the global default from Settings. */
+  art_style_id?: string;
+  /** Story-state snapshots at each scan, so a rewind can restore summary/progress as of that point. */
+  state_history?: StateSnapshot[];
+  /** @deprecated use state_history; older builds stored only the summary text here. */
+  summary_history?: { msg_count: number; text: string; at: number }[];
   created_at: number;
   updated_at: number;
 }
@@ -460,6 +479,8 @@ export interface AdvancedPromptSettings {
   semantic_memory: boolean;
   /** At most this many recent chat messages go with each request (0 = as many as fit the context). */
   max_history_messages: number;
+  /** Art style new chats start with for images; 'none' or unknown = no style. Required: an optional field would leak undefined into AdvancedPromptPanel's string-key union. */
+  default_art_style_id: string;
 }
 
 export interface SamplingParams {
@@ -560,6 +581,15 @@ export interface SogniImageConfig {
   mature_default_applied?: boolean;
 }
 
+/** A named art style for image generation; `prompt` is the style directive added to image prompts. */
+export interface ArtStyle {
+  id: string;
+  label: string;
+  prompt: string;
+  /** Preset styles ship with the app and can't be deleted; custom ones can. */
+  preset?: boolean;
+}
+
 export interface ImageProfileConfig {
   backend: ImageBackendType;
   /** Image connection for the active backend; its URL and key win over the backend fields. */
@@ -586,6 +616,8 @@ export interface AppSettings {
   spicy_text_profile: SpicyTextProfile;
   image_profile: ImageProfileConfig;
   spicy_image_profile: ImageProfileConfig;
+  /** Selectable art styles for image generation; presets plus user-added customs. */
+  art_styles: ArtStyle[];
   saved_text_models: SavedTextModel[];
   saved_image_models: SavedImageModel[];
   /** Image provider accounts that the image profiles and saved image models point to. */

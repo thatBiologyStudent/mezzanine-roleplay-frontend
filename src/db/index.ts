@@ -18,6 +18,7 @@ import { DEFAULT_ADVANCED_SETTINGS, normalizeAdvancedSettings } from '../service
 import { adoptPrimaryProvider, deriveImageConnections, deriveTextConnections } from '../services/llm/presets';
 import type {
   AppSettings,
+  ArtStyle,
   ChatMessage,
   ChatSession,
   Lorebook,
@@ -73,6 +74,47 @@ export const DEFAULT_COMFY_WORKFLOW = JSON.stringify(
   null,
   2
 );
+
+/** Built-in art styles for image generation. Presets can't be deleted; customs are user-added. */
+export const DEFAULT_ART_STYLES: ArtStyle[] = [
+  { id: 'none', label: 'None', prompt: '', preset: true },
+  {
+    id: 'anime',
+    label: 'Anime',
+    prompt: 'anime style, cel shading, vibrant colors, clean lineart, detailed anime illustration',
+    preset: true,
+  },
+  {
+    id: 'semi-realistic',
+    label: 'Semi-realistic',
+    prompt: 'semi-realistic digital painting, soft cinematic lighting, detailed faces, 8k, sharp focus',
+    preset: true,
+  },
+  {
+    id: 'oil-painterly',
+    label: 'Oil painterly',
+    prompt: 'oil painting, visible brush strokes, rich texture, classical composition, warm palette, masterpiece',
+    preset: true,
+  },
+  {
+    id: 'comic',
+    label: 'Comic / graphic novel',
+    prompt: 'comic book art, bold ink outlines, flat colors with halftone shading, dynamic panel composition, graphic novel illustration',
+    preset: true,
+  },
+  {
+    id: 'dark-fantasy',
+    label: 'Dark fantasy',
+    prompt: 'dark fantasy art, dramatic chiaroscuro lighting, muted desaturated palette, ominous atmosphere, intricate details',
+    preset: true,
+  },
+  {
+    id: 'watercolor',
+    label: 'Watercolor',
+    prompt: 'watercolor painting, soft bleeding washes, delicate linework, paper texture, gentle pastel tones',
+    preset: true,
+  },
+];
 
 export const DEFAULT_SETTINGS: AppSettings = {
   id: 'app_settings',
@@ -267,6 +309,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   text_connections: [],
   saved_image_models: [],
   image_connections: [],
+  art_styles: DEFAULT_ART_STYLES,
   task_models: {},
   advanced: DEFAULT_ADVANCED_SETTINGS,
 };
@@ -306,6 +349,8 @@ export function normalizeSettings(stored: Partial<AppSettings> | undefined | nul
     spicy_image_profile: withProfile(stored.spicy_image_profile, DEFAULT_SETTINGS.spicy_image_profile),
     saved_text_models: stored.saved_text_models ?? [],
     saved_image_models: stored.saved_image_models ?? [],
+    // Presets always come from the current defaults (so new presets appear on upgrade); customs carry over.
+    art_styles: [...DEFAULT_ART_STYLES, ...(stored.art_styles ?? []).filter((s) => s && !s.preset)],
     task_models: stored.task_models ?? {},
     advanced: normalizeAdvancedSettings(stored.advanced),
   };

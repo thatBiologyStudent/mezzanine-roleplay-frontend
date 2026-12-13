@@ -78,6 +78,7 @@ export const DEFAULT_ADVANCED_SETTINGS: AdvancedPromptSettings = {
   consolidate_maintenance: true,
   semantic_memory: false,
   max_history_messages: 0,
+  default_art_style_id: 'none',
 };
 
 /** Merge stored advanced settings with defaults so new fields / blocks appear after upgrades. */

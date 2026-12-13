@@ -40,6 +40,7 @@ import { useToast } from '../ui/ToastProvider';
 import { AdvancedPromptPanel } from './AdvancedPromptPanel';
 import { ImageProfileEditor } from './ImageProfileEditor';
 import { ImageConnectionsPanel } from './ImageConnectionsPanel';
+import { ArtStylesPanel } from './ArtStylesPanel';
 import { ModelCombobox } from '../ui/ModelCombobox';
 import { ModelLibraryPanel } from './ModelLibraryPanel';
 import { ConnectionsPanel } from './ConnectionsPanel';
@@ -852,6 +853,7 @@ export function SettingsModal({
               </div>
 
               <ImageConnectionsPanel draft={draft} setDraft={setDraft} />
+              <ArtStylesPanel draft={draft} setDraft={setDraft} />
               <ImageProfileEditor
                 connections={draft.image_connections}
                 idPrefix="sfw"

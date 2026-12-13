@@ -12,6 +12,7 @@ import type {
   MemoryEntry,
   StoryCard,
   StoryThread,
+  StateSnapshot,
   StoryTime,
   UserPersona,
 } from '../../types';
@@ -77,6 +78,64 @@ export function getActiveBranchMessages(
   }
 
   return path;
+}
+
+/** One story-state snapshot per scan, capped so long chats don't grow the record without bound. */
+export const STATE_HISTORY_MAX = 25;
+
+/** Append a state snapshot; oldest entries drop off past the cap. */
+export function withStateSnapshot(
+  history: StateSnapshot[] | undefined,
+  msgCount: number,
+  at: number,
+  patch: Partial<Pick<StateSnapshot, 'summary' | 'progress'>>
+): StateSnapshot[] {
+  const next = [...(history ?? []), { msg_count: msgCount, at, ...patch }];
+  return next.length > STATE_HISTORY_MAX ? next.slice(next.length - STATE_HISTORY_MAX) : next;
+}
+
+/**
+ * Merge every snapshot at or before `msgCount` in order: later entries win per field.
+ * `summary_at` is the branch length of the newest entry that set the summary.
+ * Legacy `{ text }` entries (from summary_history) count as the summary.
+ */
+export function stateAt(
+  history: (StateSnapshot | { msg_count: number; text: string; at: number })[] | undefined,
+  msgCount: number
+): { summary?: string; progress?: string; summary_at?: number } {
+  const out: { summary?: string; progress?: string; summary_at?: number } = {};
+  for (const s of history ?? []) {
+    if (s.msg_count > msgCount) continue;
+    const rec = s as StateSnapshot & { text?: string };
+    if (rec.summary !== undefined) {
+      out.summary = rec.summary;
+      out.summary_at = rec.msg_count;
+    } else if (typeof rec.text === 'string') {
+      out.summary = rec.text;
+      out.summary_at = rec.msg_count;
+    }
+    if (rec.progress !== undefined) out.progress = rec.progress;
+  }
+  return out;
+}
+
+/** Every message in the tree below `rootId` (the root itself excluded), via parent_id links. */
+export function collectDescendantIds(allMessages: ChatMessage[], rootId: string): Set<string> {
+  const toDelete = new Set<string>();
+  let added = true;
+  while (added) {
+    added = false;
+    for (const m of allMessages) {
+      if (m.parent_id && m.parent_id === rootId && !toDelete.has(m.id)) {
+        toDelete.add(m.id);
+        added = true;
+      } else if (m.parent_id && toDelete.has(m.parent_id) && !toDelete.has(m.id)) {
+        toDelete.add(m.id);
+        added = true;
+      }
+    }
+  }
+  return toDelete;
 }
 
 export const CONTINUE_REPLY_INSTRUCTION =
@@ -627,6 +686,28 @@ export function pacingInstruction(pacing: number | undefined): string {
   if (pacing === undefined) return '';
   const level = Math.min(5, Math.max(1, Math.round(pacing)));
   return `Pacing (${level}/5): ${PACING_LEVELS[level - 1]}`;
+}
+
+// ---------- Hostility ----------
+
+/** What each -2…+2 hostility level tells the model (Story tab slider). Index = level + 2. */
+export const HOSTILITY_LEVELS = [
+  'Hostile: the world actively opposes {{user}}. NPCs argue, scheme, ambush or attack; plans fail and mistakes have real, permanent consequences. Do not let the world roll over for the player.',
+  'Resistant: NPCs are skeptical and push back on {{user}}\'s plans; the world creates friction, obstacles and people who disagree. Opposition should feel earned, not cartoonish.',
+  '',
+  'Accommodating: most NPCs agree with {{user}} most of the time and the world offers little resistance; keep only light, believable friction.',
+  'Gentle: no resistance at all. Everyone agrees with {{user}}, the world is accommodating, and conflict arises only when {{user}} explicitly seeks it.',
+];
+
+/** Short names for the hostility slider ticks, same order as HOSTILITY_LEVELS. */
+export const HOSTILITY_NAMES = ['Hostile', 'Resistant', 'Neutral', 'Accommodating', 'Gentle'];
+
+/** "Hostility (-2…+2): …" from the chat's slider; empty at 0 so the model default applies. */
+export function hostilityInstruction(hostility: number | undefined): string {
+  if (hostility === undefined) return '';
+  const level = Math.min(2, Math.max(-2, Math.round(hostility)));
+  if (level === 0) return '';
+  return `World attitude (${level > 0 ? '+' : ''}${level}/2): ${HOSTILITY_LEVELS[level + 2]}`;
 }
 
 /** "Write about 250-450 words" from the settings; empty when turned off. */
@@ -1760,6 +1841,7 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
     formattingActive ? `${FORMATTING_REMINDER}\n${adv.formatting_rules.trim()}` : '',
     responseLengthInstruction(adv),
     pacingInstruction(chat.pacing),
+    hostilityInstruction(chat.hostility),
     bannedPromptSection(parseBannedList(adv.banned_phrases)),
   ].filter(Boolean);
   const postHistoryMsg: OpenAIMessage | null =
