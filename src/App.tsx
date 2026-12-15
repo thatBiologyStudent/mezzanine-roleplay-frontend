@@ -23,6 +23,7 @@ import { classifyImportFile, hasFiles } from './services/platform/fileDrop';
 import { buildPortraitPrompt, extractSceneImagePrompt, generateImageWithProfile } from './services/image';
 import {
   completeText,
+  parseModelJson,
   runCharacterStateUpdate,
   runKeywordFixScan,
   runMaintenanceScan,
@@ -30,7 +31,16 @@ import {
   runRollingSummary,
   streamChatCompletion,
 } from './services/llm/client';
-import { scanForNewEntries, unknownNameCandidates } from './services/llm/npcScan';
+import { scanForNewEntries, unknownNameCandidates, withSpeakers } from './services/llm/npcScan';
+import {
+  minutesOnStep,
+  parsePlan,
+  parsePlanQuestions,
+  planProgress,
+  planPrompt,
+  planQuestionsPrompt,
+  storySoFar,
+} from './services/llm/storyPlan';
 import { enforceBannedPhrases, findBannedHits, parseBannedList } from './services/llm/bannedPhrases';
 import {
   assemblePromptMessages,
@@ -76,6 +86,8 @@ import { recordSentPrompt } from './services/llm/promptLog';
 import { recallSimilarity, useEmbedderState } from './services/memory/recall';
 import { loadEmbedder } from './services/memory/semantic';
 import { UpdateBanner } from './components/ui/UpdateBanner';
+import { WhatsNewModal } from './components/modals/WhatsNewModal';
+import { LAST_SEEN_KEY, NEW_DOT_MS, UPDATED_AT_KEY, WHATS_NEW, startupDecision, type WhatsNewEntry } from './whatsNew';
 import {
   getImageProfileModel,
   isEffectiveSpicyMode,
@@ -84,6 +96,7 @@ import {
   resolveCardArtStyle,
   resolveChatArtStyle,
   resolveTaskTextModel,
+  findSavedTextModel,
   resolveUtilityTextProvider,
 } from './services/llm/presets';
 import { configureProviderConcurrency, DEFAULT_MAX_PARALLEL } from './services/platform/http';
@@ -121,6 +134,41 @@ function StudioShell() {
   const [rightDrawerOpen, setRightDrawerOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('card');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // What's new: shown once after an update; the sidebar button reopens it.
+  const [whatsNew, setWhatsNew] = useState<{ entries: WhatsNewEntry[]; afterUpdate: boolean } | null>(null);
+  const [whatsNewDot, setWhatsNewDot] = useState(() => {
+    const at = Number(localStorage.getItem(UPDATED_AT_KEY) || 0);
+    return at > 0 && Date.now() - at < NEW_DOT_MS;
+  });
+  const whatsNewChecked = useRef(false);
+  useEffect(() => {
+    if (!dbReady || whatsNewChecked.current) return;
+    whatsNewChecked.current = true;
+    void (async () => {
+      // No stored version but cards or chats already there: an update from before What's new existed.
+      let lastSeen = localStorage.getItem(LAST_SEEN_KEY);
+      if (!lastSeen && ((await db.cards.count()) > 0 || (await db.chats.count()) > 0)) lastSeen = '0.0.0';
+      const decision = startupDecision(lastSeen, __APP_VERSION__);
+      if (decision.kind === 'none') return;
+      if (decision.kind === 'show') {
+        setWhatsNew({ entries: decision.entries, afterUpdate: true });
+        return;
+      }
+      if (decision.kind === 'updated-silently') {
+        localStorage.setItem(UPDATED_AT_KEY, String(Date.now()));
+        setWhatsNewDot(true);
+      }
+      localStorage.setItem(LAST_SEEN_KEY, __APP_VERSION__);
+    })();
+  }, [dbReady]);
+  const closeWhatsNew = () => {
+    if (whatsNew?.afterUpdate) {
+      localStorage.setItem(LAST_SEEN_KEY, __APP_VERSION__);
+      localStorage.setItem(UPDATED_AT_KEY, String(Date.now()));
+      setWhatsNewDot(true);
+    }
+    setWhatsNew(null);
+  };
   const [personasOpen, setPersonasOpen] = useState(false);
   const [lorebookManagerOpen, setLorebookManagerOpen] = useState(false);
   const [cardexOpen, setCardexOpen] = useState(false);
@@ -1513,10 +1561,18 @@ function StudioShell() {
       const roster = getChatRoster(card, chat);
       const places = getChatLocations(card, chat).map((l) => l.location.name);
       const knownNames = [...roster.map((r) => r.npc.name), ...places, card.name, persona.name];
-      const candidates = [...new Set([...(opts.extraCandidates ?? []), ...unknownNameCandidates(content, knownNames)])];
+      // People with their own [Name] section but no cast entry: always added (the model only describes them).
+      const speakers = [
+        ...new Set([
+          ...(opts.extraCandidates ?? []),
+          ...unannouncedSpeakers(content, { personaName: persona.name, announced: [] }),
+        ]),
+      ].filter((name) => !findKnownNpc(name, roster));
+      const candidates = [...new Set([...speakers, ...unknownNameCandidates(content, knownNames)])];
       // The automatic pass skips the model call when no unfamiliar name turns up.
       if (!opts.manual && candidates.length === 0) return;
       const parent = opts.manual && message.parent_id ? await db.messages.get(message.parent_id) : undefined;
+      // If the model call fails, the [Name] speakers still join (without a description).
       const found = await scanForNewEntries({
         ...utility,
         reply: content,
@@ -1525,6 +1581,11 @@ function StudioShell() {
         knownPlaces: places,
         personaName: persona.name,
         candidates,
+        speakers,
+      }).catch((err) => {
+        if (speakers.length === 0) throw err;
+        console.warn('NPC scan failed; adding the speakers without a description', err);
+        return { npcs: withSpeakers([], speakers), places: [] };
       });
 
       const latest = (await db.chats.get(chat.id)) ?? chat;
@@ -1595,18 +1656,25 @@ function StudioShell() {
       regenReason?: string;
       continueScene?: boolean;
       direction?: string;
+      /** Write my own opening: the user's description of the start; written by the card-creation model. */
+      opening?: string;
       /** Retry in place: reuse this message id instead of creating a sibling. */
       reuseMessageId?: string;
     } = {}
   ) => {
     const { scene: card, group: groupCards, all: castCards } = resolveChatCast(primaryCard, chat);
     const spicyFlag = isEffectiveSpicyMode(settings, chat);
-    const { provider, sampling, spicyAppendix: appendix, savedModel } = resolveActiveTextProvider(
-      settings,
-      spicyFlag,
-      chat
-    );
-    const omitSampling = savedModel?.omit_sampling_params === true;
+    const active = resolveActiveTextProvider(settings, spicyFlag, chat);
+    const { sampling, spicyAppendix: appendix, savedModel } = active;
+    let provider = active.provider;
+    let omitSampling = savedModel?.omit_sampling_params === true;
+    const opening = opts.opening?.trim() || undefined;
+    if (opening) {
+      // Openings come from the card-creation model (usually the best writer), not the chat model.
+      const writer = resolveTaskTextModel(settings, 'creation', spicyFlag, chat);
+      provider = { ...provider, base_url: writer.baseUrl, api_key: writer.apiKey, model: writer.model };
+      omitSampling = findSavedTextModel(settings, settings.task_models?.creation)?.omit_sampling_params === true;
+    }
 
     const isLocal =
       provider.base_url.includes('127.0.0.1') || provider.base_url.includes('localhost');
@@ -1634,6 +1702,7 @@ function StudioShell() {
       regen_note: opts.regenReason?.trim() || undefined,
       respond_as: opts.respondAs || undefined,
       director_note: opts.direction?.trim() || undefined,
+      opening_note: opening,
     };
 
     const nextActiveChildren = {
@@ -1669,6 +1738,7 @@ function StudioShell() {
       regenReason: opts.regenReason,
       continueScene: opts.continueScene,
       direction: opts.direction,
+      opening,
     });
 
     const controller = new AbortController();
@@ -1727,7 +1797,7 @@ function StudioShell() {
         },
       });
 
-      const { cleanContent, spawnedNpcs, spawnedLocations, sceneImagePrompt, threadsOpened, threadsResolved, movedTo, malformedTags, storyTime: taggedStoryTime } =
+      const { cleanContent, spawnedNpcs, spawnedLocations, sceneImagePrompt, threadsOpened, threadsResolved, movedTo, malformedTags, planStepDone, storyTime: taggedStoryTime } =
         parseStructuredTags(finalRaw);
       if (malformedTags.length > 0) {
         const what: Record<string, string> = {
@@ -1737,6 +1807,7 @@ function StudioShell() {
           move_to: 'scene move',
           thread_open: 'story thread',
           thread_resolve: 'resolved thread',
+          plan_step_done: 'story plan step',
         };
         notify({
           type: 'warning',
@@ -1748,7 +1819,8 @@ function StudioShell() {
       // missing, backwards or a big unexplained jump, a short separate call reads the reply and sets the
       // clock (the reply itself is kept: regenerating it would resend the whole context).
       const tracking = chat.story_time_enabled !== false;
-      const baseStoryTime = chat.current_story_time ?? null;
+      // An opening starts the clock: whatever time it gives is taken as the start.
+      const baseStoryTime = opening ? null : (chat.current_story_time ?? null);
       let storyTime = taggedStoryTime;
       if (tracking && storyTimeVerdict(baseStoryTime, taggedStoryTime, cleanContent) === 'check') {
         const prev = baseStoryTime ?? taggedStoryTime;
@@ -1768,7 +1840,7 @@ function StudioShell() {
               reasoningEffort: 'low',
               timeoutMs: 30000,
             });
-            storyTime = storyTimeFromCheck(prev, answer);
+            storyTime = storyTimeFromCheck(prev, answer, cleanContent);
           } catch {
             storyTime = advanceStoryTime(prev, STORY_TIME_FALLBACK_MINUTES);
           }
@@ -1895,10 +1967,30 @@ function StudioShell() {
         spawned_location_names: spawnedLocationNames.length > 0 ? spawnedLocationNames : undefined,
         updated_at: Date.now(),
       };
+      // Story plan: the reply finished the current step.
+      const plan = chat.story_plan;
+      const planBefore = plan ? planProgress(plan, historyBranch) : null;
+      if (plan && planBefore && planStepDone && !planBefore.done) {
+        finalizedMsg.plan_advance = { plan_id: plan.id, steps: 1 };
+      }
       await db.messages.put(finalizedMsg);
+      if (plan && planBefore && finalizedMsg.plan_advance) {
+        const nextIndex = planBefore.current + 1;
+        notify(
+          nextIndex >= plan.steps.length
+            ? { type: 'success', title: 'Story arc complete', description: 'Every step of the story plan has happened.' }
+            : { type: 'info', title: `Story plan: step ${nextIndex + 1} of ${plan.steps.length} begins`, description: 'See the Story tab.' }
+        );
+      }
       if (tracking && storyTime) {
         await db.chats.update(chat.id, { current_story_time: storyTime });
         freshChat = { ...freshChat, current_story_time: storyTime };
+      }
+      // A custom opening of a world chat decides who is on stage, as a card greeting does.
+      if (opening && card.type === 'world' && card.npcs.length > 0) {
+        const presence = openingScenePresence(card.npcs, finalizedMsg.content);
+        await db.chats.update(chat.id, { npc_scene_overrides: presence });
+        freshChat = { ...freshChat, npc_scene_overrides: presence };
       }
 
       // World Mode: catch characters and places the model introduced without a tag, in the background.
@@ -2165,6 +2257,7 @@ function StudioShell() {
       regenReason: reason,
       respondAs: message.respond_as,
       direction: message.director_note,
+      opening: message.opening_note,
       // A reply that followed an empty send (no user message before it) keeps that framing.
       continueScene: historyBefore.length > 0 && historyBefore[historyBefore.length - 1].role !== 'user',
     });
@@ -2338,6 +2431,79 @@ function StudioShell() {
         ? { npc_scene_overrides: openingScenePresence(openingNpcs, target.content) }
         : {}),
     });
+  };
+
+  // ---------- Story planner (Story tab) ----------
+
+  /** The chat's own model (incl. Spicy and the per-chat switch) and the story so far, for the planner. */
+  const planningInput = () => {
+    if (!activeCard || !activeChat) return null;
+    const card = sceneCard ?? activeCard;
+    const spicy = isEffectiveSpicyMode(settings, activeChat);
+    const { provider } = resolveActiveTextProvider(settings, spicy, activeChat);
+    const story = storySoFar({
+      card,
+      persona: activePersona,
+      chat: activeChat,
+      branch: branchMessages,
+      cast: getChatRoster(card, activeChat).map((r) => r.npc.name),
+      places: getChatLocations(card, activeChat).map((l) => l.location.name),
+    });
+    return { model: { baseUrl: provider.base_url, apiKey: provider.api_key, model: provider.model }, story };
+  };
+
+  const handlePlanQuestions = async (): Promise<string[]> => {
+    const input = planningInput();
+    if (!input) return [];
+    const raw = await completeText({ ...input.model, messages: planQuestionsPrompt(input.story), temperature: 0.7, maxTokens: 1500 });
+    const questions = parsePlanQuestions(parseModelJson(raw));
+    if (questions.length === 0) throw new Error('The model asked no questions. Try again, or use YOLO.');
+    return questions;
+  };
+
+  /** `answers` null = YOLO. */
+  const handleCreatePlan = async (questions: string[], answers: string | null): Promise<void> => {
+    const input = planningInput();
+    if (!input || !activeChat) return;
+    const raw = await completeText({
+      ...input.model,
+      messages: planPrompt(input.story, questions, answers),
+      temperature: 0.8,
+      maxTokens: 4000,
+      timeoutMs: 180_000,
+    });
+    const plan = parsePlan(
+      parseModelJson(raw),
+      () => `plan-${crypto.randomUUID().slice(0, 8)}`,
+      Date.now(),
+      activeChat.story_time_enabled !== false ? activeChat.current_story_time : undefined
+    );
+    await db.chats.update(activeChat.id, { story_plan: plan, updated_at: Date.now() });
+    notify({ type: 'success', title: 'Story arc planned', description: `${plan.steps.length} steps. The first one starts now.` });
+  };
+
+  /** Skip step: the newest message on screen counts as finishing the current step. */
+  const handleSkipPlanStep = async () => {
+    const plan = activeChat?.story_plan;
+    const leaf = branchMessages[branchMessages.length - 1];
+    if (!plan || !leaf || planProgress(plan, branchMessages).done) return;
+    const steps = leaf.plan_advance?.plan_id === plan.id ? leaf.plan_advance.steps + 1 : 1;
+    await db.messages.update(leaf.id, { plan_advance: { plan_id: plan.id, steps }, updated_at: Date.now() });
+  };
+
+  const storyPlanView = (() => {
+    const plan = activeChat?.story_plan;
+    if (!plan || !activeChat) return null;
+    const progress = planProgress(plan, branchMessages);
+    const clockOn = activeChat.story_time_enabled !== false;
+    return { plan, progress, minutesSpent: clockOn ? minutesOnStep(progress, activeChat.current_story_time ?? null) : null, clockOn };
+  })();
+
+  /** Write my own opening: a new first message written from the user's description, next to the card's greetings. */
+  const handleWriteOpening = async (description: string) => {
+    if (!activeCard || !activeChat || isStreaming || !description.trim()) return;
+    const chat = await rewindClockFor(activeChat, []);
+    await streamAssistantTurn(chat, activeCard, [], null, { opening: description });
   };
 
   const handleEditMessage = async (messageId: string, newContent: string) => {
@@ -2769,6 +2935,9 @@ function StudioShell() {
       onOpenLorebooks={() => setLorebookManagerOpen(true)}
       onOpenPersonas={() => setPersonasOpen(true)}
       onOpenCardex={() => setCardexOpen(true)}
+      appVersion={__APP_VERSION__}
+      whatsNewDot={whatsNewDot}
+      onOpenWhatsNew={() => setWhatsNew({ entries: WHATS_NEW, afterUpdate: false })}
       onCloseMobile={() => setLeftDrawerOpen(false)}
     />
   );
@@ -2827,6 +2996,14 @@ function StudioShell() {
           npc,
           dropped
         );
+      }}
+      storyPlan={storyPlanView}
+      canSkipPlanStep={branchMessages.length > 0}
+      onPlanQuestions={handlePlanQuestions}
+      onCreatePlan={handleCreatePlan}
+      onSkipPlanStep={() => void handleSkipPlanStep()}
+      onDropPlan={() => {
+        if (activeChat) void db.chats.update(activeChat.id, { story_plan: undefined, updated_at: Date.now() });
       }}
       onAddLocation={handleAddLocation}
       onDeleteLocation={handleDeleteLocation}
@@ -2939,6 +3116,7 @@ function StudioShell() {
         onDeleteMessage={handleDeleteMessage}
         onRewindToMessage={handleRewindToMessage}
         onVisualizeMessage={(msg, customPrompt) => void visualizeMessage(msg, customPrompt)}
+        onWriteOpening={(description) => void handleWriteOpening(description)}
         onScanMessage={
           activeCard?.type === 'world'
             ? (msg) => void scanMessageForNewEntries(msg.id, { manual: true })
@@ -3097,6 +3275,14 @@ function StudioShell() {
           onSave={handleSaveCard}
           onDelete={cardEditorState.card ? handleDeleteCard : undefined}
           onClose={() => setCardEditorState({ open: false, card: null, initialType: 'character' })}
+        />
+      )}
+      {whatsNew && (
+        <WhatsNewModal
+          entries={whatsNew.entries}
+          afterUpdate={whatsNew.afterUpdate}
+          currentVersion={__APP_VERSION__}
+          onClose={closeWhatsNew}
         />
       )}
     </div>

@@ -1,0 +1,83 @@
+/**
+ * Release notes shown in the app ("What's new"). Add an entry here in mezzanine-dev for every
+ * release, before it is merged to live (see RELEASING.md); release.ps1 refuses to build without one.
+ * Every new feature gets a `where`: how to find it in the app.
+ */
+export interface WhatsNewItem {
+  text: string;
+  /** Where to find it, e.g. "Story tab → Plan a story arc". */
+  where?: string;
+}
+
+export interface WhatsNewEntry {
+  version: string;
+  title: string;
+  items: WhatsNewItem[];
+}
+
+/** Newest first. */
+export const WHATS_NEW: WhatsNewEntry[] = [
+  {
+    version: '0.3.1',
+    title: 'Story plans, your own openings, and a sharper story clock',
+    items: [
+      {
+        text: 'Plan a story arc: the AI asks what kind of story you want next (or you hit YOLO) and plans a few steps, each with a rough length in story time. It steers the story there; you only see each step once it begins.',
+        where: 'Right panel → Story tab → Plan a story arc',
+      },
+      {
+        text: 'Write your own opening: describe how the story should start and the AI writes the first message, as another swipe next to the card\'s greetings. It uses your card-creation model.',
+        where: 'A new chat, below the first message → Write my own opening…',
+      },
+      {
+        text: 'The scan now always picks up characters who speak under their own [Name] heading but have no cast entry yet.',
+        where: 'Message menu → Scan for new characters (also runs after replies)',
+      },
+      {
+        text: 'The story clock catches a day that jumps without reason (Day 6 12:30 → Day 7 12:40) and weekdays that don\'t match the day, and repairs them.',
+      },
+      {
+        text: 'This window: what changed in each update, and where to find it.',
+        where: 'Bottom of the left sidebar → What\'s new',
+      },
+    ],
+  },
+];
+
+/** Compare dotted versions numerically: 0.2.10 > 0.2.9. A missing part counts as 0. */
+export function compareVersions(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split(/[.-]/).map((x) => parseInt(x, 10) || 0);
+  const pb = b.replace(/^v/i, '').split(/[.-]/).map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d !== 0) return d < 0 ? -1 : 1;
+  }
+  return 0;
+}
+
+/** Entries newer than `lastSeen`, up to and including `current`, newest first. */
+export function entriesSince(lastSeen: string, current: string, entries: WhatsNewEntry[] = WHATS_NEW): WhatsNewEntry[] {
+  return entries
+    .filter((e) => compareVersions(e.version, lastSeen) > 0 && compareVersions(e.version, current) <= 0)
+    .sort((a, b) => compareVersions(b.version, a.version));
+}
+
+export const LAST_SEEN_KEY = 'mezzanine.lastSeenVersion';
+export const UPDATED_AT_KEY = 'mezzanine.updatedAt';
+/** The sidebar button shows a dot for this long after an update. */
+export const NEW_DOT_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * What to do on startup: 'first-install' (store silently), 'show' (with the entries) or 'none'.
+ * An update with no notes for the versions in between stores the version without showing anything.
+ */
+export function startupDecision(
+  lastSeen: string | null,
+  current: string,
+  entries: WhatsNewEntry[] = WHATS_NEW
+): { kind: 'first-install' } | { kind: 'none' } | { kind: 'show'; entries: WhatsNewEntry[] } | { kind: 'updated-silently' } {
+  if (!lastSeen) return { kind: 'first-install' };
+  if (compareVersions(current, lastSeen) <= 0) return { kind: 'none' };
+  const fresh = entriesSince(lastSeen, current, entries);
+  return fresh.length > 0 ? { kind: 'show', entries: fresh } : { kind: 'updated-silently' };
+}

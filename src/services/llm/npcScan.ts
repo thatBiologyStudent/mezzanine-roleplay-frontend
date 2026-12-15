@@ -70,7 +70,10 @@ export async function scanForNewEntries(params: {
   knownPlaces: string[];
   personaName: string;
   candidates: string[];
+  /** Names that have their own `[Name]` section in the reply but no cast entry: always kept. */
+  speakers?: string[];
 }): Promise<{ npcs: ScannedNpc[]; places: ScannedPlace[] }> {
+  const speakers = params.speakers ?? [];
   const raw = await completeText({
     baseUrl: params.baseUrl,
     apiKey: params.apiKey,
@@ -86,11 +89,13 @@ People: list every NAMED person who appears in the scene (speaks, acts or is pre
 
 Places: list every NAMED place the scene is in, moves to, or describes as a setting (a tavern, a district, a ship's deck with a name) that is not in the known places. Not places only mentioned in passing, and not generic ones ("the street"). For each, a one- or two-sentence description from the text.
 
+Every name under "Speakers with their own section" speaks or acts in the reply and is not in the cast yet: always include each of them under "npcs" with a description.
+
 Answer with JSON only: {"npcs":[{"name":"Full Name","desc":"…","visual":"…"}],"places":[{"name":"Place Name","desc":"…"}]} with empty lists when nothing new appears.`,
       },
       {
         role: 'user',
-        content: `# Known cast\n${params.knownNames.join(', ') || '(none)'}\n\n# Known places\n${params.knownPlaces.join(', ') || '(none)'}\n\n# Capitalised words worth checking\n${params.candidates.join(', ') || '(none)'}\n\n${params.context ? `# Earlier\n${params.context}\n\n` : ''}# Newest reply\n${params.reply}`,
+        content: `# Known cast\n${params.knownNames.join(', ') || '(none)'}\n\n# Known places\n${params.knownPlaces.join(', ') || '(none)'}\n\n# Speakers with their own section\n${speakers.join(', ') || '(none)'}\n\n# Capitalised words worth checking\n${params.candidates.join(', ') || '(none)'}\n\n${params.context ? `# Earlier\n${params.context}\n\n` : ''}# Newest reply\n${params.reply}`,
       },
     ],
   });
@@ -109,5 +114,22 @@ Answer with JSON only: {"npcs":[{"name":"Full Name","desc":"…","visual":"…"}
     .filter((l) => typeof l?.name === 'string' && l.name.trim().length > 1)
     .map((l) => ({ name: String(l.name).trim(), desc: String(l.desc ?? '').trim() }))
     .filter((l) => inReply(l.name));
-  return { npcs, places };
+  return { npcs: withSpeakers(npcs, speakers), places };
+}
+
+/**
+ * The model's finds plus every `[Name]` speaker it left out (with an empty description): someone
+ * who speaks in their own section clearly exists, whatever the model thought.
+ */
+export function withSpeakers(npcs: ScannedNpc[], speakers: string[]): ScannedNpc[] {
+  const out = [...npcs];
+  const same = (a: string, b: string) => {
+    const x = a.trim().toLowerCase();
+    const y = b.trim().toLowerCase();
+    return x === y || x.split(/\s+/)[0] === y.split(/\s+/)[0];
+  };
+  for (const name of speakers) {
+    if (!out.some((n) => same(n.name, name))) out.push({ name, desc: '', visual: '' });
+  }
+  return out;
 }

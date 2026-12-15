@@ -209,6 +209,10 @@ export interface ChatMessage {
   respond_as?: string;
   /** Director mode: the one-turn direction this reply was written with (never shown as dialogue). */
   director_note?: string;
+  /** This reply finished `steps` steps of the story plan `plan_id` (<plan_step_done/>, or Skip step). */
+  plan_advance?: { plan_id: string; steps: number };
+  /** A custom opening: written from this description of how the story should start (Write my own opening). */
+  opening_note?: string;
   /** In-story time of this reply (<story_time/> tag; missing on old replies, carry the last known one forward). */
   story_time?: StoryTime;
   /** Token counts the provider reported for the request that wrote this reply. */
@@ -239,6 +243,30 @@ export interface NpcRelation {
 }
 
 /** Story state as of a branch length, so a rewind can restore it. Legacy entries only carry `text` (= summary). */
+/** One step of a planned story arc (Story tab → Plan a story arc). */
+export interface StoryPlanStep {
+  id: string;
+  /** Short title; shown once the story reaches the step. */
+  title: string;
+  /** What should happen in this step; hidden behind a spoiler. */
+  detail: string;
+  /** Rough in-story length in words ("about half a day"). */
+  duration: string;
+  /** The same estimate in minutes, for tracking against the story clock. */
+  duration_minutes: number;
+}
+
+/** A planned story arc. Progress isn't stored here: replies that finish a step carry `plan_advance`. */
+export interface StoryPlan {
+  id: string;
+  /** The kind of story agreed on, one or two sentences. */
+  premise: string;
+  steps: StoryPlanStep[];
+  created_at: number;
+  /** Story clock when the plan was made (the first step starts here). */
+  started_at?: StoryTime;
+}
+
 export interface StateSnapshot {
   msg_count: number;
   at: number;
@@ -288,6 +316,8 @@ export interface ChatSession {
   forked_from_chat_id?: string;
   /** Open, resolved and dropped plot threads in this chat. */
   threads?: StoryThread[];
+  /** A planned story arc the narrator steers toward (Story tab). */
+  story_plan?: StoryPlan;
   /** How each NPC sees you, keyed by NPC id (or `card:<id>` for character cards). */
   npc_relations?: Record<string, NpcRelation>;
   /** Show location backdrops behind the chat (default on). */

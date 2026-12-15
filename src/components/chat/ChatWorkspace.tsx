@@ -29,6 +29,7 @@ import { getChatRoster, getSiblingsForMessage, DEFAULT_STORY_TIME } from '../../
 import { AvatarImage } from '../ui/AvatarImage';
 import { useBlobUrl } from '../../hooks/useBlobUrl';
 import { MessageItem, type SpeakerPortrait } from './MessageItem';
+import { CustomOpening } from './CustomOpening';
 import { WindowControls, usesCustomTitleBar, windowDragRegion } from '../layout/WindowTitleBar';
 
 const customTitleBar = usesCustomTitleBar();
@@ -63,6 +64,8 @@ interface ChatWorkspaceProps {
   onSendMessage: (text: string, respondAs?: string, direction?: string) => void;
   onStopStreaming: () => void;
   onSwipeMessage: (message: ChatMessage, direction: -1 | 1) => void;
+  /** Write my own opening: the AI writes the story's first message from this description. */
+  onWriteOpening: (description: string) => void;
   onEditMessage: (messageId: string, newContent: string) => void;
   onRegenerateMessage: (message: ChatMessage, reason?: string) => void;
   onResendMessage: (message: ChatMessage) => void;
@@ -116,6 +119,7 @@ export function ChatWorkspace({
   onSendMessage,
   onStopStreaming,
   onSwipeMessage,
+  onWriteOpening,
   onEditMessage,
   onRegenerateMessage,
   onResendMessage,
@@ -144,6 +148,9 @@ export function ChatWorkspace({
   const backgroundUrl = useBlobUrl(backgroundBlobId);
   const isTexting = messageStyle === 'texting';
   const storyTimeEnabled = chat?.story_time_enabled !== false;
+  // Only an opening on screen (no reply to it yet): another opening can still be written.
+  const storyNotStarted =
+    branchMessages.length === 1 && branchMessages[0].parent_id === null && branchMessages[0].role === 'assistant';
   // In-story time per message: each message shows the latest known <story_time>,
   // carried forward over messages (greetings, yours) that carry no tag of their own.
   const storyTimeByMessage = useMemo(() => {
@@ -419,6 +426,9 @@ export function ChatWorkspace({
               <p className="mt-1.5 text-xs text-[#9C988D]">
                 Write your opening action or dialogue below to begin the scene.
               </p>
+              <div className="mt-4">
+                <CustomOpening onWrite={onWriteOpening} disabled={isStreaming} />
+              </div>
             </div>
           ) : (
             branchMessages.map((msg) => {
@@ -456,6 +466,9 @@ export function ChatWorkspace({
                 />
               );
             })
+          )}
+          {card && chat && storyNotStarted && !isStreaming && (
+            <CustomOpening onWrite={onWriteOpening} disabled={isStreaming} />
           )}
         </div>
       </div>

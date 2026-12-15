@@ -26,6 +26,7 @@ import {
   X,
   Upload,
 } from 'lucide-react';
+import { StoryPlanPanel, type StoryPlanView } from './StoryPlanPanel';
 import type {
   ArtStyle,
   ChatSession,
@@ -122,6 +123,13 @@ interface RightInspectorProps {
   generatingBackgroundId: string | null;
   onGenerateBackground: (location: WorldLocation, source: 'card' | 'chat') => void;
   onCloseMobile?: () => void;
+  /** Story tab: the chat's story plan and where the branch on screen stands in it. */
+  storyPlan: StoryPlanView | null;
+  canSkipPlanStep: boolean;
+  onPlanQuestions: () => Promise<string[]>;
+  onCreatePlan: (questions: string[], answers: string | null) => Promise<void>;
+  onSkipPlanStep: () => void;
+  onDropPlan: () => void;
 }
 
 export function RightInspector({
@@ -174,6 +182,12 @@ export function RightInspector({
   generatingBackgroundId,
   onGenerateBackground,
   onCloseMobile,
+  storyPlan,
+  canSkipPlanStep,
+  onPlanQuestions,
+  onCreatePlan,
+  onSkipPlanStep,
+  onDropPlan,
 }: RightInspectorProps) {
   const [threadDraft, setThreadDraft] = useState('');
   const [editingStoryTime, setEditingStoryTime] = useState(false);
@@ -1049,6 +1063,15 @@ export function RightInspector({
                 </div>
               </label>
             </div>
+            <StoryPlanPanel
+              key={chat.id}
+              view={storyPlan}
+              canSkip={canSkipPlanStep}
+              onAskQuestions={onPlanQuestions}
+              onCreate={onCreatePlan}
+              onSkip={onSkipPlanStep}
+              onDrop={onDropPlan}
+            />
             {(() => {
               const threads = chat.threads ?? [];
               const open = threads.filter((t) => t.status === 'open');
