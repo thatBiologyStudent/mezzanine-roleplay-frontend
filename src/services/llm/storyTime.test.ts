@@ -10,6 +10,7 @@ import {
   storyTimeVerdict,
   advanceStoryTime,
   storyTimeFromCheck,
+  storyTimeConsistent,
   storyClockPrompt,
   QUIET_CAST_RULE,
   DEFAULT_STORY_TIME,
@@ -156,4 +157,41 @@ test('the clock check takes a forward answer and falls back to a few minutes oth
 
 test('world and group prompts say that present characters need not act every reply', () => {
   assert.match(QUIET_CAST_RULE, /only when they have something new/);
+});
+
+test('a new day the reply never mentions is caught, even when the clock looks close', () => {
+  const prev = at('March', 6, 'Monday', '12:30');
+  // Day 6 12:30 → Day 7 12:40: ten minutes on the clock, but a whole day later.
+  assert.equal(storyTimeVerdict(prev, at('March', 7, 'Tuesday', '12:40'), 'She looks out at the night sky and keeps talking.'), 'check');
+  assert.equal(storyTimeVerdict(prev, at('March', 7, 'Tuesday', '07:00'), 'They slept. The next morning, the rain had stopped.'), 'ok');
+  assert.equal(storyTimeVerdict(at('January', 31, 'Monday', '23:50'), at('February', 1, 'Tuesday', '07:10'), 'You fall asleep by the fire.'), 'ok');
+});
+
+test('the weekday has to move with the day', () => {
+  const prev = at('March', 6, 'Monday', '12:30');
+  assert.equal(storyTimeConsistent(prev, at('March', 7, 'Monday', '12:40')), false);
+  assert.equal(storyTimeConsistent(prev, at('March', 6, 'Tuesday', '12:40')), false);
+  assert.equal(storyTimeConsistent(prev, at('March', 7, 'Tuesday', '08:00')), true);
+  assert.equal(storyTimeConsistent(at('December', 31, 'Friday', '23:00'), at('January', 1, 'Saturday', '01:00')), true);
+  // Made-up names aren't checked.
+  assert.equal(storyTimeConsistent(at('Frostmoon', 3, 'Starday', '22:00'), at('Frostmoon', 4, 'Starday', '01:00')), true);
+  assert.equal(storyTimeVerdict(prev, at('March', 7, 'Monday', '07:00'), 'The next morning they ride out.'), 'check');
+  assert.equal(storyTimeVerdict(prev, at('March', 6, 'Tuesday', '12:40'), 'Talk.'), 'check');
+});
+
+test('the clock check repairs an unexplained new day and a wrong weekday', () => {
+  const prev = at('March', 6, 'Monday', '12:30');
+  const talk = 'They keep arguing over the map.';
+  assert.equal(
+    storyTimeFromCheck(prev, '<story_time month="March" day="7" weekday="Tuesday" time="12:40" />', talk).label,
+    'March - Day 6 - Monday - 12:40'
+  );
+  assert.equal(
+    storyTimeFromCheck(prev, '<story_time month="March" day="7" weekday="Monday" time="08:00" />', 'They slept until the next morning.').label,
+    'March - Day 7 - Tuesday - 08:00'
+  );
+  assert.equal(
+    storyTimeFromCheck(prev, '<story_time month="March" day="6" weekday="Wednesday" time="13:00" />', talk).label,
+    'March - Day 6 - Monday - 13:00'
+  );
 });

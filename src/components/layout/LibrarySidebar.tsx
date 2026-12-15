@@ -7,6 +7,7 @@ import {
   MessagesSquare,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   Upload,
   User,
@@ -33,6 +34,10 @@ interface LibrarySidebarProps {
   onOpenLorebooks: () => void;
   onOpenPersonas: () => void;
   onOpenCardex: () => void;
+  /** The "What's new" button at the bottom: the app version, and a dot for a while after an update. */
+  appVersion: string;
+  whatsNewDot: boolean;
+  onOpenWhatsNew: () => void;
   onCloseMobile?: () => void;
 }
 
@@ -52,6 +57,9 @@ export function LibrarySidebar({
   onOpenLorebooks,
   onOpenPersonas,
   onOpenCardex,
+  appVersion,
+  whatsNewDot,
+  onOpenWhatsNew,
   onCloseMobile,
 }: LibrarySidebarProps) {
   const [search, setSearch] = useState('');
@@ -373,6 +381,22 @@ export function LibrarySidebar({
           </div>
         </div>
       )}
+      <div className="border-t border-[#23232B] px-2.5 py-1.5">
+        <button
+          type="button"
+          onClick={onOpenWhatsNew}
+          className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[11px] text-[#9C988D] transition-colors hover:bg-[#15151B] hover:text-[#ECEAE4]"
+        >
+          <span className="relative">
+            <Sparkles className="h-3.5 w-3.5 text-[#D99B3E]" aria-hidden="true" />
+            {whatsNewDot && (
+              <span className="absolute -right-1 -top-1 h-1.5 w-1.5 rounded-full bg-[#E5AA50]" aria-hidden="true" />
+            )}
+          </span>
+          <span>What&apos;s new{whatsNewDot && <span className="sr-only"> (recently updated)</span>}</span>
+          <span className="ml-auto tabular-nums text-[#706D64]">v{appVersion}</span>
+        </button>
+      </div>
     </aside>
   );
 }

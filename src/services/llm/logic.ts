@@ -1,3 +1,4 @@
+import { storyPlanSection } from './storyPlan';
 import { DEFAULT_ADVANCED_SETTINGS } from './promptDefaults';
 import { bannedPromptSection, parseBannedList } from './bannedPhrases';
 import type {
@@ -327,9 +328,11 @@ export interface ParsedStructuredTags {
   storyTime: StoryTime | null;
   /** Tags still too broken to read after repair (their names). */
   malformedTags: string[];
+  /** The reply finished the current step of the story plan (<plan_step_done/>). */
+  planStepDone: boolean;
 }
 
-const STRUCTURED_TAG_NAMES = ['new_npc', 'new_location', 'scene_image', 'thread_open', 'thread_resolve', 'move_to', 'story_time'];
+const STRUCTURED_TAG_NAMES = ['new_npc', 'new_location', 'scene_image', 'thread_open', 'thread_resolve', 'move_to', 'story_time', 'plan_step_done'];
 
 /**
  * Fix the usual ways a model mangles a tag before it is read: a `<` left at the end of the
@@ -409,6 +412,10 @@ export function parseStructuredTags(rawContent: string): ParsedStructuredTags {
   content = stripTag(content, 'move_to', (attrs) => {
     if (attrs.name) movedTo = attrs.name;
   });
+  let planStepDone = false;
+  content = stripTag(content, 'plan_step_done', () => {
+    planStepDone = true;
+  });
   let storyTime: StoryTime | null = null;
   content = stripTag(content, 'story_time', (attrs) => {
     // The first readable tag wins; a second one is ignored.
@@ -428,6 +435,7 @@ export function parseStructuredTags(rawContent: string): ParsedStructuredTags {
     threadsResolved,
     movedTo,
     storyTime,
+    planStepDone,
   };
 }
 
@@ -579,9 +587,50 @@ export function storyTimeDiffMinutes(a: StoryTime, b: StoryTime): number {
   return (dayOfYear(b) - dayOfYear(a)) * 24 * 60 + (timeToMinutes(b.time) - timeToMinutes(a.time));
 }
 
+/**
+ * Words that plainly move the story to another day. Single words like "night" or "morning" are not
+ * enough (they turn up in ordinary prose: "the night air"), so a date change needs one of these.
+ */
+const NEW_DAY_CUES =
+  /\b(next (?:day|morning|evening|night|dawn)|following (?:day|morning|evening|night)|(?:the )?morning after|day after|(?:fell|falls|fall|drift|drifts|drifted) asleep|slept|sleeps|wakes?|woke|woken|awoke|awakens?|overnight|through the night|all night|that night|tonight|nightfall|at dawn|by dawn|dawn breaks|sunrise|sunset|(?:an? |\d+ |two |three |several |many |a few )?(?:hours?|days?|weeks?|months?) later|days? pass(?:es|ed)?|a day's (?:ride|march|walk|journey)|time passes)\b/i;
+
+/**
+ * Days from `prev` to `next` when it can be worked out: same month, or two known month names
+ * (real month lengths). Null for made-up months that differ.
+ */
+function storyDaysBetween(prev: StoryTime, next: StoryTime): number | null {
+  if (prev.month.trim().toLowerCase() === next.month.trim().toLowerCase()) return next.day - prev.day;
+  const a = MONTH_NAMES.findIndex((n) => n.toLowerCase() === prev.month.trim().toLowerCase());
+  const b = MONTH_NAMES.findIndex((n) => n.toLowerCase() === next.month.trim().toLowerCase());
+  if (a < 0 || b < 0) return null;
+  const dayOfYear = (mi: number, d: number) => MONTH_DAYS.slice(0, mi).reduce((x, y) => x + y, 0) + d;
+  let days = dayOfYear(b, next.day) - dayOfYear(a, prev.day);
+  if (days < 0) days += 365; // December → January
+  return days;
+}
+
+/** True when the date (day or month) differs. */
+function storyDateChanged(prev: StoryTime, next: StoryTime): boolean {
+  return prev.day !== next.day || prev.month.trim().toLowerCase() !== next.month.trim().toLowerCase();
+}
+
+/**
+ * The weekday moves together with the day: one day on is one weekday on. False for "Day 6 Monday →
+ * Day 7 Monday" or "Day 6 Monday → Day 6 Tuesday". Made-up weekday or month names are not checked.
+ */
+export function storyTimeConsistent(prev: StoryTime, next: StoryTime): boolean {
+  const wa = WEEKDAY_NAMES.findIndex((n) => n.toLowerCase() === prev.weekday.trim().toLowerCase());
+  const wb = WEEKDAY_NAMES.findIndex((n) => n.toLowerCase() === next.weekday.trim().toLowerCase());
+  const days = storyDaysBetween(prev, next);
+  if (wa < 0 || wb < 0 || days === null) return true;
+  return (((wb - wa - days) % 7) + 7) % 7 === 0;
+}
+
 /** True when `next` jumps further from `prev` than one conversation turn reasonably takes. */
 export function storyTimeJumpTooLarge(prev: StoryTime, next: StoryTime, replyText: string): boolean {
   if (compareStoryTime(next, prev) < 0) return true;
+  // A new day needs the reply to say so ("next morning", "they slept"), however small the clock change looks.
+  if (storyDateChanged(prev, next) && !NEW_DAY_CUES.test(replyText)) return true;
   const jump = storyTimeDiffMinutes(prev, next);
   return jump > STORY_TIME_MAX_JUMP_MINUTES && !TIME_SKIP_CUES.test(replyText);
 }
@@ -594,6 +643,7 @@ export function storyTimeJumpTooLarge(prev: StoryTime, next: StoryTime, replyTex
 export function storyTimeVerdict(prev: StoryTime | null, next: StoryTime | null, replyText: string): 'ok' | 'check' {
   if (!next) return 'check';
   if (!prev) return 'ok';
+  if (!storyTimeConsistent(prev, next)) return 'check';
   return storyTimeJumpTooLarge(prev, next, replyText) ? 'check' : 'ok';
 }
 
@@ -641,6 +691,8 @@ export function storyClockPrompt(
       content:
         'You keep the in-story clock of a roleplay. Read the reply and decide the date and time at its end. ' +
         'Talk takes a few minutes; travel, waiting, sleep or a time skip take as long as the text says or implies. ' +
+        'The day only changes when the reply moves to another day (sleep, "the next morning", a time skip); otherwise keep the same day ' +
+        'and move only the clock. The weekday always moves together with the day. ' +
         'The clock never goes backwards. Answer with exactly one tag and nothing else:\n' +
         '<story_time month="Month name" day="Day of the month" weekday="Weekday name" time="HH:MM" />',
     },
@@ -657,20 +709,31 @@ export function storyClockPrompt(
 /**
  * The checker's answer as the new story time. Anything unreadable, backwards or more than 60 days
  * on falls back to a few minutes past `prev`, so one bad answer can't wreck the calendar.
+ * With the reply text, two common slips are repaired instead of taken as they are:
+ * - a new day the reply never mentions ("Day 6 12:30 → Day 7 12:40"): stays on the same day and
+ *   moves only the clock (here +10 minutes);
+ * - a weekday that doesn't match the day: the weekday is worked out from the day.
  */
-export function storyTimeFromCheck(prev: StoryTime, answer: string): StoryTime {
+export function storyTimeFromCheck(prev: StoryTime, answer: string, replyText?: string): StoryTime {
   const tag = /<story_time\b([^>]*)\/?>/i.exec(answer);
   const attrs: Record<string, string> = {};
   if (tag) for (const m of tag[1].matchAll(/(\w+)\s*=\s*"([^"]*)"/g)) attrs[m[1].toLowerCase()] = m[2];
   const next = tag ? parseStoryTimeTag(attrs) : null;
-  if (
-    next &&
-    compareStoryTime(next, prev) > 0 &&
-    storyTimeDiffMinutes(prev, next) <= 60 * 24 * 60
-  ) {
-    return next;
+  if (!next || compareStoryTime(next, prev) <= 0 || storyTimeDiffMinutes(prev, next) > 60 * 24 * 60) {
+    return advanceStoryTime(prev, STORY_TIME_FALLBACK_MINUTES);
   }
-  return advanceStoryTime(prev, STORY_TIME_FALLBACK_MINUTES);
+  if (replyText !== undefined && storyDateChanged(prev, next) && !NEW_DAY_CUES.test(replyText)) {
+    const clockDiff = (((timeToMinutes(next.time) - timeToMinutes(prev.time)) % 1440) + 1440) % 1440;
+    // A clock that went "back" (12:30 → 09:00) with no new day can't be right either: a few minutes on.
+    return advanceStoryTime(prev, clockDiff > 0 && clockDiff <= STORY_TIME_MAX_JUMP_MINUTES ? clockDiff : STORY_TIME_FALLBACK_MINUTES);
+  }
+  if (!storyTimeConsistent(prev, next)) {
+    const days = storyDaysBetween(prev, next) ?? 0;
+    const wi = WEEKDAY_NAMES.findIndex((n) => n.toLowerCase() === prev.weekday.trim().toLowerCase());
+    const weekday = WEEKDAY_NAMES[(((wi + days) % 7) + 7) % 7];
+    return { ...next, weekday, label: `${next.month} - Day ${next.day} - ${weekday} - ${next.time}` };
+  }
+  return next;
 }
 
 // ---------- Pacing ----------
@@ -1532,6 +1595,8 @@ export interface AssemblePromptInput {
   continueScene?: boolean;
   /** Director mode: an out-of-character direction for this one reply. */
   direction?: string;
+  /** Write my own opening: the user's description of how the story should start (no history yet). */
+  opening?: string;
   /** Meaning similarity of each memory to the scene (semantic recall), when available. */
   memorySimilarity?: Map<string, number>;
 }
@@ -1569,6 +1634,7 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
     regenReason,
     continueScene,
     direction,
+    opening,
   } = input;
   const adv = input.advanced ?? DEFAULT_ADVANCED_SETTINGS;
 
@@ -1744,6 +1810,10 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
             `## Open Story Threads\n${lines.join('\n')}\nThese are unfinished. Keep them in mind and let them resurface naturally; do not resolve them all at once.`
           );
         }
+        if (chat.story_plan) {
+          const section = storyPlanSection(chat.story_plan, branchMessages, chat.current_story_time ?? null, chat.story_time_enabled !== false);
+          if (section) parts.push(macro(section));
+        }
         return parts;
       }
       case 'lore':
@@ -1917,6 +1987,9 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
       )}\nWork it into the story naturally. Never mention, quote or answer this note, and do not write ${userName}'s actions, words or thoughts.]`,
     });
   }
+  if (opening && opening.trim()) {
+    trailing.push({ role: 'system', content: customOpeningInstruction(opening, card, userName, macro) });
+  }
   if (regenReason && regenReason.trim()) {
     trailing.push({
       role: 'system',
@@ -1934,6 +2007,31 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
     estimatedTokens: estimateMessagesTokens(finalMessages),
     prunedMessageCount,
   };
+}
+
+/**
+ * Write my own opening: the one-off instruction for the first message of a story, written from the
+ * user's description. The card's own greeting, when it has one, is shown for its style and form only.
+ */
+export function customOpeningInstruction(
+  description: string,
+  card: Pick<StoryCard, 'first_message' | 'type'>,
+  userName: string,
+  macro: (text: string) => string = (t) => t
+): string {
+  const example = card.first_message.trim();
+  return (
+    `[Write the opening scene of this story: the very first message, before ${userName} has done anything. ` +
+    `Start it the way ${userName} describes below: where and when it begins, who is there and what is happening. ` +
+    `Set the scene in your usual style and format${card.type === 'world' ? ' (second person, with [Name] sections for characters who speak)' : ''}, ` +
+    `end at a moment that invites ${userName} to act, and add your usual tags at the end. Do not write ${userName}'s actions, ` +
+    `words or thoughts beyond what the description sets up, and never mention this note.\n` +
+    `${userName}'s description of the start: ${macro(description.trim())}` +
+    (example
+      ? `\n\nThe card's own opening, for its style and form only (do not reuse its events):\n<example>\n${macro(example.slice(0, 2000))}\n</example>`
+      : '') +
+    `]`
+  );
 }
 
 /**

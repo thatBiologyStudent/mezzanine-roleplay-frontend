@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { unknownNameCandidates } from './npcScan';
+import { unknownNameCandidates, withSpeakers } from './npcScan';
 import { unannouncedSpeakers } from './logic';
 import { promptBreakdown } from './tokenBreakdown';
 import { readUsage } from './client';
@@ -19,6 +19,14 @@ test('unknownNameCandidates ignores speaker markers and possessives of known nam
 test('unannouncedSpeakers returns named speakers, skips narrator, persona, roles and announced ones', () => {
   const content = '[Narrator]\nFog.\n\n[Lira Vance]\n"Hello."\n\n[A guard]\n"Halt."\n\n[Lukas]\nHe waves.\n\n[Tobin]\n"Hi."';
   assert.deepEqual(unannouncedSpeakers(content, { personaName: 'Lukas', announced: ['Tobin'] }), ['Lira Vance']);
+});
+
+test('withSpeakers keeps every [Name] speaker the model left out, once', () => {
+  const model = [{ name: 'Lira Vance', desc: 'A smuggler.', visual: 'red coat' }];
+  const out = withSpeakers(model, ['Lira', 'Tobin Hale']);
+  assert.deepEqual(out.map((n) => n.name), ['Lira Vance', 'Tobin Hale']);
+  assert.equal(out[1].desc, '');
+  assert.deepEqual(withSpeakers([], []), []);
 });
 
 test('promptBreakdown splits system sections and groups history', () => {

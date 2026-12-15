@@ -101,8 +101,16 @@ function onnxRuntimePlugin(): Plugin {
   };
 }
 
+/** The app version, from tauri.conf.json: the one place it is set (see RELEASING.md). */
+const APP_VERSION: string = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, 'src-tauri/tauri.conf.json'), 'utf8')
+).version;
+
 export default defineConfig(() => {
   return {
+    define: {
+      __APP_VERSION__: JSON.stringify(APP_VERSION),
+    },
     plugins: [
       react(),
       tailwindcss(),
