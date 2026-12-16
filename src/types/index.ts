@@ -215,13 +215,16 @@ export interface ChatMessage {
   opening_note?: string;
   /** In-story time of this reply (<story_time/> tag; missing on old replies, carry the last known one forward). */
   story_time?: StoryTime;
+  /** The reply's own time didn't hold up and the app set the clock instead (shown as "Clock corrected"). */
+  story_time_corrected?: boolean;
   /** Token counts the provider reported for the request that wrote this reply. */
   usage?: { prompt_tokens: number; completion_tokens: number; reasoning_tokens?: number; cached_tokens?: number };
 }
 
 export type SpicyOverride = 'inherit' | 'on' | 'off';
 
-export type StoryThreadStatus = 'open' | 'resolved' | 'dropped';
+/** 'faded': untouched for a long time or pushed out by the open-thread limit; can be reopened. */
+export type StoryThreadStatus = 'open' | 'resolved' | 'dropped' | 'faded';
 
 /** An open plot hook ("find the lost key"), tracked so the story does not forget it. */
 export interface StoryThread {
@@ -316,8 +319,14 @@ export interface ChatSession {
   forked_from_chat_id?: string;
   /** Open, resolved and dropped plot threads in this chat. */
   threads?: StoryThread[];
+  /** Story tab: how many open threads the model sees (most recently active, plus pinned). Default 3. */
+  thread_prompt_count?: number;
+  /** Story tab: most threads open at once; past it the least active one fades. Default 5. */
+  thread_max_open?: number;
   /** A planned story arc the narrator steers toward (Story tab). */
   story_plan?: StoryPlan;
+  /** "Bring this step to its end": the next reply is told to conclude this step of the plan. */
+  plan_push?: { plan_id: string; step: number };
   /** How each NPC sees you, keyed by NPC id (or `card:<id>` for character cards). */
   npc_relations?: Record<string, NpcRelation>;
   /** Show location backdrops behind the chat (default on). */

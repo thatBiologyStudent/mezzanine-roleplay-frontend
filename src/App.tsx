@@ -37,6 +37,7 @@ import {
   parsePlan,
   parsePlanQuestions,
   planProgress,
+  acceptStepDone,
   planPrompt,
   planQuestionsPrompt,
   storySoFar,
@@ -67,6 +68,8 @@ import {
   replaceMacros,
   ROOT_PARENT_KEY,
   applyThreadTags,
+  threadLimits,
+  tidyThreads,
   cardRelationKey,
   collectDescendantIds,
   stateAt,
@@ -77,6 +80,7 @@ import {
   storyTimeVerdict,
   storyClockPrompt,
   storyTimeFromCheck,
+  sameStoryTime,
   advanceStoryTime,
   STORY_TIME_FALLBACK_MINUTES,
 } from './services/llm/logic';
@@ -87,6 +91,8 @@ import { recallSimilarity, useEmbedderState } from './services/memory/recall';
 import { loadEmbedder } from './services/memory/semantic';
 import { UpdateBanner } from './components/ui/UpdateBanner';
 import { WhatsNewModal } from './components/modals/WhatsNewModal';
+import { ConvertToWorldDialog } from './components/modals/ConvertToWorldDialog';
+import { buildWorldConversion, type WorldDraft } from './services/convertToWorld';
 import { LAST_SEEN_KEY, NEW_DOT_MS, UPDATED_AT_KEY, WHATS_NEW, startupDecision, type WhatsNewEntry } from './whatsNew';
 import {
   getImageProfileModel,
@@ -121,6 +127,7 @@ import type {
   WorldNpc,
 } from './types';
 import { useWindowDragging, usesCustomTitleBar } from './components/layout/WindowTitleBar';
+import { useFrozenWhile, useStableList } from './hooks/renderStability';
 
 function StudioShell() {
   const { notify, confirm } = useToast();
@@ -179,6 +186,7 @@ function StudioShell() {
   const [lorebookImportFile, setLorebookImportFile] = useState<File | undefined>();
   const [fileDragging, setFileDragging] = useState(false);
   const [pendingChatId, setPendingChatId] = useState<string | null>(null);
+  const [convertToWorldOpen, setConvertToWorldOpen] = useState(false);
   const [cardEditorState, setCardEditorState] = useState<{
     open: boolean;
     card: StoryCard | null;
@@ -219,7 +227,7 @@ function StudioShell() {
   const chats = useLiveQuery(() => db.chats.orderBy('updated_at').reverse().toArray(), []) ?? [];
   const personas = useLiveQuery(() => db.personas.toArray(), []) ?? [];
 
-  const allChatMessages =
+  const liveChatMessages =
     useLiveQuery(
       () =>
         activeChatId
@@ -227,6 +235,8 @@ function StudioShell() {
           : Promise.resolve([] as ChatMessage[]),
       [activeChatId]
     ) ?? [];
+  // Unchanged messages keep their object, so a streamed word only redraws the message it lands in.
+  const allChatMessages = useStableList(liveChatMessages);
 
   const chatMemories =
     useLiveQuery(
@@ -357,6 +367,9 @@ function StudioShell() {
     if (!activeChat) return [];
     return getActiveBranchMessages(allChatMessages, activeChat.active_children);
   }, [activeChat, allChatMessages]);
+  // The prompt preview (token meter, recall) is rebuilt from the branch; while a reply streams in it
+  // would be rebuilt for every few words, so it waits until the reply is finished.
+  const previewBranch = useFrozenWhile(streamingMessageId !== null, branchMessages);
 
   // Semantic recall: meaning scores for the preview, refreshed when the scene or memories change.
   const semanticMemory = settings.advanced.semantic_memory === true;
@@ -371,13 +384,13 @@ function StudioShell() {
       setPreviewSimilarity(undefined);
       return;
     }
-    void recallSimilarity(true, chatMemories, branchMessages, activeChat.scan_depth).then((sims) => {
+    void recallSimilarity(true, chatMemories, previewBranch, activeChat.scan_depth).then((sims) => {
       if (!cancelled) setPreviewSimilarity(sims);
     });
     return () => {
       cancelled = true;
     };
-  }, [semanticMemory, embedder.status, chatMemories, branchMessages, activeChat?.scan_depth, activeChat?.id]);
+  }, [semanticMemory, embedder.status, chatMemories, previewBranch, activeChat?.scan_depth, activeChat?.id]);
 
   // Live assembled prompt preview (drives token budget meter & matched memories/lore indicators)
   const assembledPreview = useMemo(() => {
@@ -395,7 +408,7 @@ function StudioShell() {
       card: activeCast?.scene ?? activeCard,
       groupCards: activeCast?.group ?? [],
       chat: activeChat,
-      branchMessages,
+      branchMessages: previewBranch,
       memories: chatMemories,
       persona: activePersona,
       contextBudget: activeSampling.context_budget,
@@ -413,7 +426,7 @@ function StudioShell() {
     collectExtraLore,
     activeCard,
     activeChat,
-    branchMessages,
+    previewBranch,
     chatMemories,
     activePersona,
     activeSampling.context_budget,
@@ -1797,7 +1810,7 @@ function StudioShell() {
         },
       });
 
-      const { cleanContent, spawnedNpcs, spawnedLocations, sceneImagePrompt, threadsOpened, threadsResolved, movedTo, malformedTags, planStepDone, storyTime: taggedStoryTime } =
+      const { cleanContent, spawnedNpcs, spawnedLocations, sceneImagePrompt, threadsOpened, threadsResolved, threadsDropped, movedTo, malformedTags, planStepDone, storyTime: taggedStoryTime } =
         parseStructuredTags(finalRaw);
       if (malformedTags.length > 0) {
         const what: Record<string, string> = {
@@ -1807,6 +1820,7 @@ function StudioShell() {
           move_to: 'scene move',
           thread_open: 'story thread',
           thread_resolve: 'resolved thread',
+          thread_drop: 'dropped thread',
           plan_step_done: 'story plan step',
         };
         notify({
@@ -1963,6 +1977,10 @@ function StudioShell() {
         reasoning: reasoning.trim() || undefined,
         usage,
         story_time: tracking ? (storyTime ?? undefined) : undefined,
+        story_time_corrected:
+          tracking && storyTime && taggedStoryTime && !sameStoryTime(taggedStoryTime, storyTime) && !opening
+            ? true
+            : undefined,
         spawned_npc_names: spawnedNames.length > 0 ? spawnedNames : undefined,
         spawned_location_names: spawnedLocationNames.length > 0 ? spawnedLocationNames : undefined,
         updated_at: Date.now(),
@@ -1970,8 +1988,21 @@ function StudioShell() {
       // Story plan: the reply finished the current step.
       const plan = chat.story_plan;
       const planBefore = plan ? planProgress(plan, historyBranch) : null;
-      if (plan && planBefore && planStepDone && !planBefore.done) {
+      const planPushed = Boolean(
+        plan && planBefore && chat.plan_push?.plan_id === plan.id && chat.plan_push.step === planBefore.current
+      );
+      if (
+        plan &&
+        planBefore &&
+        planStepDone &&
+        acceptStepDone(plan, planBefore, tracking ? storyTime : null, tracking, planPushed)
+      ) {
         finalizedMsg.plan_advance = { plan_id: plan.id, steps: 1 };
+      }
+      // "Bring this step to its end" applies to one reply.
+      if (chat.plan_push) {
+        await db.chats.update(chat.id, { plan_push: undefined });
+        freshChat = { ...freshChat, plan_push: undefined };
       }
       await db.messages.put(finalizedMsg);
       if (plan && planBefore && finalizedMsg.plan_advance) {
@@ -2051,10 +2082,26 @@ function StudioShell() {
       const newBranch = [...historyBranch, finalizedMsg];
 
       // Story threads: plot hooks the reply opened, advanced or settled.
-      if (threadsOpened.length > 0 || threadsResolved.length > 0) {
+      // Every reply also tidies up: long-untouched threads fade, and the open-thread limit holds.
+      const threadLimit = threadLimits(freshChat).maxOpen;
+      if (threadsOpened.length === 0 && threadsResolved.length === 0 && threadsDropped.length === 0) {
         const before = freshChat.threads ?? [];
-        const threads = applyThreadTags(before, threadsOpened, threadsResolved, newBranch.length, Date.now(), () =>
-          `thr-${crypto.randomUUID().slice(0, 8)}`
+        const tidied = tidyThreads(before, newBranch.length, threadLimit, Date.now());
+        if (tidied !== before) {
+          await db.chats.update(chat.id, { threads: tidied });
+          freshChat = { ...freshChat, threads: tidied };
+        }
+      } else {
+        const before = freshChat.threads ?? [];
+        const threads = applyThreadTags(
+          before,
+          threadsOpened,
+          threadsResolved,
+          newBranch.length,
+          Date.now(),
+          () => `thr-${crypto.randomUUID().slice(0, 8)}`,
+          threadsDropped,
+          threadLimit
         );
         await db.chats.update(chat.id, { threads });
         freshChat = { ...freshChat, threads };
@@ -2491,12 +2538,55 @@ function StudioShell() {
     await db.messages.update(leaf.id, { plan_advance: { plan_id: plan.id, steps }, updated_at: Date.now() });
   };
 
+  /** Bring this step to its end: the next reply is told to conclude the current step. */
+  const handlePushPlanStep = async () => {
+    const plan = activeChat?.story_plan;
+    if (!plan || !activeChat) return;
+    const progress = planProgress(plan, branchMessages);
+    if (progress.done) return;
+    await db.chats.update(activeChat.id, { plan_push: { plan_id: plan.id, step: progress.current } });
+    notify({ type: 'info', title: 'Next reply wraps up this step', description: 'Send or continue to let it happen.' });
+  };
+
+  /** Turn into a world: a new world card plus a full copy of this chat on it. The original stays. */
+  const handleConvertToWorld = async (draft: WorldDraft) => {
+    if (!activeChat || !activeCard) return;
+    const chat = (await db.chats.get(activeChat.id)) ?? activeChat;
+    const card = (await db.cards.get(activeCard.id)) ?? activeCard;
+    const [messages, memories] = await Promise.all([
+      db.messages.where('chat_id').equals(chat.id).toArray(),
+      db.memories.where('chat_id').equals(chat.id).toArray(),
+    ]);
+    const out = buildWorldConversion({
+      card,
+      chat,
+      messages,
+      memories,
+      draft,
+      now: Date.now(),
+      createId: (prefix) => `${prefix}-${crypto.randomUUID().slice(0, 10)}`,
+    });
+    await db.transaction('rw', [db.cards, db.chats, db.messages, db.memories], async () => {
+      await db.cards.put(out.card);
+      await db.chats.put(out.chat);
+      if (out.messages.length > 0) await db.messages.bulkPut(out.messages);
+      if (out.memories.length > 0) await db.memories.bulkPut(out.memories);
+    });
+    setPendingChatId(out.chat.id);
+    notify({
+      type: 'success',
+      title: `Created the world "${out.card.name}"`,
+      description: `${out.chat.title}: ${out.messages.length} messages, ${out.chat.chat_npcs?.length ?? 0} people and ${out.chat.chat_locations?.length ?? 0} places. The character chat is unchanged.`,
+    });
+  };
+
   const storyPlanView = (() => {
     const plan = activeChat?.story_plan;
     if (!plan || !activeChat) return null;
     const progress = planProgress(plan, branchMessages);
     const clockOn = activeChat.story_time_enabled !== false;
-    return { plan, progress, minutesSpent: clockOn ? minutesOnStep(progress, activeChat.current_story_time ?? null) : null, clockOn };
+    const pushed = activeChat.plan_push?.plan_id === plan.id && activeChat.plan_push.step === progress.current;
+    return { plan, progress, minutesSpent: clockOn ? minutesOnStep(progress, activeChat.current_story_time ?? null) : null, clockOn, pushed };
   })();
 
   /** Write my own opening: a new first message written from the user's description, next to the card's greetings. */
@@ -3002,6 +3092,8 @@ function StudioShell() {
       onPlanQuestions={handlePlanQuestions}
       onCreatePlan={handleCreatePlan}
       onSkipPlanStep={() => void handleSkipPlanStep()}
+      onPushPlanStep={() => void handlePushPlanStep()}
+      onConvertToWorld={() => setConvertToWorldOpen(true)}
       onDropPlan={() => {
         if (activeChat) void db.chats.update(activeChat.id, { story_plan: undefined, updated_at: Date.now() });
       }}
@@ -3275,6 +3367,17 @@ function StudioShell() {
           onSave={handleSaveCard}
           onDelete={cardEditorState.card ? handleDeleteCard : undefined}
           onClose={() => setCardEditorState({ open: false, card: null, initialType: 'character' })}
+        />
+      )}
+      {convertToWorldOpen && activeCard && activeChat && (
+        <ConvertToWorldDialog
+          card={activeCard}
+          chat={activeChat}
+          personaName={activePersona.name}
+          settings={settings}
+          spicy={effectiveSpicy}
+          onCreate={handleConvertToWorld}
+          onClose={() => setConvertToWorldOpen(false)}
         />
       )}
       {whatsNew && (

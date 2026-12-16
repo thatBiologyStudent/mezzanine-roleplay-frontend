@@ -195,3 +195,34 @@ test('the clock check repairs an unexplained new day and a wrong weekday', () =>
     'March - Day 6 - Monday - 13:00'
   );
 });
+
+test('a new day at almost the same clock time needs an explicit skip', () => {
+  const prev = at('March', 1, 'Monday', '12:00');
+  const next = at('March', 2, 'Tuesday', '12:15');
+  // Evening words and dialogue about tomorrow no longer count.
+  assert.equal(storyTimeVerdict(prev, next, 'She promises to meet you tonight by the docks, at sunset.'), 'check');
+  assert.equal(storyTimeVerdict(prev, next, '"We\'ll go the next day," he says, and pours more tea.'), 'check');
+  // Sleep words can't explain landing on the same clock time.
+  assert.equal(storyTimeVerdict(prev, next, 'You slept badly and the talk goes on.'), 'check');
+  // An explicit skip in the narration does.
+  assert.equal(storyTimeVerdict(prev, next, 'The next day, around noon, the courier arrives.'), 'ok');
+  assert.equal(storyTimeVerdict(prev, next, 'A day later the courier arrives.'), 'ok');
+  // Repaired: same day, the clock moves on by the same 15 minutes.
+  assert.equal(
+    storyTimeFromCheck(prev, '<story_time month="March" day="2" weekday="Tuesday" time="12:15" />', 'Talk about tonight.').label,
+    'March - Day 1 - Monday - 12:15'
+  );
+});
+
+test('sleep has to end in the morning, and short skips past midnight need no cue', () => {
+  const late = at('March', 1, 'Monday', '22:00');
+  assert.equal(storyTimeVerdict(late, at('March', 2, 'Tuesday', '07:30'), 'You fall asleep to the sound of rain.'), 'ok');
+  assert.equal(storyTimeVerdict(late, at('March', 2, 'Tuesday', '17:00'), 'You fall asleep to the sound of rain.'), 'check');
+  // A quiet hour and a half that rolls past midnight.
+  assert.equal(storyTimeVerdict(at('March', 1, 'Monday', '23:00'), at('March', 2, 'Tuesday', '00:30'), 'Nothing much happens.'), 'ok');
+  // Same-day skips are untouched: 90 quiet minutes in the afternoon.
+  assert.equal(storyTimeVerdict(at('March', 1, 'Monday', '14:00'), at('March', 1, 'Monday', '15:30'), 'You wait.'), 'ok');
+  // "Hours later" can't make a whole day.
+  assert.equal(storyTimeVerdict(at('March', 1, 'Monday', '09:00'), at('March', 2, 'Tuesday', '07:00'), 'Hours later, the storm breaks.'), 'check');
+  assert.equal(storyTimeVerdict(at('March', 1, 'Monday', '15:00'), at('March', 2, 'Tuesday', '04:00'), 'Hours later, the storm breaks.'), 'ok');
+});

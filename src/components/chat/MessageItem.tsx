@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   BarChart3,
   Check,
@@ -53,7 +53,7 @@ interface MessageItemProps {
   speakerMode?: boolean;
   /** Override for the assistant header name (e.g. group chats). */
   headerName?: string;
-  onSwipe: (direction: -1 | 1) => void;
+  onSwipe: (message: ChatMessage, direction: -1 | 1) => void;
   onEdit: (messageId: string, newContent: string) => void;
   onRegenerate: (message: ChatMessage, reason?: string) => void;
   /** Your own messages: write a new reply to this message (older replies stay as branches). */
@@ -62,6 +62,8 @@ interface MessageItemProps {
   storyTime?: StoryTime;
   /** Whether the chat tracks in-story time in headers (default on). */
   storyTimeEnabled?: boolean;
+  /** Set when this reply moved the story to another day: the new day's name, shown as a marker. */
+  newDay?: string;
   onFork: (messageId: string) => void;
   onDelete: (message: ChatMessage) => void;
   /** Rewind: delete every message after this one and reset time/memories/summary. */
@@ -72,7 +74,8 @@ interface MessageItemProps {
   onRemoveSceneImage: (messageId: string) => void;
 }
 
-export function MessageItem({
+/** Memoized: a message only redraws when its own data or props change, not on every keystroke or streamed word elsewhere. */
+export const MessageItem = memo(function MessageItem({
   message,
   messageStyle = 'prose',
   card,
@@ -91,6 +94,7 @@ export function MessageItem({
   onResend,
   storyTime,
   storyTimeEnabled = true,
+  newDay,
   onFork,
   onDelete,
   onRewind,
@@ -272,6 +276,22 @@ export function MessageItem({
               <span className="font-mono text-[11px] text-[#706D64] tabular-nums">
                 {storyTimeEnabled && storyTime ? storyTime.label : timeLabel}
               </span>
+              {storyTimeEnabled && newDay && (
+                <span
+                  className="rounded border border-[#3A3324] bg-[#1F1A12] px-1.5 py-px text-[10px] text-[#E8C27E]"
+                  title="This reply moved the story to a new day"
+                >
+                  New day: {newDay}
+                </span>
+              )}
+              {storyTimeEnabled && message.story_time_corrected && (
+                <span
+                  className="rounded border border-[#2B2B35] px-1.5 py-px text-[10px] text-[#9C988D]"
+                  title="The reply's own time didn't fit the story, so the app corrected the clock. Edit it in the Story tab if it's wrong."
+                >
+                  Clock corrected
+                </span>
+              )}
               {message.model_used && (
                 <>
                   <span className="text-xs text-[#706D64]" aria-hidden="true">
@@ -291,7 +311,7 @@ export function MessageItem({
           <div className="flex shrink-0 items-center gap-1 rounded-md border border-[#262630] bg-[#16161C] px-1 py-0.5">
             <button
               type="button"
-              onClick={() => onSwipe(-1)}
+              onClick={() => onSwipe(message, -1)}
               disabled={siblingIndex <= 0}
               aria-label="Previous reply branch"
               className="rounded p-1 text-[#CFCBC0] hover:bg-white/5 disabled:opacity-30"
@@ -303,7 +323,7 @@ export function MessageItem({
             </span>
             <button
               type="button"
-              onClick={() => onSwipe(1)}
+              onClick={() => onSwipe(message, 1)}
               disabled={siblingIndex >= siblingCount - 1}
               aria-label="Next reply branch"
               className="rounded p-1 text-[#CFCBC0] hover:bg-white/5 disabled:opacity-30"
@@ -558,7 +578,7 @@ export function MessageItem({
       {lightbox && <ImageLightbox image={lightbox} onClose={() => setLightbox(null)} />}
     </article>
   );
-}
+});
 
 /** The model's thinking: open while it thinks, folded away once the reply starts. */
 function ReasoningBlock({ text, live }: { text: string; live: boolean }) {

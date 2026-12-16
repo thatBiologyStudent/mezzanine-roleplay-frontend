@@ -18,6 +18,33 @@ export interface WhatsNewEntry {
 /** Newest first. */
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: '0.3.2',
+    title: 'Turn a chat into a world, steadier story plans, and no more typing lag',
+    items: [
+      {
+        text: 'Turn into a world: a character chat that grew its own cast becomes a world chat. The AI reads the story summary, memories and threads and suggests a premise plus the people and places it found; you edit and untick before anything is made. You get a new world card (the character joins as an NPC) and a full copy of the chat with every swipe, memory, thread and plan. The original stays as it is.',
+        where: 'Character chat → right panel → World tab → Turn into a world…',
+      },
+      {
+        text: 'Story plans no longer rush: a step can\'t be finished in its first half, the next step stays hidden until the current one is nearly due, and twists come from the plan instead of piling up. A step that drags on gets wrapped up after about 15 replies.',
+      },
+      {
+        text: 'Bring this step to its end: tell the next reply to conclude the current plan step.',
+        where: 'Right panel → Story tab → Story Plan → flag button',
+      },
+      {
+        text: 'Story threads: the AI can now drop threads, threads nobody touched for a while fade, and you choose how many the AI sees and how many may be open at once.',
+        where: 'Right panel → Story tab → Story Threads',
+      },
+      {
+        text: 'The story clock no longer jumps a whole day because someone mentions tonight or tomorrow. Replies show a "New day" marker when the date changes and "Clock corrected" when the app fixed the time. Short skips of an hour or two still work without a cue.',
+      },
+      {
+        text: 'Typing in long chats is fast again, and streaming replies use less battery.',
+      },
+    ],
+  },
+  {
     version: '0.3.1',
     title: 'Story plans, your own openings, and a sharper story clock',
     items: [

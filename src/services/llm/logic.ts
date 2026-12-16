@@ -1,4 +1,4 @@
-import { storyPlanSection } from './storyPlan';
+import { planProgress, storyPlanSection } from './storyPlan';
 import { DEFAULT_ADVANCED_SETTINGS } from './promptDefaults';
 import { bannedPromptSection, parseBannedList } from './bannedPhrases';
 import type {
@@ -322,6 +322,8 @@ export interface ParsedStructuredTags {
   threadsOpened: string[];
   /** Plot hooks the reply resolved (<thread_resolve title="..."/>). */
   threadsResolved: string[];
+  /** Plot hooks the reply let go of as no longer relevant (<thread_drop title="..."/>). */
+  threadsDropped: string[];
   /** A known location the scene moved to (<move_to name="..."/>). */
   movedTo: string | null;
   /** The reply's in-story time (<story_time .../>); null when the tag is missing or unreadable. */
@@ -332,7 +334,7 @@ export interface ParsedStructuredTags {
   planStepDone: boolean;
 }
 
-const STRUCTURED_TAG_NAMES = ['new_npc', 'new_location', 'scene_image', 'thread_open', 'thread_resolve', 'move_to', 'story_time', 'plan_step_done'];
+const STRUCTURED_TAG_NAMES = ['new_npc', 'new_location', 'scene_image', 'thread_open', 'thread_resolve', 'thread_drop', 'move_to', 'story_time', 'plan_step_done'];
 
 /**
  * Fix the usual ways a model mangles a tag before it is read: a `<` left at the end of the
@@ -409,6 +411,11 @@ export function parseStructuredTags(rawContent: string): ParsedStructuredTags {
     const title = attrs.title || attrs.name || '';
     if (title) threadsResolved.push(title);
   });
+  const threadsDropped: string[] = [];
+  content = stripTag(content, 'thread_drop', (attrs) => {
+    const title = attrs.title || attrs.name || '';
+    if (title) threadsDropped.push(title);
+  });
   content = stripTag(content, 'move_to', (attrs) => {
     if (attrs.name) movedTo = attrs.name;
   });
@@ -433,6 +440,7 @@ export function parseStructuredTags(rawContent: string): ParsedStructuredTags {
     sceneImagePrompt,
     threadsOpened,
     threadsResolved,
+    threadsDropped,
     movedTo,
     storyTime,
     planStepDone,
@@ -483,9 +491,61 @@ export function stripStructuredTagsForDisplay(content: string): string {
 
 /** Open threads not advanced for this many messages count as forgotten. */
 export const THREAD_FORGOTTEN_AFTER = 20;
+/** Open threads not advanced for this many messages fade (kept, reopenable, no longer in the prompt). */
+export const THREAD_FADE_AFTER = 40;
+/** Defaults for the Story tab settings: open threads the model sees, and how many may be open. */
+export const DEFAULT_THREADS_SHOWN = 3;
+export const DEFAULT_MAX_OPEN_THREADS = 5;
 
 export const THREAD_INSTRUCTION =
-  'Track open plot hooks. When the story opens a new goal, promise, mystery or unfinished business that should be followed up later, append on a new line at the very end:\n<thread_open title="Short title, max 8 words" />\nWhen one of the open threads listed under Open Story Threads is clearly completed or settled, append:\n<thread_resolve title="Its exact title" />\nUse these only for real plot hooks, rarely; most replies need neither.';
+  'Track open plot hooks. When the story opens a new goal, promise, mystery or unfinished business that should be followed up later, append on a new line at the very end:\n<thread_open title="Short title, max 8 words" />\nWhen one of the open threads listed under Open Story Threads is clearly completed or settled, append:\n<thread_resolve title="Its exact title" />\nWhen one no longer matters, append <thread_drop title="Its exact title" />.\nUse these only for real plot hooks, rarely; most replies need neither.';
+
+/** The chat's thread settings, with defaults and sane bounds. */
+export function threadLimits(chat: Pick<ChatSession, 'thread_prompt_count' | 'thread_max_open'>): { shown: number; maxOpen: number } {
+  const clamp = (v: number | undefined, def: number, lo: number, hi: number) =>
+    Math.min(hi, Math.max(lo, Math.round(Number.isFinite(v) ? (v as number) : def)));
+  const maxOpen = clamp(chat.thread_max_open, DEFAULT_MAX_OPEN_THREADS, 1, 15);
+  const shown = Math.min(maxOpen, clamp(chat.thread_prompt_count, DEFAULT_THREADS_SHOWN, 1, 10));
+  return { shown, maxOpen };
+}
+
+/** The open threads the prompt lists: every pinned one, plus the most recently active others. */
+export function promptThreads(threads: StoryThread[], shown: number): StoryThread[] {
+  const open = threads.filter((t) => t.status === 'open');
+  const pinned = open.filter((t) => t.pinned);
+  const recent = open
+    .filter((t) => !t.pinned)
+    .sort((a, b) => b.touched_at_msg - a.touched_at_msg || b.updated_at - a.updated_at)
+    .slice(0, shown);
+  return [...pinned, ...recent];
+}
+
+/**
+ * Housekeeping after a reply: open threads untouched for THREAD_FADE_AFTER messages fade, and while
+ * more than `maxOpen` are open, the least recently active unpinned one fades. Faded threads stay in
+ * the Story tab and can be reopened. Returns the same array when nothing changed.
+ */
+export function tidyThreads(threads: StoryThread[], branchLength: number, maxOpen: number, now: number): StoryThread[] {
+  let changed = false;
+  const next = threads.map((t) => {
+    if (t.status === 'open' && !t.pinned && branchLength - t.touched_at_msg >= THREAD_FADE_AFTER) {
+      changed = true;
+      return { ...t, status: 'faded' as const, updated_at: now };
+    }
+    return t;
+  });
+  const open = () => next.filter((t) => t.status === 'open');
+  while (open().length > maxOpen) {
+    const oldest = open()
+      .filter((t) => !t.pinned)
+      .sort((a, b) => a.touched_at_msg - b.touched_at_msg || a.updated_at - b.updated_at)[0];
+    if (!oldest) break;
+    const i = next.indexOf(oldest);
+    next[i] = { ...oldest, status: 'faded', updated_at: now };
+    changed = true;
+  }
+  return changed ? next : threads;
+}
 
 /** Being in the scene is not a duty to speak in every reply (world and group chats). */
 export const QUIET_CAST_RULE =
@@ -588,11 +648,49 @@ export function storyTimeDiffMinutes(a: StoryTime, b: StoryTime): number {
 }
 
 /**
- * Words that plainly move the story to another day. Single words like "night" or "morning" are not
- * enough (they turn up in ordinary prose: "the night air"), so a date change needs one of these.
+ * Cues for a new day, read from the narration only (speech is ignored: "we'll go tomorrow" moves
+ * nothing). Evening words ("tonight", "sunset") never change the date on their own.
+ *
+ * Explicit skips: the text names the new day or a stretch of days. Any clock time fits.
  */
-const NEW_DAY_CUES =
-  /\b(next (?:day|morning|evening|night|dawn)|following (?:day|morning|evening|night)|(?:the )?morning after|day after|(?:fell|falls|fall|drift|drifts|drifted) asleep|slept|sleeps|wakes?|woke|woken|awoke|awakens?|overnight|through the night|all night|that night|tonight|nightfall|at dawn|by dawn|dawn breaks|sunrise|sunset|(?:an? |\d+ |two |three |several |many |a few )?(?:hours?|days?|weeks?|months?) later|days? pass(?:es|ed)?|a day's (?:ride|march|walk|journey)|time passes)\b/i;
+const EXPLICIT_DAY_CUES =
+  /\b(next (?:day|evening|night|afternoon)|following (?:day|evening|night|afternoon)|day after|(?:an? |one |\d+ |two |three |several |many |a few )?(?:days?|weeks?|months?) later|days? pass(?:es|ed)?|weeks? pass(?:es|ed)?|a day's (?:ride|march|walk|journey)|time passes)\b/i;
+/** Overnight cues: sleep, waking, the next morning. The new clock has to be morning-ish. */
+const OVERNIGHT_CUES =
+  /\b(next morning|following morning|(?:the )?morning after|(?:fell|falls|fall|drift|drifts|drifted) asleep|slept|sleeps|wakes? up|woke|woken|awoke|overnight|through the night|all night|at dawn|by dawn|dawn breaks|sunrise)\b/i;
+/** "Hours later": a long stretch, but less than a whole day. */
+const HOURS_LATER_CUES = /\b(?:an? |\d+ |two |three |several |many |a few )?hours later\b/i;
+
+/** The reply without its quoted speech, so only the narration counts as a time cue. */
+export function narrationOnly(text: string): string {
+  return text.replace(/"[^"]*"|\u201c[^\u201d]*\u201d|\u201e[^\u201c\u201d]*[\u201c\u201d]|\u00ab[^\u00bb]*\u00bb/g, ' ');
+}
+
+/** 03:00 to 12:59: where a night's sleep plausibly ends. */
+function isMorningish(time: string): boolean {
+  const m = timeToMinutes(time);
+  return m >= 3 * 60 && m < 13 * 60;
+}
+
+/**
+ * Whether a reply that moved the date explains it. Short jumps past midnight need no cue (23:00 →
+ * 00:30 is a quiet hour and a half). A new day at almost the same clock time ("Mon 12:00 → Tue 12:15",
+ * the model copying the time and bumping the day) needs an explicit skip ("the next day", "a day
+ * later"); sleep words must land in the morning; "hours later" can't make a whole day.
+ */
+export function dayChangeExplained(prev: StoryTime, next: StoryTime, replyText: string): boolean {
+  const jump = storyTimeDiffMinutes(prev, next);
+  if (jump > 0 && jump <= STORY_TIME_MAX_JUMP_MINUTES) return true;
+  const narration = narrationOnly(replyText);
+  if (EXPLICIT_DAY_CUES.test(narration)) return true;
+  const a = timeToMinutes(prev.time);
+  const b = timeToMinutes(next.time);
+  const clockGap = Math.min(Math.abs(a - b), 1440 - Math.abs(a - b));
+  if (clockGap <= 120) return false;
+  if (OVERNIGHT_CUES.test(narration)) return isMorningish(next.time);
+  if (HOURS_LATER_CUES.test(narration)) return jump <= 18 * 60;
+  return false;
+}
 
 /**
  * Days from `prev` to `next` when it can be worked out: same month, or two known month names
@@ -607,6 +705,16 @@ function storyDaysBetween(prev: StoryTime, next: StoryTime): number | null {
   let days = dayOfYear(b, next.day) - dayOfYear(a, prev.day);
   if (days < 0) days += 365; // December → January
   return days;
+}
+
+/** Same date, weekday and clock time. */
+export function sameStoryTime(a: StoryTime, b: StoryTime): boolean {
+  return (
+    a.day === b.day &&
+    a.month.trim().toLowerCase() === b.month.trim().toLowerCase() &&
+    a.weekday.trim().toLowerCase() === b.weekday.trim().toLowerCase() &&
+    timeToMinutes(a.time) === timeToMinutes(b.time)
+  );
 }
 
 /** True when the date (day or month) differs. */
@@ -630,9 +738,9 @@ export function storyTimeConsistent(prev: StoryTime, next: StoryTime): boolean {
 export function storyTimeJumpTooLarge(prev: StoryTime, next: StoryTime, replyText: string): boolean {
   if (compareStoryTime(next, prev) < 0) return true;
   // A new day needs the reply to say so ("next morning", "they slept"), however small the clock change looks.
-  if (storyDateChanged(prev, next) && !NEW_DAY_CUES.test(replyText)) return true;
+  if (storyDateChanged(prev, next)) return !dayChangeExplained(prev, next, replyText);
   const jump = storyTimeDiffMinutes(prev, next);
-  return jump > STORY_TIME_MAX_JUMP_MINUTES && !TIME_SKIP_CUES.test(replyText);
+  return jump > STORY_TIME_MAX_JUMP_MINUTES && !TIME_SKIP_CUES.test(narrationOnly(replyText));
 }
 
 /**
@@ -691,7 +799,8 @@ export function storyClockPrompt(
       content:
         'You keep the in-story clock of a roleplay. Read the reply and decide the date and time at its end. ' +
         'Talk takes a few minutes; travel, waiting, sleep or a time skip take as long as the text says or implies. ' +
-        'The day only changes when the reply moves to another day (sleep, "the next morning", a time skip); otherwise keep the same day ' +
+        'The day only changes when the narration moves to another day (sleep, "the next morning", a time skip); plans or talk about ' +
+        'tomorrow in dialogue do not move it. Otherwise keep the same day ' +
         'and move only the clock. The weekday always moves together with the day. ' +
         'The clock never goes backwards. Answer with exactly one tag and nothing else:\n' +
         '<story_time month="Month name" day="Day of the month" weekday="Weekday name" time="HH:MM" />',
@@ -722,7 +831,7 @@ export function storyTimeFromCheck(prev: StoryTime, answer: string, replyText?: 
   if (!next || compareStoryTime(next, prev) <= 0 || storyTimeDiffMinutes(prev, next) > 60 * 24 * 60) {
     return advanceStoryTime(prev, STORY_TIME_FALLBACK_MINUTES);
   }
-  if (replyText !== undefined && storyDateChanged(prev, next) && !NEW_DAY_CUES.test(replyText)) {
+  if (replyText !== undefined && storyDateChanged(prev, next) && !dayChangeExplained(prev, next, replyText)) {
     const clockDiff = (((timeToMinutes(next.time) - timeToMinutes(prev.time)) % 1440) + 1440) % 1440;
     // A clock that went "back" (12:30 → 09:00) with no new day can't be right either: a few minutes on.
     return advanceStoryTime(prev, clockDiff > 0 && clockDiff <= STORY_TIME_MAX_JUMP_MINUTES ? clockDiff : STORY_TIME_FALLBACK_MINUTES);
@@ -875,7 +984,9 @@ export function applyThreadTags(
   resolved: string[],
   branchLength: number,
   now: number,
-  newId: () => string
+  newId: () => string,
+  dropped: string[] = [],
+  maxOpen = Number.POSITIVE_INFINITY
 ): StoryThread[] {
   const next = threads.map((t) => ({ ...t }));
   for (const title of opened) {
@@ -906,7 +1017,15 @@ export function applyThreadTags(
       known.updated_at = now;
     }
   }
-  return next;
+  for (const title of dropped) {
+    const known = findThread(next, title);
+    if (known && known.status === 'open') {
+      known.status = 'dropped';
+      known.pinned = false;
+      known.updated_at = now;
+    }
+  }
+  return tidyThreads(next, branchLength, maxOpen, now);
 }
 
 export function isThreadForgotten(thread: StoryThread, branchLength: number): boolean {
@@ -1803,15 +1922,25 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
         const parts = chat.rolling_summary.trim()
           ? [`## Story So Far (Rolling Summary)\n${chat.rolling_summary.trim()}`]
           : [];
-        const open = (chat.threads ?? []).filter((t) => t.status === 'open');
+        const limits = threadLimits(chat);
+        const openCount = (chat.threads ?? []).filter((t) => t.status === 'open').length;
+        const open = promptThreads(chat.threads ?? [], limits.shown);
         if (open.length > 0) {
           const lines = open.map((t) => `- ${t.title}${t.pinned ? ' (bring this back into the story soon)' : ''}`);
           parts.push(
-            `## Open Story Threads\n${lines.join('\n')}\nThese are unfinished. Keep them in mind and let them resurface naturally; do not resolve them all at once.`
+            `## Open Story Threads\n${lines.join('\n')}\nUnfinished plot hooks: let them resurface naturally and settle them one at a time.` +
+              (openCount >= limits.maxOpen ? ' The list is full: resolve or drop a thread before opening another.' : '')
           );
         }
         if (chat.story_plan) {
-          const section = storyPlanSection(chat.story_plan, branchMessages, chat.current_story_time ?? null, chat.story_time_enabled !== false);
+          const plan = chat.story_plan;
+          const section = storyPlanSection(
+            plan,
+            branchMessages,
+            chat.current_story_time ?? null,
+            chat.story_time_enabled !== false,
+            chat.plan_push?.plan_id === plan.id && chat.plan_push.step === planProgress(plan, branchMessages).current
+          );
           if (section) parts.push(macro(section));
         }
         return parts;

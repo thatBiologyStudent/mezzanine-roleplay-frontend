@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { Eye, EyeOff, Loader2, Map as MapIcon, SkipForward, Sparkles, Trash2 } from 'lucide-react';
+import { Eye, EyeOff, Flag, Loader2, Map as MapIcon, SkipForward, Sparkles, Trash2 } from 'lucide-react';
 import type { StoryPlan } from '../../types';
-import { formatMinutes, type PlanProgress } from '../../services/llm/storyPlan';
+import { formatMinutes, PLAN_OVERDUE_FACTOR, PLAN_OVERDUE_REPLIES, type PlanProgress } from '../../services/llm/storyPlan';
 
 export interface StoryPlanView {
   plan: StoryPlan;
@@ -9,6 +9,8 @@ export interface StoryPlanView {
   /** In-story minutes on the current step; null when the clock is off or can't tell. */
   minutesSpent: number | null;
   clockOn: boolean;
+  /** "Bring this step to its end" is waiting for the next reply. */
+  pushed: boolean;
 }
 
 interface Props {
@@ -17,6 +19,8 @@ interface Props {
   onAskQuestions: () => Promise<string[]>;
   onCreate: (questions: string[], answers: string | null) => Promise<void>;
   onSkip: () => void;
+  /** Tell the next reply to conclude the current step. */
+  onPush: () => void;
   onDrop: () => void;
 }
 
@@ -31,7 +35,7 @@ const errorText = (err: unknown) => (err instanceof Error ? err.message : String
  * Story tab → Plan a story arc. Setting it up is a short exchange (the AI asks what kind of arc,
  * or YOLO); afterwards only finished steps and the current step's title show, the rest stays hidden.
  */
-export function StoryPlanPanel({ view, canSkip, onAskQuestions, onCreate, onSkip, onDrop }: Props) {
+export function StoryPlanPanel({ view, canSkip, onAskQuestions, onCreate, onSkip, onPush, onDrop }: Props) {
   const [stage, setStage] = useState<Stage>({ kind: 'idle' });
   const [answers, setAnswers] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -192,9 +196,12 @@ export function StoryPlanPanel({ view, canSkip, onAskQuestions, onCreate, onSkip
     );
   }
 
-  const { plan, progress, minutesSpent, clockOn } = view;
+  const { plan, progress, minutesSpent, clockOn, pushed } = view;
   const current = plan.steps[progress.current];
-  const overdue = current && minutesSpent !== null && minutesSpent > current.duration_minutes * 1.5;
+  const overdue =
+    Boolean(current) &&
+    ((minutesSpent !== null && minutesSpent > current.duration_minutes * PLAN_OVERDUE_FACTOR) ||
+      progress.repliesOnStep >= PLAN_OVERDUE_REPLIES);
 
   return (
     <div className="space-y-3">
@@ -233,9 +240,10 @@ export function StoryPlanPanel({ view, canSkip, onAskQuestions, onCreate, onSkip
                   </p>
                   <p className="mt-0.5 text-[10px] text-[#706D64]">
                     ~{step.duration}
-                    {state === 'active' && minutesSpent !== null && (
+                    {state === 'active' && (minutesSpent !== null || overdue) && (
                       <span className={overdue ? 'text-[#E5AA50]' : ''}>
-                        {' '}· {formatMinutes(minutesSpent)} so far{overdue ? ' (overdue)' : ''}
+                        {minutesSpent !== null ? ` · ${formatMinutes(minutesSpent)} so far` : ''}
+                        {overdue ? ' (overdue)' : ''}
                       </span>
                     )}
                   </p>
@@ -262,6 +270,18 @@ export function StoryPlanPanel({ view, canSkip, onAskQuestions, onCreate, onSkip
         </p>
       )}
       <div className="flex flex-wrap gap-2">
+        {!progress.done && (
+          <button
+            type="button"
+            disabled={pushed}
+            onClick={onPush}
+            title="The next reply brings the current step to its conclusion (the story still plays it out)"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#343442] px-2.5 py-1 text-[11px] text-[#CFCBC0] hover:text-[#ECEAE4] disabled:border-[#D99B3E]/50 disabled:text-[#E8C27E]"
+          >
+            <Flag className="h-3 w-3" aria-hidden="true" />
+            {pushed ? 'Next reply ends this step' : 'Bring this step to its end'}
+          </button>
+        )}
         {!progress.done && (
           <button
             type="button"

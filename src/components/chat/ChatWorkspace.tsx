@@ -25,10 +25,11 @@ import type {
   StoryTime,
   UserPersona,
 } from '../../types';
-import { getChatRoster, getSiblingsForMessage, DEFAULT_STORY_TIME } from '../../services/llm/logic';
+import { getChatRoster, DEFAULT_STORY_TIME } from '../../services/llm/logic';
 import { AvatarImage } from '../ui/AvatarImage';
 import { useBlobUrl } from '../../hooks/useBlobUrl';
 import { MessageItem, type SpeakerPortrait } from './MessageItem';
+import { useLatestCallback } from '../../hooks/renderStability';
 import { CustomOpening } from './CustomOpening';
 import { WindowControls, usesCustomTitleBar, windowDragRegion } from '../layout/WindowTitleBar';
 
@@ -164,6 +165,20 @@ export function ChatWorkspace({
     }
     return map;
   }, [branchMessages, chat?.current_story_time, sceneCard?.story_start]);
+  // Replies that moved the story to another day get a "New day" marker.
+  const newDayByMessage = useMemo(() => {
+    const map = new Map<string, string>();
+    let prev: StoryTime | undefined;
+    for (const msg of branchMessages) {
+      const t = msg.story_time;
+      if (!t) continue;
+      if (prev && (prev.day !== t.day || prev.month.trim().toLowerCase() !== t.month.trim().toLowerCase())) {
+        map.set(msg.id, t.weekday.trim() || `Day ${t.day}`);
+      }
+      prev = t;
+    }
+    return map;
+  }, [branchMessages]);
   const [respondAs, setRespondAs] = useState('');
   const isGroup = groupCards.length > 0;
   const castCharacters = [sceneCard, ...groupCards].filter(
@@ -223,6 +238,102 @@ export function ChatWorkspace({
         : null;
     },
     [card, sceneCard, groupCards, chat, activePersona]
+  );
+
+  // Handlers that keep one identity for the life of the view, so the memoized messages
+  // don't redraw when the parent re-creates them (it does on every update).
+  const swipe = useLatestCallback(onSwipeMessage);
+  const edit = useLatestCallback(onEditMessage);
+  const regenerate = useLatestCallback(onRegenerateMessage);
+  const resend = useLatestCallback(onResendMessage);
+  const fork = useLatestCallback(onForkFromMessage);
+  const remove = useLatestCallback(onDeleteMessage);
+  const rewind = useLatestCallback(onRewindToMessage);
+  const visualize = useLatestCallback(onVisualizeMessage);
+  const scanLatest = useLatestCallback((m: ChatMessage) => onScanMessage?.(m));
+  const scan = onScanMessage ? scanLatest : undefined;
+  const saveSceneImage = useLatestCallback(onSaveSceneImage);
+  const removeSceneImage = useLatestCallback(onRemoveSceneImage);
+
+  // Swipe position of every message, worked out once per change instead of per message.
+  const siblingInfo = useMemo(() => {
+    const groups = new Map<string, ChatMessage[]>();
+    for (const m of allChatMessages) {
+      const key = m.parent_id ?? '';
+      const list = groups.get(key);
+      if (list) list.push(m);
+      else groups.set(key, [m]);
+    }
+    const info = new Map<string, { index: number; count: number }>();
+    for (const list of groups.values()) {
+      list.sort((a, b) => a.created_at - b.created_at);
+      list.forEach((m, i) => info.set(m.id, { index: i, count: list.length }));
+    }
+    return info;
+  }, [allChatMessages]);
+
+  // The message list only rebuilds when the chat changes, not on every keystroke in the composer.
+  const viewCard = sceneCard ?? card;
+  const messageList = useMemo(
+    () =>
+      viewCard
+        ? branchMessages.map((msg) => {
+            const sib = siblingInfo.get(msg.id) ?? { index: 0, count: 1 };
+            const msgPersona = personas.find((p) => p.id === msg.persona_id) ?? activePersona;
+            return (
+              <MessageItem
+                key={msg.id}
+                message={msg}
+                messageStyle={messageStyle}
+                card={viewCard}
+                speakerMode={speakerMode}
+                headerName={groupHeaderName}
+                persona={msgPersona}
+                siblingIndex={sib.index}
+                siblingCount={sib.count}
+                isStreaming={isStreaming && streamingMessageId === msg.id}
+                isVisualizing={visualizingMessageId === msg.id}
+                spicyBlurImages={spicyBlurImages}
+                resolveSpeaker={speakerMode ? resolveSpeaker : undefined}
+                onSwipe={swipe}
+                onEdit={edit}
+                onRegenerate={regenerate}
+                onResend={isStreaming ? undefined : resend}
+                storyTime={storyTimeEnabled ? storyTimeByMessage.get(msg.id) : undefined}
+                storyTimeEnabled={storyTimeEnabled}
+                newDay={newDayByMessage.get(msg.id)}
+                onFork={fork}
+                onDelete={remove}
+                onRewind={rewind}
+                onVisualize={visualize}
+                onScan={scan}
+                onSaveSceneImage={saveSceneImage}
+                onRemoveSceneImage={removeSceneImage}
+              />
+            );
+          })
+        : null,
+    // Handlers are stable (useLatestCallback); everything else that a message shows is listed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      viewCard,
+      branchMessages,
+      siblingInfo,
+      personas,
+      activePersona,
+      messageStyle,
+      speakerMode,
+      groupHeaderName,
+      isStreaming,
+      streamingMessageId,
+      visualizingMessageId,
+      spicyBlurImages,
+      resolveSpeaker,
+      storyTimeEnabled,
+      storyTimeByMessage,
+      newDayByMessage,
+      Boolean(onScanMessage),
+    ]
   );
 
   const handleSubmit = (e?: React.FormEvent) => {
@@ -431,41 +542,7 @@ export function ChatWorkspace({
               </div>
             </div>
           ) : (
-            branchMessages.map((msg) => {
-              const { siblings, index } = getSiblingsForMessage(allChatMessages, msg);
-              const msgPersona =
-                personas.find((p) => p.id === msg.persona_id) ?? activePersona;
-              return (
-                <MessageItem
-                  key={msg.id}
-                  message={msg}
-                  messageStyle={messageStyle}
-                  card={sceneCard ?? card}
-                  speakerMode={speakerMode}
-                  headerName={groupHeaderName}
-                  persona={msgPersona}
-                  siblingIndex={index}
-                  siblingCount={siblings.length}
-                  isStreaming={isStreaming && streamingMessageId === msg.id}
-                  isVisualizing={visualizingMessageId === msg.id}
-                  spicyBlurImages={spicyBlurImages}
-                  resolveSpeaker={speakerMode ? resolveSpeaker : undefined}
-                  onSwipe={(dir) => onSwipeMessage(msg, dir)}
-                  onEdit={onEditMessage}
-                  onRegenerate={onRegenerateMessage}
-                  onResend={isStreaming ? undefined : onResendMessage}
-                  storyTime={storyTimeEnabled ? storyTimeByMessage.get(msg.id) : undefined}
-                  storyTimeEnabled={storyTimeEnabled}
-                  onFork={onForkFromMessage}
-                  onDelete={onDeleteMessage}
-                  onRewind={onRewindToMessage}
-                  onVisualize={onVisualizeMessage}
-                  onScan={onScanMessage}
-                  onSaveSceneImage={onSaveSceneImage}
-                  onRemoveSceneImage={onRemoveSceneImage}
-                />
-              );
-            })
+            messageList
           )}
           {card && chat && storyNotStarted && !isStreaming && (
             <CustomOpening onWrite={onWriteOpening} disabled={isStreaming} />
