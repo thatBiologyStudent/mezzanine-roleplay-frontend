@@ -471,6 +471,11 @@ export function RightInspector({
                   Copy this chat onto a new world card, with {card.nickname?.trim() || card.name} as an NPC and the people and
                   places the story found on the roster. This chat stays as it is.
                 </p>
+                <p className="mt-1 text-[11px] leading-relaxed text-[#706D64]">
+                  Made for carrying on this story in the app: the new card gets a premise and rules, but no scenario,
+                  opening or example scenes, and the people and places stay with the chat. For a complete world card
+                  to share or export, build it in Edit Card & AI Assist instead.
+                </p>
                 <button
                   type="button"
                   onClick={onConvertToWorld}
