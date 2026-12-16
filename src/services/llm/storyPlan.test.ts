@@ -9,6 +9,8 @@ import {
   planProgress,
   storyPlanSection,
   storySoFar,
+  acceptStepDone,
+  PLAN_OVERDUE_REPLIES,
 } from './storyPlan';
 import { assemblePromptMessages, customOpeningInstruction, parseStructuredTags } from './logic';
 import type { ChatMessage, ChatSession, StoryCard, StoryPlan, StoryTime, UserPersona } from '../../types';
@@ -60,7 +62,7 @@ test('minutesFromWords and formatMinutes', () => {
 
 test('planProgress follows the branch: advances, skips, and other plans', () => {
   const p = plan();
-  assert.deepEqual(planProgress(p, []), { current: 0, done: false, startedAt: p.started_at });
+  assert.deepEqual(planProgress(p, []), { current: 0, done: false, startedAt: p.started_at, repliesOnStep: 0 });
   const branch = [
     msg({ story_time: at(6, '13:00') }),
     msg({ story_time: at(6, '20:00'), plan_advance: { plan_id: p.id, steps: 1 } }),
@@ -80,7 +82,10 @@ test('the prompt section shows the current step, flags it when overdue, and disa
   const p = plan();
   const fresh = storyPlanSection(p, [], at(6, '14:00'), true);
   assert.match(fresh, /Current step \(1 of 3\): The offer/);
-  assert.match(fresh, /After it: The run/);
+  // Two hours into a half-day step: too early to finish, and the next step isn't named yet.
+  assert.match(fresh, /Too early to finish it/);
+  assert.doesNotMatch(fresh, /After it/);
+  assert.match(storyPlanSection(p, [], at(6, '21:30'), true), /After it: The run/);
   assert.match(fresh, /plan_step_done/);
   assert.doesNotMatch(fresh, /overdue/);
   assert.doesNotMatch(fresh, /The betrayal/);
@@ -142,4 +147,37 @@ test('the story plan reaches the system prompt; the custom opening instruction i
   assert.match(hits[0].content, /I wake up in the hold of a ship\./);
   assert.match(hits[0].content, /Fog rolls over the quay/);
   assert.match(customOpeningInstruction('Start at dawn.', { first_message: '', type: 'character' }, 'Rowan'), /Rowan's description of the start: Start at dawn\./);
+});
+
+test('a step can only finish once half its time has passed, unless pushed or long overdue in replies', () => {
+  const p = plan();
+  const start = planProgress(p, []);
+  // Half a day planned: after 2 hours the done-tag is ignored, after 7 hours it counts.
+  assert.equal(acceptStepDone(p, start, at(6, '14:00'), true, false), false);
+  assert.equal(acceptStepDone(p, start, at(6, '19:00'), true, false), true);
+  // "Bring this step to its end" and a clock that's off both accept it right away.
+  assert.equal(acceptStepDone(p, start, at(6, '14:00'), true, true), true);
+  assert.equal(acceptStepDone(p, start, at(6, '14:00'), false, false), true);
+  // Many replies on the step: accepted however little story time passed.
+  const chatty = Array.from({ length: PLAN_OVERDUE_REPLIES }, () => msg({ created_at: 1 }));
+  assert.equal(acceptStepDone(p, planProgress(p, chatty), at(6, '14:00'), true, false), true);
+});
+
+test('many replies on one step make it overdue, and a push asks for the end in this reply', () => {
+  const p = plan();
+  const chatty = Array.from({ length: PLAN_OVERDUE_REPLIES }, () => msg({ created_at: 1 }));
+  assert.equal(planProgress(p, chatty).repliesOnStep, PLAN_OVERDUE_REPLIES);
+  // Replies from before the plan existed don't count.
+  assert.equal(planProgress(p, [msg({ created_at: 0 })]).repliesOnStep, 0);
+  const section = storyPlanSection(p, chatty, at(6, '13:00'), true);
+  assert.match(section, /overdue/);
+  assert.doesNotMatch(section, /Too early/);
+  const pushed = storyPlanSection(p, [], at(6, '13:00'), true, true);
+  assert.match(pushed, /bring it to its conclusion in this reply/);
+  assert.match(pushed, /After it: The run/);
+  // The twist rule is always there.
+  assert.match(pushed, /at most one unplanned complication/);
+  // An advance resets the count.
+  const advanced = [...chatty, msg({ created_at: 1, plan_advance: { plan_id: p.id, steps: 1 } }), msg({ created_at: 1 })];
+  assert.equal(planProgress(p, advanced).repliesOnStep, 1);
 });

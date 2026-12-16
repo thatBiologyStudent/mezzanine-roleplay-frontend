@@ -12,6 +12,7 @@ import {
   Download,
   Edit3,
   FileText,
+  Globe2,
   Flame,
   Image as ImageIcon,
   Loader2,
@@ -45,6 +46,7 @@ import {
   getChatLocations,
   getChatRoster,
   isThreadForgotten,
+  threadLimits,
   HOSTILITY_NAMES,
   PACING_NAMES,
   MONTH_NAMES,
@@ -129,7 +131,10 @@ interface RightInspectorProps {
   onPlanQuestions: () => Promise<string[]>;
   onCreatePlan: (questions: string[], answers: string | null) => Promise<void>;
   onSkipPlanStep: () => void;
+  onPushPlanStep: () => void;
   onDropPlan: () => void;
+  /** Character chats only: copy this chat onto a new world card. */
+  onConvertToWorld?: () => void;
 }
 
 export function RightInspector({
@@ -187,7 +192,9 @@ export function RightInspector({
   onPlanQuestions,
   onCreatePlan,
   onSkipPlanStep,
+  onPushPlanStep,
   onDropPlan,
+  onConvertToWorld,
 }: RightInspectorProps) {
   const [threadDraft, setThreadDraft] = useState('');
   const [editingStoryTime, setEditingStoryTime] = useState(false);
@@ -451,6 +458,26 @@ export function RightInspector({
                 <p className="mt-2 text-[11px] leading-relaxed text-[#706D64]">
                   Mix characters and up to one world. Replies use speaker sections with portraits.
                 </p>
+              </div>
+            )}
+
+            {chat && card.type === 'character' && !castHasWorld && onConvertToWorld && (
+              <div className="rounded-lg border border-[#24242E] bg-[#121217] p-3">
+                <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+                  <Globe2 className="h-3.5 w-3.5 text-[#D99B3E]" aria-hidden="true" />
+                  Grown into a world?
+                </h3>
+                <p className="mt-1 text-[11px] leading-relaxed text-[#706D64]">
+                  Copy this chat onto a new world card, with {card.nickname?.trim() || card.name} as an NPC and the people and
+                  places the story found on the roster. This chat stays as it is.
+                </p>
+                <button
+                  type="button"
+                  onClick={onConvertToWorld}
+                  className="mt-2 inline-flex items-center gap-1.5 rounded-md border border-[#2C2C36] bg-[#18181F] px-2.5 py-1 text-xs font-medium text-[#ECEAE4] hover:bg-[#22222C]"
+                >
+                  Turn into a world…
+                </button>
               </div>
             )}
 
@@ -1070,6 +1097,7 @@ export function RightInspector({
               onAskQuestions={onPlanQuestions}
               onCreate={onCreatePlan}
               onSkip={onSkipPlanStep}
+              onPush={onPushPlanStep}
               onDrop={onDropPlan}
             />
             {(() => {
@@ -1093,7 +1121,7 @@ export function RightInspector({
                         className={`shrink-0 rounded px-1 py-px text-[9px] font-semibold uppercase tracking-wide ${
                           t.status === 'resolved'
                             ? 'bg-[#1E2A22] text-[#8FB59A]'
-                            : t.status === 'dropped'
+                            : t.status === 'dropped' || t.status === 'faded'
                               ? 'bg-[#22222B] text-[#706D64]'
                               : t.pinned
                                 ? 'bg-[#2A2013] text-[#D99B3E]'
@@ -1164,9 +1192,56 @@ export function RightInspector({
                     Story Threads ({open.length} open)
                   </h3>
                   <p className="text-[11px] leading-relaxed text-[#706D64]">
-                    Plot hooks the AI opens and settles on its own. Open ones stay in the prompt; pin one to have it
-                    woven back in. Threads untouched for a while show as forgotten.
+                    Plot hooks the AI opens, settles and drops on its own. The most recently active ones go into the
+                    prompt; pin one to have it woven back in. Threads untouched for a while show as forgotten, later
+                    they fade (you can reopen them).
                   </p>
+                  {(() => {
+                    const limits = threadLimits(chat);
+                    const numberField = (
+                      label: string,
+                      title: string,
+                      value: number,
+                      min: number,
+                      max: number,
+                      onChange: (v: number) => void
+                    ) => (
+                      <label className="flex items-center justify-between gap-2 text-[11px] text-[#CFCBC0]" title={title}>
+                        <span>{label}</span>
+                        <input
+                          type="number"
+                          min={min}
+                          max={max}
+                          value={value}
+                          onChange={(e) => {
+                            const v = Math.round(Number(e.target.value));
+                            if (Number.isFinite(v)) onChange(Math.min(max, Math.max(min, v)));
+                          }}
+                          className="w-14 rounded-md border border-[#2A2A34] bg-[#141419] px-1.5 py-0.5 text-right text-xs tabular-nums text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                        />
+                      </label>
+                    );
+                    return (
+                      <div className="space-y-1.5 rounded-lg border border-[#24242E] bg-[#121217] p-2.5">
+                        {numberField(
+                          'Threads the AI sees',
+                          'Open threads that go into the prompt: the most recently active ones. Pinned threads always go in on top.',
+                          limits.shown,
+                          1,
+                          Math.min(10, limits.maxOpen),
+                          (v) => onUpdateChat({ thread_prompt_count: v })
+                        )}
+                        {numberField(
+                          'Max open threads',
+                          'Most threads open at once. Past it, the least active unpinned thread fades; when the list is full the AI is told to settle one first.',
+                          limits.maxOpen,
+                          1,
+                          15,
+                          (v) => onUpdateChat({ thread_max_open: v })
+                        )}
+                      </div>
+                    );
+                  })()}
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
@@ -1216,7 +1291,7 @@ export function RightInspector({
                         onClick={() => setShowClosedThreads((v) => !v)}
                         className="text-[11px] text-[#9C988D] hover:text-[#ECEAE4]"
                       >
-                        {showClosedThreads ? 'Hide' : 'Show'} resolved & dropped ({closed.length})
+                        {showClosedThreads ? 'Hide' : 'Show'} resolved, dropped & faded ({closed.length})
                       </button>
                       {showClosedThreads && <ul className="mt-2 space-y-2">{closed.map(row)}</ul>}
                     </div>

@@ -14,6 +14,12 @@ export const PLAN_MIN_STEPS = 3;
 export const PLAN_MAX_STEPS = 7;
 /** A step counts as overdue once the story spent this many times its estimate on it. */
 export const PLAN_OVERDUE_FACTOR = 1.5;
+/** Before this share of its estimate has passed, a step can't be finished yet (the tag is ignored). */
+export const PLAN_EARLY_FACTOR = 0.5;
+/** From this share of its estimate on, the next step is named in the prompt as the direction. */
+export const PLAN_DUE_FACTOR = 0.75;
+/** A step also counts as overdue after this many replies, however little story time passed. */
+export const PLAN_OVERDUE_REPLIES = 15;
 /** About 6k tokens of the latest replies go into the planner's view of the story. */
 const RECENT_CHARS = 24000;
 
@@ -26,23 +32,53 @@ export interface PlanProgress {
   done: boolean;
   /** Story clock when the current step began (the reply that finished the step before it). */
   startedAt: StoryTime | null;
+  /** Replies written since the current step began. */
+  repliesOnStep: number;
 }
 
+type PlanBranchMessage = Pick<ChatMessage, 'plan_advance' | 'story_time'> &
+  Partial<Pick<ChatMessage, 'role' | 'created_at'>>;
+
 /** Where the branch on screen stands in the plan. */
-export function planProgress(plan: StoryPlan, branch: Pick<ChatMessage, 'plan_advance' | 'story_time'>[]): PlanProgress {
+export function planProgress(plan: StoryPlan, branch: PlanBranchMessage[]): PlanProgress {
   let current = 0;
   let startedAt: StoryTime | null = plan.started_at ?? null;
   let clock: StoryTime | null = null;
+  let repliesOnStep = 0;
   for (const m of branch) {
     if (m.story_time) clock = m.story_time;
+    // Replies written since the plan exists (older history isn't time spent on step 1).
+    if (m.role === 'assistant' && (m.created_at ?? 0) > plan.created_at) repliesOnStep += 1;
     const adv = m.plan_advance;
     if (adv && adv.plan_id === plan.id && adv.steps > 0) {
       current += adv.steps;
       startedAt = clock ?? startedAt;
+      repliesOnStep = 0;
     }
   }
   current = Math.min(current, plan.steps.length);
-  return { current, done: current >= plan.steps.length, startedAt };
+  return { current, done: current >= plan.steps.length, startedAt, repliesOnStep };
+}
+
+/**
+ * Whether a reply's <plan_step_done/> is taken. Too early (less than half the step's estimate of story
+ * time) it is ignored, unless the player asked for the step to end or it already ran many replies.
+ * `now` is the story time at the end of that reply.
+ */
+export function acceptStepDone(
+  plan: StoryPlan,
+  progress: PlanProgress,
+  now: StoryTime | null,
+  clockOn: boolean,
+  pushed: boolean
+): boolean {
+  if (progress.done) return false;
+  if (pushed || !clockOn) return true;
+  const step = plan.steps[progress.current];
+  const spent = minutesOnStep(progress, now);
+  if (spent === null || step.duration_minutes <= 0) return true;
+  if (progress.repliesOnStep + 1 >= PLAN_OVERDUE_REPLIES) return true;
+  return spent >= step.duration_minutes * PLAN_EARLY_FACTOR;
 }
 
 /** In-story minutes spent on the current step so far; null when the clock can't tell. */
@@ -68,28 +104,38 @@ export function formatMinutes(minutes: number): string {
  */
 export function storyPlanSection(
   plan: StoryPlan,
-  branch: Pick<ChatMessage, 'plan_advance' | 'story_time'>[],
+  branch: PlanBranchMessage[],
   now: StoryTime | null,
-  clockOn: boolean
+  clockOn: boolean,
+  /** The player pressed "Bring this step to its end". */
+  pushed = false
 ): string {
   const progress = planProgress(plan, branch);
   if (progress.done) return '';
   const step = plan.steps[progress.current];
   const next = plan.steps[progress.current + 1];
   const spent = clockOn ? minutesOnStep(progress, now) : null;
-  const overdue = spent !== null && step.duration_minutes > 0 && spent > step.duration_minutes * PLAN_OVERDUE_FACTOR;
+  const timed = spent !== null && step.duration_minutes > 0;
+  const overdue =
+    (timed && spent! > step.duration_minutes * PLAN_OVERDUE_FACTOR) || progress.repliesOnStep >= PLAN_OVERDUE_REPLIES;
+  const early = timed && !pushed && !overdue && spent! < step.duration_minutes * PLAN_EARLY_FACTOR;
+  const due = !timed || overdue || pushed || spent! >= step.duration_minutes * PLAN_DUE_FACTOR;
   const lines = [
     `## Story Plan (secret: never mention it)`,
     `The story is heading somewhere: ${plan.premise}`,
     `Current step (${progress.current + 1} of ${plan.steps.length}): ${step.title}. ${step.detail}`,
-    `Intended length: ${step.duration}${spent !== null ? `; ${formatMinutes(spent)} of story time spent on it so far` : ''}.`,
-    next ? `After it: ${next.title}.` : 'This is the last step: bring the arc to a satisfying end.',
-    'Steer toward this step through the world and its characters, at the chat\'s pacing. Never force it on {{user}}, ' +
-      'never skip ahead, and react to what {{user}} does even when it leads elsewhere for a while.',
+    `Intended length: ${step.duration}${spent !== null ? `; ${formatMinutes(spent)} of story time spent on it so far` : ''}.` +
+      (early ? ' Too early to finish it: keep developing this step.' : ''),
   ];
-  if (overdue) {
-    lines.push('This step is overdue: bring it to its conclusion within the next few replies.');
-  }
+  if (!next) lines.push('This is the last step: bring the arc to a satisfying end.');
+  else if (due) lines.push(`After it: ${next.title}.`);
+  lines.push(
+    'Steer toward this step through the world and its characters, at the chat\'s pacing, and react to what {{user}} does ' +
+      'even when it leads elsewhere for a while. Twists belong to the plan: add at most one unplanned complication of your ' +
+      'own per step, and never take back or postpone the step\'s payoff (an answer given stays given).'
+  );
+  if (pushed) lines.push('The player wants this step finished: bring it to its conclusion in this reply.');
+  else if (overdue) lines.push('This step is overdue: bring it to its conclusion within the next few replies.');
   lines.push(PLAN_STEP_DONE_INSTRUCTION);
   return lines.join('\n');
 }
@@ -170,7 +216,9 @@ export function planPrompt(story: string, questions: string[], answers: string |
         `You plan the next story arc of an ongoing roleplay. It picks up from where the story is now: the first step starts ` +
         `with the current situation and builds on what has happened, the characters met and the open threads. ` +
         `Write ${PLAN_MIN_STEPS} to ${PLAN_MAX_STEPS} steps that build to a climax and an ending. Each step is a stage of the ` +
-        `arc, not a single scene, and leaves room for the player's own choices. For each step give a short title, ` +
+        `arc, not a single scene, and leaves room for the player's own choices. Build at least one twist or reversal into ` +
+        `the steps (the player doesn't see the details), so the arc surprises without the narrator improvising new ones. ` +
+        `For each step give a short title, ` +
         `two or three sentences on what should happen, and a rough length in in-story time (in words, e.g. "about half a ` +
         `day", and in minutes). Answer with JSON only:\n` +
         `{"premise":"one or two sentences on what this arc is about","steps":[{"title":"…","detail":"…","duration":"about …","minutes":720}]}`,
