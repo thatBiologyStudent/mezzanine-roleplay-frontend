@@ -18,6 +18,20 @@ export interface WhatsNewEntry {
 /** Newest first. */
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: '0.3.3',
+    title: 'A Discord server, and an easier way to report bugs',
+    items: [
+      {
+        text: 'Mezzanine now has a Discord server, shared with my other apps: news about new versions, help with setup, bug reports, feature ideas, and a place to share your stories.',
+        where: 'Left sidebar → bottom → Discord',
+      },
+      {
+        text: 'Report a bug: send it as a GitHub issue or post it in the bug-reports forum on Discord. Feature ideas are welcome there too.',
+        where: 'Left sidebar → bottom → Report a bug',
+      },
+    ],
+  },
+  {
     version: '0.3.2',
     title: 'Turn a chat into a world, steadier story plans, and no more typing lag',
     items: [
