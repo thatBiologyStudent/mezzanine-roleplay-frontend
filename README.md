@@ -10,6 +10,8 @@ Bring your own model, keep your stories on your own devices.
 <a href="https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases/download/v0.3.2/Mezzanine_0.3.2_x64-setup.exe"><img src="https://img.shields.io/badge/Download-Windows-D99B3E?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows" height="40" /></a>
 &nbsp;
 <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend"><img src="https://img.shields.io/badge/Get_it_on-Obtainium-6750A4?style=for-the-badge&logo=android&logoColor=white" alt="Get it on Obtainium" height="40" /></a>
+&nbsp;
+<a href="https://discord.gg/xmERHKqrb5"><img src="https://img.shields.io/badge/Join-Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Discord" height="40" /></a>
 
 [All releases](https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases) · Alpha · GPL-3.0
 
