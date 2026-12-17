@@ -7,7 +7,7 @@
 **A local-first roleplay client for Windows and Android.**
 Bring your own model, keep your stories on your own devices.
 
-<a href="https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases/download/v0.3.2/Mezzanine_0.3.2_x64-setup.exe"><img src="https://img.shields.io/badge/Download-Windows-D99B3E?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows" height="40" /></a>
+<a href="https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases/download/v0.3.3/Mezzanine_0.3.3_x64-setup.exe"><img src="https://img.shields.io/badge/Download-Windows-D99B3E?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows" height="40" /></a>
 &nbsp;
 <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend"><img src="https://img.shields.io/badge/Get_it_on-Obtainium-6750A4?style=for-the-badge&logo=android&logoColor=white" alt="Get it on Obtainium" height="40" /></a>
 &nbsp;
@@ -17,9 +17,9 @@ Bring your own model, keep your stories on your own devices.
 
 </div>
 
-![A world chat: each character speaks in their own section with a portrait](docs/screenshots/world-chat.png)
+![A world chat: each character speaks in their own section with a portrait, the story panel on the right](docs/screenshots/world-chat-2.webp)
 
-Mezzanine plays character cards and whole worlds with any OpenAI-compatible model. It keeps track of the story for you: what happened, who knows what, how everyone feels about you, and which plot threads are still open. It can illustrate scenes and places as you go. Everything is stored on your device; nothing goes through a server of ours.
+Mezzanine plays character cards and whole worlds with any OpenAI-compatible model. It keeps track of the story for you: what happened, who knows what, how everyone feels about you, and which plot threads are still open. It can plan where the story goes next and illustrate scenes and places as you go. Everything is stored on your device; nothing goes through a server of ours.
 
 > **Alpha.** Expect rough edges, and back up your data (Settings → Backup) before updating.
 
@@ -32,30 +32,49 @@ Mezzanine plays character cards and whole worlds with any OpenAI-compatible mode
 - **AI creation wizard.** Describe a rough idea, answer a few questions, and get a finished card. Every field also has its own AI Assist.
 - **Browse cardex.** Search millions of archived cards and import one with a click.
 - **Lorebooks** with keyword triggers, shared between cards.
+- **Turn a chat into a world.** When a one-on-one chat grows a cast of its own, copy it onto a new world card. The character becomes an NPC; memories, threads, the summary and the story plan come along.
+- **Write your own opening.** Skip the card's greeting and start the scene the way you want it.
+- **Personas.** Several versions of yourself, picked per chat.
+
+### Story direction
+Left alone, models wander or rush. Give the story a plan, a clock and a pace, and the AI keeps it on course.
+- **Story plans.** Plan the next arc as a few steps, each with a rough length in story time. The AI asks what you have in mind, or picks itself if you hit YOLO. You only see each step once it begins, and you can tell the AI to bring a step that drags on to its end.
+- **The in-story clock.** Every reply carries the time and day in the story, and a new day gets its own marker.
+- **Rewind to here.** Go back to any message, and the clock, memories and summary go back with it.
+- **Pacing** from slow burn to brisk, and a **world attitude** from hostile (it pushes back, with lasting consequences) to gentle.
+- **Story threads.** Plot hooks the AI opens, settles and drops by itself. Pin one to weave it back in, and set how many the AI sees and how many stay open.
+- **Not everyone talks every turn.** In a group, only the characters who have something to say speak up.
+
+<p align="center"><img src="docs/screenshots/panel-story.webp" width="256" alt="The Story tab: story plan, clock, pacing, world attitude and threads" /></p>
 
 ### Memory that keeps up with long stories
-- **Memories** are pulled out of the chat automatically and brought back when they matter: ranked by how well they fit the current scene, with a cap you set per chat and a recall log that shows why each one was picked.
-- **Recall by meaning** (experimental). A small model that ships with the app and runs offline on your device finds memories by what they mean, not just matching words.
+- **Memories** are pulled out of the chat automatically and brought back when they matter.
+- **Every memory gets a score:** half how well its words match the scene, half how close its meaning is. The best ones go into the prompt, up to the Max Recall you set.
+- **Recall by meaning** (experimental). A small model that ships with the app and runs offline on your device finds memories that fit the scene even when they share no words with it.
+- **The recall log** shows which memories the next reply gets and why, scores included.
 - **Rolling summary.** The story so far, kept in order and condensed as it grows, with a length you choose.
 - **Story threads.** Plot hooks the AI opens and settles by itself. Pin one to have it woven back in.
 - **How people see you.** Private notes on trust, grudges and debts for every character, updated as you play and only sent while that person is in the scene.
 - **Persona progress.** Your standing, allies and goals carry over into new chats with the same card.
 
+<p align="center"><img src="docs/screenshots/panel-memory.webp" width="256" alt="The Memory tab: summary, memories and settings" />&nbsp;&nbsp;<img src="docs/screenshots/panel-recall-log.webp" width="246" alt="The recall log: 98 memories, the 10 recalled ones with their scores" /></p>
+
 ### Pictures
 - **Scene visualization.** Illustrate any reply with one click, or let the AI ask for a picture when a moment calls for one.
 - **Portraits and location backdrops.** Generate portraits for characters and NPCs, and a backdrop for each place, shown behind the chat while you're there.
+- **Art styles:** anime, semi-realistic, oil painting, comic, dark fantasy, watercolor, or your own. Set a default, then change it per card or per chat.
 - Works with **OpenAI-compatible image APIs, Automatic1111, ComfyUI and Sogni**.
 
 ### Writing quality
 - **House formatting rules** for narration, thoughts and dialogue, with automatic clean-up when a model drifts.
 - **Prompt conflict check.** When you import a card with its own formatting block, the AI points out instructions that clash with yours and lets you remove them.
 - **Banned words and phrases.** Mezzanine rewrites the sentence or marks it, your choice.
-- **Regenerate with feedback**, a director's note for the next reply, author's note, and fork chat at any message.
+- **Regenerate with feedback**, a director's note for the next reply, author's note, rewind to any message, or fork the chat there.
 - **Reply length** in words, and **reasoning** shown in a collapsible block, with effort settings for models that support it.
 
 ### Providers
 - **Any OpenAI-compatible API:** OpenRouter, NanoGPT, Literouter, Featherless, ArliAI, or your own local server.
-- **Several connections and API keys**, a saved model library, and a separate model per task (chat, summaries, memories, image prompts, card creation).
+- **Several connections and API keys**, a saved model library, and a separate model per task (chat, summaries, memories, image prompts, card creation). Set how many requests a provider may run at once.
 - **Spicy mode** with its own text and image profiles, switchable per chat.
 
 ### Bring your chats with you
@@ -70,10 +89,10 @@ Mezzanine plays character cards and whole worlds with any OpenAI-compatible mode
 |---|---|
 | ![Scene visualization](docs/screenshots/scene-image.webp) | ![Location backdrop behind the chat](docs/screenshots/location-backdrop.webp) |
 | **Scene visualization** in the chat | **Location backdrops** and the world's places |
-| ![Memory and summary engine](docs/screenshots/memory.png) | ![Story threads and how people see you](docs/screenshots/story-threads.png) |
-| **Memories** and the rolling summary | **Story threads** and relationships |
-| ![Text-message chat](docs/screenshots/text-message-chat.png) | ![Browse cardex](docs/screenshots/cardex-browser.webp) |
-| **Text-message mode** | **Browse cardex** |
+| ![Turn a chat into a world](docs/screenshots/panel-turn-into-world.webp) | ![Text-message chat](docs/screenshots/text-message-2.webp) |
+| **Turn a chat into a world** | **Text-message mode** |
+| ![Browse cardex](docs/screenshots/cardex-browser.webp) | |
+| **Browse cardex** | |
 | ![Character creation with the AI wizard](docs/screenshots/character-creation.png) | ![Importing a Wyvern chat](docs/screenshots/chat-import.webp) |
 | **AI creation wizard** | **Chat import** from SillyTavern or Wyvern |
 
@@ -87,7 +106,7 @@ Mezzanine plays character cards and whole worlds with any OpenAI-compatible mode
 
 **Windows:** download `Mezzanine_x.y.z_x64-setup.exe` from the [releases](https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases) and run it. The app shows a banner when a new release is out.
 
-**Android (arm64):** add `https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend` in [Obtainium](https://github.com/ImranR98/Obtainium) and turn on **Include prereleases** to get updates automatically, or install the APK from the releases page.
+**Android (arm64):** add `https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend` in [Obtainium](https://github.com/ImranR98/Obtainium) to get updates automatically, or install the APK from the releases page.
 
 Then open **Settings → Providers**, add a connection with your API key, and pick a model.
 
