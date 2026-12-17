@@ -17,6 +17,7 @@ import {
 import type { CardType, ChatSession, StoryCard } from '../../types';
 import { AvatarImage } from '../ui/AvatarImage';
 import { windowDragRegion } from './WindowTitleBar';
+import { CommunityLinks } from './CommunityLinks';
 
 interface LibrarySidebarProps {
   cards: StoryCard[];
@@ -396,6 +397,7 @@ export function LibrarySidebar({
           <span>What&apos;s new{whatsNewDot && <span className="sr-only"> (recently updated)</span>}</span>
           <span className="ml-auto tabular-nums text-[#706D64]">v{appVersion}</span>
         </button>
+        <CommunityLinks appVersion={appVersion} />
       </div>
     </aside>
   );
