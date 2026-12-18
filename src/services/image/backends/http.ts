@@ -25,7 +25,7 @@ export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** fetch wrapper that turns failures into readable messages (auth vs http vs network). */
 export async function apiFetch(
   url: string,
-  init: RequestInit & { timeoutMs?: number } = {}
+  init: RequestInit & { timeoutMs?: number; viaRelay?: boolean } = {}
 ): Promise<Response> {
   const { timeoutMs, ...rest } = init;
   let res: Response;
@@ -49,7 +49,7 @@ export async function apiFetch(
   return res;
 }
 
-export async function apiJson<T = unknown>(url: string, init: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
+export async function apiJson<T = unknown>(url: string, init: RequestInit & { timeoutMs?: number; viaRelay?: boolean } = {}): Promise<T> {
   const res = await apiFetch(url, init);
   return (await res.json()) as T;
 }

@@ -1,7 +1,9 @@
 /**
- * Slim port of Alembic's providers/classify.ts: just what chat_image's model listing needs
+ * Slim port of Alembic's providers/classify.ts: what the image backends' model listing needs
  * (extractModelList, isImageModel, imageModelInfo). Metadata wins when present; otherwise
- * the model id is matched against known image-model names.
+ * the model id is matched against known image-model names. imageModelInfo is the full
+ * Alembic version (params, maxImages, upscale factors, defaults, aspect params, slots) —
+ * the engine's size/parameter picking reads them; the ids listed are unchanged.
  */
 import type { ImageModelInfo } from './types';
 
@@ -31,25 +33,66 @@ export function isImageModel(id: string, meta?: Record<string, unknown>): boolea
   return IMAGE_NAME.test(id) || IMAGE_SUFFIX.test(id);
 }
 
+const UPSCALE_NAME = /(upscal|seedvr|vosr|esrgan|super-?res|4x-|x4-|real-?esr)/i;
+
 /** Reads capability metadata (NanoGPT/OpenRouter style) into slots; undefined slots = unknown. */
 export function imageModelInfo(id: string, meta: Record<string, unknown>): ImageModelInfo {
-  const info: ImageModelInfo = { id };
-  if (typeof meta.name === 'string' && meta.name !== id) info.name = meta.name;
-  const sp = meta.supported_parameters as Record<string, unknown> | undefined;
-  if (sp && typeof sp === 'object') {
-    if (Array.isArray(sp.resolutions)) info.resolutions = sp.resolutions.map(String);
-  }
-  const pr = meta.pricing as Record<string, unknown> | undefined;
+  const m = meta as any;
+  const tags: string[] = (Array.isArray(m?.tags) ? m.tags : []).map((t: any) => String(t).toLowerCase());
+  const caps = m?.capabilities;
+  const inm: string[] | undefined = m?.architecture?.input_modalities;
+  const sp = m?.supported_parameters ?? {};
+  const isUpscale = tags.includes('upscale') || UPSCALE_NAME.test(id) || UPSCALE_NAME.test(String(m?.name ?? ''));
+  const resolutions = Array.isArray(sp.resolutions) ? sp.resolutions.map(String) : undefined;
+  const info: ImageModelInfo = { id, resolutions };
+  if (m?.supported_parameters && typeof m.supported_parameters === 'object') info.params = Object.keys(m.supported_parameters);
+  if (typeof m?.name === 'string' && m.name !== id) info.name = m.name;
+  // price: "starting_at", or the cheapest entry of per_image (number or {size: price})
+  const pr = m?.pricing;
   if (pr && typeof pr === 'object') {
     const per = pr.per_image;
-    const vals =
-      typeof per === 'number'
-        ? [per]
-        : per && typeof per === 'object'
-          ? Object.values(per).filter((v): v is number => typeof v === 'number')
-          : [];
+    const vals = typeof per === 'number' ? [per] : per && typeof per === 'object' ? Object.values(per).filter((v): v is number => typeof v === 'number') : [];
     const p = typeof pr.starting_at === 'number' ? pr.starting_at : vals.length ? Math.min(...vals) : undefined;
     if (p !== undefined && p >= 0) info.price = p;
+  }
+  if (typeof sp.fixed_upscale_factor === 'number') info.fixedFactor = sp.fixed_upscale_factor;
+  const maxImg = sp.max_output_images ?? sp.max_images ?? sp.n?.maximum;
+  if (typeof maxImg === 'number' && maxImg > 0) info.maxImages = maxImg;
+  if (typeof sp.max_input_images === 'number' && sp.max_input_images > 0) info.maxInputImages = sp.max_input_images;
+  // NanoGPT: {"guidance_scale": {"min", "max", "default"}, "num_inference_steps": {...}}
+  const gs = sp.guidance_scale, st = sp.num_inference_steps;
+  if ((gs && typeof gs === 'object' && typeof gs.default === 'number') || (st && typeof st === 'object' && typeof st.default === 'number'))
+    info.defaults = {
+      cfg: typeof gs?.default === 'number' ? gs.default : undefined,
+      steps: typeof st?.default === 'number' ? st.default : undefined,
+      maxCfg: typeof gs?.max === 'number' ? gs.max : undefined,
+      maxSteps: typeof st?.max === 'number' ? st.max : undefined,
+    };
+  if ('aspect_ratio' in sp || 'aspect_ratios' in sp) {
+    info.aspectParam = true;
+    const ar = sp.aspect_ratio ?? sp.aspect_ratios;
+    if (Array.isArray(ar)) info.aspectRatios = ar.map(String);
+    else if (Array.isArray(ar?.values)) info.aspectRatios = ar.values.map(String);
+  }
+  if (sp.upscale_factor && typeof sp.upscale_factor === 'object') info.upscaleFactor = { min: sp.upscale_factor.minimum ?? 1, max: sp.upscale_factor.maximum ?? 4 };
+  info.inpaint = !!(caps?.inpainting || tags.some((t) => /inpaint|mask/.test(t)));
+
+  const hasMeta = !!(caps || inm || tags.length);
+  if (isUpscale) info.slots = ['upscale'];
+  else if (hasMeta) {
+    const takesImage = inm ? inm.includes('image') : !!caps?.image_to_image || tags.some((t) => /image-to-image|image-edit|img2img|inpaint/.test(t));
+    const takesText = inm ? inm.includes('text') : true;
+    const utility =
+      tags.some((t) => /background-removal|depth-estimation|segmentation|utility|enhancement|text-removal|guided-cutout/.test(t)) ||
+      /(crop|rmbg|birefnet|background-?remov|bg-?remov|depth|segment|denoise|super-?focus|cutout)/i.test(`${id} ${m?.name ?? ''}`);
+    const slots: ('generate' | 'edit')[] = [];
+    if (takesText && !utility && (caps?.image_generation ?? true) && !(inm && inm.length === 1 && inm[0] === 'image')) {
+      // pure text→image models, plus edit models that also generate from text alone
+      if (!tags.length || tags.includes('text-to-image') || !takesImage || tags.includes('image-generation')) slots.push('generate');
+    }
+    // utilities (crop, background removal, depth, segmentation, denoise…) are not editors: keep them out of the edit list
+    if ((takesImage || caps?.image_to_image) && !utility) slots.push('edit');
+    info.slots = slots.length ? slots : utility ? [] : ['edit'];
   }
   return info;
 }

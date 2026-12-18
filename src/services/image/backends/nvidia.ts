@@ -1,12 +1,15 @@
-import type { BackendConn } from './conn';
+import { type BackendConn } from './conn';
 import { ApiError, apiJson, trimUrl } from './http';
-import { base64ToBlob, type GenContext, type GenImage, type GenParams, type ImageBackend, type ImageModelInfo } from './types';
+import { blobToDataUrl, resizeBlob } from './imgutil';
+import { base64ToBlob, type BackendCapabilities, type GenContext, type GenImage, type GenParams, type ImageBackend, type ImageModelInfo, type Img2ImgParams } from './types';
 
 /**
  * NVIDIA NIM hosted image models (build.nvidia.com), free with an NVIDIA Developer account (~40 requests/min).
  *   POST https://ai.api.nvidia.com/v1/genai/{publisher}/{model}   →  { artifacts: [{ base64, finishReason, seed }] }
  * The image model list is read live from NVIDIA's catalog. Sizes are snapped to the FLUX size list.
- * Ported txt2img only; Alembic's img2img (Kontext edit) path is not ported.
+ * Port of Alembic's providers/image/nvidia.ts: txt2img plus img2img — edits go through
+ * FLUX.1 Kontext (or another edit model) with the source inlined as a small data URL.
+ * Masked inpainting is not supported.
  */
 
 /** Used only when the live catalog can't be read. */
@@ -56,8 +59,35 @@ interface CatalogEntry {
   attributes?: { key: string; value: string }[];
 }
 
+/** NVIDIA's hosted endpoints only accept small inline images (~180 KB). */
+const INLINE_LIMIT = 175_000;
+async function smallDataUrl(img: Blob): Promise<string> {
+  for (const [edge, q] of [
+    [1024, 0.85],
+    [896, 0.8],
+    [768, 0.75],
+    [640, 0.7],
+    [512, 0.7],
+  ] as const) {
+    const url = await blobToDataUrl(await resizeBlob(img, edge, 'image/jpeg', q));
+    if (url.length <= INLINE_LIMIT) return url;
+  }
+  throw new Error('NVIDIA: the source image is too large to send even after shrinking it.');
+}
+
 export class NvidiaImageBackend implements ImageBackend {
-  readonly promptStyle = 'natural' as const;
+  readonly capabilities: BackendCapabilities = {
+    img2img: true,
+    inpaint: false,
+    upscale: false,
+    interrogate: false,
+    negative: false,
+    steps: true,
+    samplers: false,
+    seed: true,
+    denoise: false,
+    promptStyle: 'natural',
+  };
 
   constructor(private conn: BackendConn) {}
 
@@ -114,27 +144,46 @@ export class NvidiaImageBackend implements ImageBackend {
     return (await this.listModelsDetailed()).map((m) => m.id);
   }
 
-  async txt2img(p: GenParams, ctx?: GenContext): Promise<GenImage[]> {
+  txt2img(p: GenParams, ctx?: GenContext): Promise<GenImage[]> {
     const model = p.model || this.conn.model || FALLBACK[0].id;
     if (/kontext/.test(model)) throw new Error('FLUX.1 Kontext only edits images. Use FLUX.1 schnell or dev to generate.');
+    return this.runMany(model, p, undefined, ctx);
+  }
+
+  async img2img(p: Img2ImgParams, ctx?: GenContext): Promise<GenImage[]> {
+    if (p.mask) throw new Error('NVIDIA: masked inpainting is not supported. Describe the change and edit the whole image instead.');
+    // FLUX.1 schnell/dev can't take an input image: use Kontext unless an edit-capable model was chosen
+    const model = p.model && !/flux\.1-(schnell|dev)$/.test(p.model) ? p.model : 'black-forest-labs/flux.1-kontext-dev';
+    return this.runMany(model, p, await smallDataUrl(p.image), ctx);
+  }
+
+  private async runMany(model: string, p: GenParams, image: string | undefined, ctx?: GenContext): Promise<GenImage[]> {
     const n = Math.max(1, Math.min(p.count ?? 1, 4));
     const out: GenImage[] = [];
     for (let i = 0; i < n; i++) {
       if (ctx?.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const seed = p.seed != null && p.seed >= 0 ? p.seed + i : Math.floor(Math.random() * 2 ** 31);
-      out.push({ blob: await this.runOne(model, p, seed, ctx?.signal), seed });
+      out.push({ blob: await this.runOne(model, p, image, seed, ctx?.signal), seed });
       ctx?.onProgress?.((i + 1) / n);
     }
     return out;
   }
 
-  private async runOne(model: string, p: GenParams, seed: number, signal?: AbortSignal): Promise<Blob> {
-    const [width, height] = nearestSize(p.width, p.height);
-    const body: Record<string, unknown> = /flux\.1-schnell/.test(model)
-      ? { prompt: p.prompt, width, height, steps: 4, seed } // schnell is distilled for 1–4 steps
-      : /flux\.1-dev/.test(model)
-        ? { prompt: p.prompt, mode: 'base', width, height, steps: Math.max(1, Math.min(p.steps ?? 30, 50)), cfg_scale: p.cfg && p.cfg <= 9 ? p.cfg : 3.5, seed }
-        : { prompt: p.prompt, width, height, seed, ...(p.steps ? { steps: Math.max(1, Math.min(p.steps, 50)) } : {}) };
+  private async runOne(model: string, p: GenParams, image: string | undefined, seed: number, signal?: AbortSignal): Promise<Blob> {
+    let body: Record<string, unknown>;
+    if (image && !/kontext/.test(model)) {
+      // other edit models (FLUX.2 klein, Qwen-Image-Edit, …): the common fields; NVIDIA reports anything it rejects
+      body = { prompt: p.prompt, image, seed, ...(p.steps ? { steps: Math.max(1, Math.min(p.steps, 50)) } : {}) };
+    } else if (/kontext/.test(model)) {
+      body = { prompt: p.prompt, image, aspect_ratio: 'match_input_image', steps: Math.max(1, Math.min(p.steps ?? 30, 50)), cfg_scale: p.cfg && p.cfg <= 9 ? p.cfg : 3.5, seed };
+    } else {
+      const [width, height] = nearestSize(p.width, p.height);
+      body = /flux\.1-schnell/.test(model)
+        ? { prompt: p.prompt, width, height, steps: 4, seed } // schnell is distilled for 1–4 steps
+        : /flux\.1-dev/.test(model)
+          ? { prompt: p.prompt, mode: 'base', width, height, steps: Math.max(1, Math.min(p.steps ?? 30, 50)), cfg_scale: p.cfg && p.cfg <= 9 ? p.cfg : 3.5, seed }
+          : { prompt: p.prompt, width, height, seed, ...(p.steps ? { steps: Math.max(1, Math.min(p.steps, 50)) } : {}) };
+    }
     type Answer = { artifacts?: { base64?: string; finishReason?: string }[]; image?: string; data?: { b64_json?: string }[] };
     const skip = rejectedFields.get(model) ?? new Set<string>();
     let j: Answer | undefined;

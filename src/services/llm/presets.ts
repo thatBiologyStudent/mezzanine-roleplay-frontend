@@ -306,7 +306,7 @@ export function findSavedImageModel(settings: AppSettings, id?: string): SavedIm
   return id ? settings.saved_image_models?.find((m) => m.id === id) : undefined;
 }
 
-function normalizeBase(url: string): string {
+export function normalizeBase(url: string): string {
   return url.trim().replace(/\/+$/, '').toLowerCase();
 }
 

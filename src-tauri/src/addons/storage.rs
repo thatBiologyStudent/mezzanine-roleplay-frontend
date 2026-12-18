@@ -156,6 +156,23 @@ pub fn addons_storage_keys(id: String, state: State<'_, AddonsState>) -> Result<
     storage_keys(&state.dir, &records, &id)
 }
 
+/// The serialised size of an addon's key-value storage (0 when absent).
+pub fn storage_bytes(addons_dir: &Path, records: &[AddonRecord], id: &str) -> Result<u64, String> {
+    ensure_installed(records, id)?;
+    Ok(fs::metadata(storage_path(addons_dir, id)).map(|m| m.len()).unwrap_or(0))
+}
+
+/// Delete an addon's key-value storage file (Settings → Addons → Clear data).
+pub fn storage_clear(addons_dir: &Path, records: &[AddonRecord], id: &str) -> Result<(), String> {
+    ensure_installed(records, id)?;
+    let _guard = WRITE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let path = storage_path(addons_dir, id);
+    if path.is_file() {
+        fs::remove_file(&path).map_err(|e| format!("Could not clear addon storage: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

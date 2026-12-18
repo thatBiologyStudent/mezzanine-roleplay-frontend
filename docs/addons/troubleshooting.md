@@ -95,3 +95,29 @@ in `dist/`.
 - Pre-releases only appear for addons with **Beta** on.
 - GitHub's hourly API limit can be exhausted ("GitHub's hourly limit was
   reached; try again later.") — wait and retry.
+
+## "X cannot edit images (img2img is not supported)" / other capability errors (API v2)
+
+The user's image connection uses a backend that cannot do what you asked:
+`images.edit` needs `capabilities.img2img` (a `mask` needs `inpaint`),
+`images.upscale` needs `upscale`, `images.interrogate` needs `interrogate`,
+and `images.generate` with `pose` needs `pose`. Call `mz.images.connections()`
+first and check `capabilities` before offering the feature; the error message
+names the connection. Fine-grained params (`steps`, `cfg`, `sampler`, `seed`,
+`negativePrompt`) are passed through and simply ignored by backends that do
+not support them — only the operations above are hard errors.
+
+## "Addon file storage is full (2 GB)." (API v2)
+
+The addon's blob store (`mz.blobs`) reached its 2 GB per-addon quota. Delete
+old blobs with `mz.blobs.remove` (list them with `mz.blobs.list()`), or ask
+the user to use **Clear data** in Settings → Addons. A single blob over 50 MB
+fails with "That file is too large (max 50 MB per blob)." instead.
+
+## `too_large` on a call with big images (API v2)
+
+Params may be 10 MB, or 80 MB for `llm.chat` (with image parts),
+`images.generate`, `images.edit`, `images.upscale`, `images.interrogate` and
+`blobs.put`. Base64 inflates binary data by about 33%, so a 60 MB image is
+already ~80 MB of params. Resize or re-encode images before sending them;
+each individual image is also capped at 20 MB decoded (`bad_request`).

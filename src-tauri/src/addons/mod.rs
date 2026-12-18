@@ -16,6 +16,7 @@ pub mod manifest;
 pub mod protocol;
 pub mod registry;
 pub mod storage;
+pub mod blobs;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -982,6 +983,35 @@ pub fn addons_add_dev(
     let record = add_dev_record(&state.dir, &mut records, &url, &manifest_json, &app_version)?;
     // record_to_info attaches the manifest stored on the dev record.
     Ok(record_to_info(&state.dir, &record))
+}
+
+/// Storage + blob usage of one addon (Settings → Addons).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataUsage {
+    pub storage_bytes: u64,
+    pub blobs_used: u64,
+    pub blobs_quota: u64,
+}
+
+#[tauri::command]
+pub fn addons_data_usage(id: String, state: State<'_, AddonsState>) -> Result<DataUsage, String> {
+    let records = lock_records(&state);
+    let storage_bytes = storage::storage_bytes(&state.dir, &records, &id)?;
+    let blobs = blobs::blobs_usage(&state.dir, &records, &id)?;
+    Ok(DataUsage {
+        storage_bytes,
+        blobs_used: blobs.used,
+        blobs_quota: blobs.quota,
+    })
+}
+
+/// Clear an addon's key-value storage and all its blobs (the addon stays installed).
+#[tauri::command]
+pub fn addons_clear_data(id: String, state: State<'_, AddonsState>) -> Result<(), String> {
+    let records = lock_records(&state);
+    storage::storage_clear(&state.dir, &records, &id)?;
+    blobs::blobs_clear(&state.dir, &records, &id)
 }
 
 #[cfg(test)]

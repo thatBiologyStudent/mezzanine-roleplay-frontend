@@ -24,9 +24,18 @@ import {
   refreshGreetingsInUntouchedChats,
 } from '../cards/cardSessions';
 import { generateImageWithProfile } from '../image';
+import { defaultImageConnection, getImageEngineForConnection, listImageConnectionsForEngine } from '../image/engine';
 import { completeTextWithReason, streamChatCompletion } from '../llm/client';
 import { getActiveBranchMessages, type OpenAIMessage } from '../llm/logic';
 import {
+  chatWithTools,
+  fetchConnectionModels,
+  listTextConnectionsForAddons,
+  resolveTextTarget,
+} from '../llm/toolChat';
+import {
+  findConnection,
+  findImageConnection,
   findSavedTextModel,
   isEffectiveSpicyMode,
   resolveActiveImageProfile,
@@ -39,13 +48,18 @@ import { pickFile as pickFileDialog, saveBlobFile } from '../platform/files';
 import { platformFetch } from '../platform/http';
 import { parseImportedCardJson, storyCardToV3 } from '../../utils/pngCard';
 import {
+  addonBlobsGet,
+  addonBlobsList,
+  addonBlobsPut,
+  addonBlobsRemove,
+  addonBlobsUsage,
   addonStorageGet,
   addonStorageKeys,
   addonStorageRemove,
   addonStorageSet,
 } from './api';
 import type { AddonHostDeps, CardSummary, CurrentChatMessage } from './handlers/deps';
-import { MAX_FILE_BYTES } from './handlers/dataUrl';
+import { bytesToBase64, MAX_FILE_BYTES } from './handlers/dataUrl';
 
 export interface HostDepsOpts {
   notify: (toast: Omit<ToastItem, 'id'>) => void;
@@ -349,6 +363,99 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
     storageSet: (addonId, key, value) => addonStorageSet(addonId, key, value),
     storageRemove: (addonId, key) => addonStorageRemove(addonId, key),
     storageKeys: (addonId) => addonStorageKeys(addonId),
+
+    // --- API v2 (Phase 7c) ---
+
+    listTextConnections: async () => {
+      const settings = await loadSettings();
+      let defaultId = '';
+      try {
+        defaultId = resolveTextTarget(settings, {}).connection.id;
+      } catch {
+        // No text model configured: nothing is the default.
+      }
+      return listTextConnectionsForAddons(settings).map((c) => ({ ...c, isDefault: c.id === defaultId }));
+    },
+
+    listTextModels: async (connectionId) => {
+      const settings = await loadSettings();
+      const connection = findConnection(settings, connectionId);
+      if (!connection) throw new Error(`Unknown text connection "${connectionId}".`);
+      const catalog = await fetchConnectionModels(connection);
+      return catalog.map((m) => ({
+        id: m.id,
+        ...(typeof m.context_length === 'number' ? { contextLength: m.context_length } : {}),
+      }));
+    },
+
+    chatV2: async ({ connectionId, model, system, messages, tools, toolChoice, maxTokens, temperature, task, signal, onDelta }) => {
+      const settings = await loadSettings();
+      const target = resolveTextTarget(settings, { connectionId, model, task });
+      const result = await chatWithTools({
+        connection: target.connection,
+        model: target.model,
+        system,
+        messages,
+        tools,
+        toolChoice,
+        temperature,
+        maxTokens,
+        signal,
+        onText: onDelta,
+      });
+      return {
+        text: result.text,
+        ...(result.finishReason ? { finishReason: result.finishReason } : {}),
+        toolCalls: result.toolCalls,
+        ...(result.usage ? { usage: result.usage } : {}),
+      };
+    },
+
+    listImageConnections: async () => {
+      const settings = await loadSettings();
+      const defaultConn = defaultImageConnection(settings);
+      return listImageConnectionsForEngine(settings).map((c) => ({
+        ...c,
+        isDefault: !!defaultConn && c.id === defaultConn.id,
+      }));
+    },
+
+    imageEngine: async ({ connectionId, model }) => {
+      const settings = await loadSettings();
+      const connection = connectionId
+        ? findImageConnection(settings, connectionId)
+        : defaultImageConnection(settings);
+      if (!connection) {
+        throw new Error(
+          connectionId
+            ? 'That image connection does not exist (it may have been removed).'
+            : 'No image connection is set up in Mezzanine yet. Connect a provider in Settings → Images.'
+        );
+      }
+      return {
+        connection: { id: connection.id, name: connection.name, backend: connection.backend },
+        engine: getImageEngineForConnection(connection, model),
+      };
+    },
+
+    blobsPut: async (addonId, key, blob) => {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      const size = await addonBlobsPut(addonId, key, blob.type || 'application/octet-stream', bytesToBase64(bytes));
+      return { size };
+    },
+
+    blobsGet: async (addonId, key) => {
+      const got = await addonBlobsGet(addonId, key);
+      if (!got) return null;
+      const bytes = Uint8Array.from(atob(got.dataBase64), (c) => c.charCodeAt(0));
+      return { blob: new Blob([bytes], { type: got.mime }), mime: got.mime, size: got.size, updatedAt: got.updatedAt };
+    },
+
+    blobsRemove: (addonId, key) => addonBlobsRemove(addonId, key),
+
+    blobsList: (addonId, prefix) => addonBlobsList(addonId, prefix),
+
+    blobsUsage: (addonId) => addonBlobsUsage(addonId),
 
     setTitle: async (addonId, title) => {
       opts.setTitle(addonId, title);

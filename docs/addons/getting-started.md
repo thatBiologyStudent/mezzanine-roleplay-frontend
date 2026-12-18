@@ -25,9 +25,11 @@ npm run dev
 Open http://localhost:5173 in a normal browser tab. There is no Mezzanine
 around, so the SDK falls back to a **mock host**: `connect()` resolves with
 `isStandalone === true` and every call is answered by in-memory fakes (two demo
-cards, a canned chat reply, localStorage-backed storage). Each mock call logs
-`[mock] method params` to the console. This is for developing your UI; the real
-behaviour only shows inside the app.
+cards, a canned chat reply, localStorage-backed storage, and — since API v2 —
+fake text/image connections, tool calls, generated canvas images and an
+in-memory blob store). Each mock call logs `[mock] method params` to the
+console. This is for developing your UI; the real behaviour only shows inside
+the app.
 
 The mock does not fake everything — file dialogs, toasts and `net.fetch` hit
 the real browser. Launch contexts can be simulated with the URL query:

@@ -1,15 +1,29 @@
-import type { BackendConn } from './conn';
+import { type BackendConn } from './conn';
 import { apiJson, trimUrl } from './http';
-import { nearestAspect, tierFor } from './aspect';
-import { base64ToBlob, type GenContext, type GenImage, type GenParams, type ImageBackend } from './types';
+import { nearestAspect, MASK_HINT, tierFor } from './aspect';
+import { blobToBase64, resizeBlob, toPng } from './imgutil';
+import { base64ToBlob, type BackendCapabilities, type GenContext, type GenImage, type GenParams, type ImageBackend, type Img2ImgParams } from './types';
 
 /**
- * Google Gemini API (native). Gemini image models ("nano banana": gemini-*-image) generate via
+ * Google Gemini API (native). Gemini image models ("nano banana": gemini-*-image) generate and edit via
  * generateContent; Imagen models generate via :predict.
- * Ported txt2img only; Alembic's img2img/mask paths are not ported.
+ * Port of Alembic's providers/image/gemini.ts: txt2img plus img2img — the source image (and
+ * an optional mask, with Alembic's MASK_HINT appended to the prompt) go inline in the
+ * generateContent parts. Imagen models only generate from text here.
  */
 export class GeminiImageBackend implements ImageBackend {
-  readonly promptStyle = 'natural' as const;
+  readonly capabilities: BackendCapabilities = {
+    img2img: true,
+    inpaint: true,
+    upscale: false,
+    interrogate: false,
+    negative: false,
+    steps: false,
+    samplers: false,
+    seed: false,
+    denoise: false,
+    promptStyle: 'natural',
+  };
 
   constructor(private conn: BackendConn) {}
 
@@ -43,7 +57,7 @@ export class GeminiImageBackend implements ImageBackend {
     return out.sort();
   }
 
-  private async generateContent(model: string, prompt: string, w: number, h: number, ctx?: GenContext): Promise<GenImage> {
+  private async generateContent(model: string, parts: any[], w: number, h: number, ctx?: GenContext): Promise<GenImage> {
     const j = await apiJson<{
       candidates?: { content?: { parts?: { text?: string; inlineData?: { data?: string; mimeType?: string }; inline_data?: { data?: string; mime_type?: string } }[] }; finishReason?: string }[];
     }>(`${this.base}/v1beta/models/${model}:generateContent`, {
@@ -51,7 +65,7 @@ export class GeminiImageBackend implements ImageBackend {
       headers: this.headers(),
       signal: ctx?.signal,
       body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        contents: [{ role: 'user', parts }],
         generationConfig: {
           responseModalities: ['TEXT', 'IMAGE'],
           // imageSize (2K/4K) is understood by Gemini 3 image models; only sent when asked for more than 1K
@@ -105,9 +119,26 @@ export class GeminiImageBackend implements ImageBackend {
     }
     const out: GenImage[] = [];
     for (let i = 0; i < n; i++) {
-      out.push(await this.generateContent(model, p.prompt, p.width, p.height, ctx));
+      out.push(await this.generateContent(model, [{ text: p.prompt }], p.width, p.height, ctx));
       ctx?.onProgress?.((i + 1) / n);
     }
+    return out;
+  }
+
+  async img2img(p: Img2ImgParams, ctx?: GenContext): Promise<GenImage[]> {
+    const model = this.model(p);
+    if (model.startsWith('imagen')) throw new Error('Imagen models only generate from text here. Pick a Gemini image model to edit images.');
+    const parts: any[] = [{ inlineData: { mimeType: 'image/jpeg', data: await blobToBase64(await resizeBlob(p.image, 2048, 'image/jpeg', 0.92)) } }];
+    let prompt = p.prompt;
+    if (p.mask) {
+      parts.push({ inlineData: { mimeType: 'image/png', data: await blobToBase64(await toPng(p.mask)) } });
+      prompt = `${p.prompt}\n\n${MASK_HINT}`;
+    }
+    parts.push({ text: prompt });
+    const out: GenImage[] = [];
+    const n = Math.min(p.count ?? 1, 4);
+    ctx?.onProgress?.(0.1);
+    for (let i = 0; i < n; i++) out.push(await this.generateContent(model, parts, p.width, p.height, ctx));
     return out;
   }
 }

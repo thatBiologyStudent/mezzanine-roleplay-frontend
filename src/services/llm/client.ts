@@ -2,11 +2,11 @@ import type { CardType, SamplingParams, StoryCard } from '../../types';
 import { platformFetch, readHttpErrorDetail } from '../platform/http';
 import { splitSpeakerSegments, type OpenAIMessage } from './logic';
 
-function trimTrailingSlash(url: string): string {
+export function trimTrailingSlash(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
-function buildHeaders(apiKey: string, baseUrl: string): Record<string, string> {
+export function buildHeaders(apiKey: string, baseUrl: string): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -366,7 +366,7 @@ export async function completeTextWithReason(params: {
 /** finish_reason of the most recent completeText call ("length" = cut off by the token limit). */
 let lastFinishReason: string | null = null;
 
-function hostOf(url: string): string {
+export function hostOf(url: string): string {
   try {
     return new URL(url).host;
   } catch {

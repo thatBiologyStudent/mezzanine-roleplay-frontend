@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BridgeError, createBridge, MAX_PARAMS_BYTES, type BridgeOpts, type HandlerContext } from './bridge';
+import { BridgeError, createBridge, MAX_PARAMS_BYTES, MAX_PARAMS_BYTES_LARGE, type BridgeOpts, type HandlerContext } from './bridge';
 
 type Listener = (event: { data: unknown; source: unknown }) => unknown;
 
@@ -60,7 +60,7 @@ test('hello gets a welcome with the granted permissions', async () => {
   const welcome = frame.posted[0] as Record<string, unknown>;
   assert.equal(welcome.mz, 1);
   assert.equal(welcome.kind, 'welcome');
-  assert.equal(welcome.apiVersion, 1);
+  assert.equal(welcome.apiVersion, 2);
   assert.equal(welcome.addonId, 'dev.test.addon');
   assert.deepEqual(welcome.permissions, ['cards.read']);
   assert.deepEqual(welcome.network, ['api.example.com']);
@@ -119,6 +119,32 @@ test('params over 10 MB get too_large', async () => {
   const [result] = results(frame);
   assert.equal(result.ok, false);
   assert.equal((result.error as { code: string }).code, 'too_large');
+});
+
+test('image-carrying methods get the 80 MB param budget, others keep 10 MB', async () => {
+  const { win, frame } = setup({
+    addon: { id: 'dev.test.addon', permissions: ['llm.chat', 'images.generate'], network: [] },
+    handlers: { 'llm.chat': () => null, 'images.edit': () => null, 'storage.get': () => null },
+  });
+  // Over 10 MB but under 80 MB: allowed on the large-budget methods…
+  const big = 'x'.repeat(MAX_PARAMS_BYTES + 1);
+  await win.dispatch({ mz: 1, kind: 'call', id: 'c1', method: 'llm.chat', params: big }, frame);
+  await win.dispatch({ mz: 1, kind: 'call', id: 'c2', method: 'images.edit', params: big }, frame);
+  // …but still refused on a normal method.
+  await win.dispatch({ mz: 1, kind: 'call', id: 'c3', method: 'storage.get', params: big }, frame);
+  const [a, b, c] = results(frame);
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, true);
+  assert.equal(c.ok, false);
+  assert.equal((c.error as { code: string }).code, 'too_large');
+
+  // Over 80 MB is refused even on a large-budget method.
+  const huge = 'x'.repeat(MAX_PARAMS_BYTES_LARGE + 1);
+  await win.dispatch({ mz: 1, kind: 'call', id: 'c4', method: 'llm.chat', params: huge }, frame);
+  const d = results(frame).find((r) => r.id === 'c4');
+  assert.equal(d?.ok, false);
+  assert.equal((d?.error as { code: string; message: string }).code, 'too_large');
+  assert.match((d?.error as { message: string }).message, /80 MB/);
 });
 
 test('a granted method without a handler gets failed "Not available yet"', async () => {

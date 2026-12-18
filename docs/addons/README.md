@@ -21,10 +21,16 @@ Mezzanine has no addons.
 ## What an addon can do
 
 - Use your text AI connection to generate text (`llm.chat`), with streaming.
+- API v2: call tools (`llm.chat` with `tools`), see images, and pick the
+  user's text connection (`llm.connections`, `llm.models`).
 - Use your image connection to generate images (`images.generate`).
+- API v2: the full image engine — edit/inpaint/reference (`images.edit`),
+  upscale, caption (`images.interrogate`), and list models, samplers and
+  capabilities (`images.connections`, `images.models`, …).
 - Read your character and world cards, and create or update them.
 - Read your personas and the chat you currently have open.
-- Keep its own small key-value storage.
+- Keep its own small key-value storage, plus large binary blobs
+  (`mz.blobs`, API v2).
 - Show toasts, set its page title, read the app's theme.
 - Open file pickers and save files (always through your dialogs).
 - Fetch https URLs on the sites it declared in its manifest (`net.fetch`).

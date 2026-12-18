@@ -42,7 +42,14 @@ pub fn run() {
       addons::storage::addons_storage_get,
       addons::storage::addons_storage_set,
       addons::storage::addons_storage_remove,
-      addons::storage::addons_storage_keys
+      addons::storage::addons_storage_keys,
+      addons::blobs::addons_blobs_put,
+      addons::blobs::addons_blobs_get,
+      addons::blobs::addons_blobs_remove,
+      addons::blobs::addons_blobs_list,
+      addons::blobs::addons_blobs_usage,
+      addons::addons_data_usage,
+      addons::addons_clear_data
     ])
     .setup(|app| {
       // Addons: load the registry into managed state and clean the staging area.

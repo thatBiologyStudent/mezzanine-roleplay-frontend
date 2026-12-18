@@ -5,22 +5,27 @@ consent panel at install time. Version 1 is all-or-nothing: the user accepts
 all of them or installs nothing. Every API call is checked against the granted
 list — a call whose permission was not granted fails with `permission_denied`.
 
-These are all the permissions API version 1 knows. Anything else in the
-manifest is rejected at install.
+These are all the permissions the API knows (versions 1 and 2 — v2 added no
+new permission names). Anything else in the manifest is rejected at install.
 
 | Permission | What the user sees on the consent panel | What it allows |
 |---|---|---|
-| `llm.chat` | "Use your text AI connection" | `llm.chat` — generate text with the user's configured text model. The addon never sees the URL, key or model. |
-| `images.generate` | "Use your image connection" | `images.generate` — generate images with the user's configured image backend. |
+| `llm.chat` | "Use your text AI connection" | `llm.chat` — generate text with the user's configured text model, including tool calling and image inputs (API v2). Also `llm.connections` and `llm.models` (API v2): list the user's text connections and models and pick one. Names and ids only — never keys or URLs. |
+| `images.generate` | "Use your image connection" | `images.generate` — generate images with the user's configured image backend. API v2 adds the whole image engine under the same permission: `images.connections/models/samplers/upscalers/modelDefaults`, `images.edit` (img2img, inpaint, reference mode), `images.upscale`, `images.interrogate`. Connection names and capabilities only — never keys or URLs. |
 | `cards.read` | "Read your character and world cards" | `cards.list`, `cards.get` — read card summaries and full card objects (V3) with portraits. No chats, memories or persona progress. |
 | `cards.write` | "Create and change cards" | `cards.save`, `cards.setPortrait` — create cards and update existing ones. The app shows an undo toast after each change. |
 | `personas.read` | "Read your personas" | `personas.list` — names and descriptions of the user's personas. |
 | `chat.read` | "Read the chat you have open" | `chat.current` — the currently open chat: card, and the last 200 messages. |
 
 Always allowed (no permission needed): `storage.get/set/remove/keys`,
-`ui.toast`, `ui.theme`, `ui.setTitle`, `files.open`, `files.save`,
-`context.get`, `addon.done`, `net.fetch` (the site check below applies),
-`call.cancel`.
+`blobs.put/get/remove/list/usage` (API v2), `ui.toast`, `ui.theme`,
+`ui.setTitle`, `files.open`, `files.save`, `context.get`, `addon.done`,
+`net.fetch` (the site check below applies), `call.cancel`.
+
+**Addons never see keys or URLs.** No method returns a provider URL, API key
+or token: connection lists carry ids, names and capabilities only, and
+generation calls run on the host side. The only exception is `net.fetch`,
+where you may send your own `authorization` header to your own declared site.
 
 Only declare what you use. Every permission is a line on the user's consent
 panel, and updates that add permissions need the user's OK again before they

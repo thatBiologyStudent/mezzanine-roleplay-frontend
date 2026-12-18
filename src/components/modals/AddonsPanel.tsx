@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Eraser,
   Loader2,
   Puzzle,
   RefreshCw,
@@ -22,6 +23,8 @@ import { AddonIcon } from '../addons/AddonIcon';
 import { useAddons, notifyAddonsChanged } from '../../hooks/useAddons';
 import {
   addDevAddon,
+  addonClearData,
+  addonDataUsage,
   commitAddon,
   discardAddon,
   inspectAddonFile,
@@ -56,6 +59,19 @@ interface PendingConsent {
   onConfirm: () => Promise<void>;
 }
 
+interface DataUsage {
+  storageBytes: number;
+  blobsUsed: number;
+  blobsQuota: number;
+}
+
+function formatBytes(n: number): string {
+  if (n >= 1024 * 1024 * 1024) return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`;
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
 function outcomeLine(outcome: UpdateOutcome): string {
   switch (outcome.outcome) {
     case 'upToDate':
@@ -78,6 +94,7 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
   const [consent, setConsent] = useState<PendingConsent | null>(null);
   const [expandedPermissions, setExpandedPermissions] = useState<string | null>(null);
   const [checkResults, setCheckResults] = useState<Record<string, UpdateOutcome>>({});
+  const [usage, setUsage] = useState<Record<string, DataUsage>>({});
 
   // Add-an-addon fields
   const [githubRepo, setGithubRepo] = useState('');
@@ -117,6 +134,25 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
   useEffect(() => {
     void loadCatalog();
   }, [loadCatalog]);
+
+  // Per-addon storage use (key-value storage + blobs), reloaded when the list changes.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const next: Record<string, DataUsage> = {};
+      for (const a of addons) {
+        try {
+          next[a.id] = await addonDataUsage(a.id);
+        } catch {
+          // A dev record or a removed addon may not answer; just skip it.
+        }
+      }
+      if (!cancelled) setUsage(next);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [addons]);
 
   const run = async (label: string, fn: () => Promise<void>) => {
     setBusy(label);
@@ -252,6 +288,23 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
     });
   };
 
+  const askClearData = async (addon: AddonInfo) => {
+    const name = addon.manifest?.name ?? addon.id;
+    const ok = await confirm({
+      title: `Clear data for ${name}?`,
+      description: 'Deletes the addon’s saved storage and files. The addon stays installed; cards it made stay.',
+      confirmLabel: 'Clear data',
+      destructive: true,
+    });
+    if (!ok) return;
+    await run('Clearing', async () => {
+      await addonClearData(addon.id);
+      notify({ type: 'success', title: `${name} data cleared` });
+      const refreshed = await addonDataUsage(addon.id).catch(() => null);
+      if (refreshed) setUsage((prev) => ({ ...prev, [addon.id]: refreshed }));
+    });
+  };
+
   const loadDev = () =>
     run('Loading', async () => {
       const inspected = await inspectDevAddon(devUrl);
@@ -344,6 +397,11 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
                         )}
                       </div>
                       <p className="mt-0.5 text-[11px] text-[#9C988D]">{addonSourceLabel(addon)}</p>
+                      {usage[addon.id] && (
+                        <p className="mt-0.5 text-[11px] text-[#9C988D]">
+                          Storage: {formatBytes(usage[addon.id].storageBytes + usage[addon.id].blobsUsed)}
+                        </p>
+                      )}
                       {addon.manifest?.description && (
                         <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[#9C988D]">
                           {addon.manifest.description}
@@ -434,6 +492,15 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
                         <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
                       )}
                       Permissions
+                    </button>
+                    <button
+                      type="button"
+                      className={secondary}
+                      disabled={busy !== null}
+                      onClick={() => void askClearData(addon)}
+                    >
+                      <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+                      Clear data
                     </button>
                     <button
                       type="button"

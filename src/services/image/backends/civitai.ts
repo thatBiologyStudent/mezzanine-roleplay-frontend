@@ -1,6 +1,7 @@
-import type { BackendConn } from './conn';
+import { connOpt, type BackendConn } from './conn';
 import { apiFetch, apiJson, sleep, trimUrl } from './http';
-import type { GenContext, GenImage, GenParams, ImageBackend, ImageModelInfo } from './types';
+import { blobToDataUrl, resizeBlob } from './imgutil';
+import type { BackendCapabilities, GenContext, GenImage, GenParams, ImageBackend, ImageModelInfo, Img2ImgParams } from './types';
 
 /**
  * CivitAI Orchestration API (https://developer.civitai.com/orchestration). Freemium: models on the free tier
@@ -8,7 +9,8 @@ import type { GenContext, GenImage, GenParams, ImageBackend, ImageModelInfo } fr
  *
  * Models are AIR URNs as shown on every CivitAI model page, e.g. urn:air:sdxl:checkpoint:civitai:101055@128078.
  * Supported here: SD 1.5, SDXL-based (incl. Pony, Illustrious, NoobAI) and Flux.1 checkpoints, via the "comfy" engine.
- * Ported txt2img only; Alembic's img2img (createVariant) path is not ported.
+ * Port of Alembic's providers/image/civitai.ts: txt2img (createImage) plus img2img
+ * (createVariant with the source as a data URL + strength). Masked inpainting is not supported.
  */
 
 const CURATED: ImageModelInfo[] = [
@@ -43,7 +45,18 @@ interface Workflow {
 }
 
 export class CivitaiImageBackend implements ImageBackend {
-  readonly promptStyle = 'tags' as const;
+  readonly capabilities: BackendCapabilities = {
+    img2img: true,
+    inpaint: false,
+    upscale: false,
+    interrogate: false,
+    negative: true,
+    steps: true,
+    samplers: false,
+    seed: true,
+    denoise: true,
+    promptStyle: 'tags',
+  };
   private freeAirs?: Promise<Set<string>>;
 
   constructor(private conn: BackendConn) {}
@@ -89,7 +102,16 @@ export class CivitaiImageBackend implements ImageBackend {
     return (await this.listModelsDetailed()).map((m) => m.id);
   }
 
-  async txt2img(p: GenParams, ctx?: GenContext): Promise<GenImage[]> {
+  txt2img(p: GenParams, ctx?: GenContext): Promise<GenImage[]> {
+    return this.run(p, undefined, ctx);
+  }
+
+  async img2img(p: Img2ImgParams, ctx?: GenContext): Promise<GenImage[]> {
+    if (p.mask) throw new Error('CivitAI: masked inpainting is not supported here. Describe the change and edit the whole image instead.');
+    return this.run(p, p, ctx);
+  }
+
+  private async run(p: GenParams, edit: Img2ImgParams | undefined, ctx?: GenContext): Promise<GenImage[]> {
     const model = p.model || this.conn.model || CURATED[0].id;
     const air = parseAir(model);
     const flux = air.ecosystem === 'flux1';
@@ -97,7 +119,7 @@ export class CivitaiImageBackend implements ImageBackend {
     const input: Record<string, unknown> = {
       engine: 'comfy',
       ecosystem: air.ecosystem,
-      operation: 'createImage',
+      operation: edit ? 'createVariant' : 'createImage',
       prompt: p.prompt,
       width: size(p.width),
       height: size(p.height),
@@ -107,7 +129,12 @@ export class CivitaiImageBackend implements ImageBackend {
       ...(p.seed != null && p.seed >= 0 ? { seed: p.seed } : {}),
       ...(flux ? { model: air.raw } : { checkpointModel: air.raw, ...(p.negative ? { negativePrompt: p.negative } : {}) }),
     };
-    const useFree = this.conn.freeTier !== false && (await this.free()).has(air.raw.toLowerCase());
+    if (edit) {
+      const src = edit.image.size > 4_000_000 ? await resizeBlob(edit.image, 2048, 'image/jpeg', 0.92) : edit.image;
+      input.image = await blobToDataUrl(src);
+      input.strength = Math.max(0, Math.min(1, edit.denoise ?? 0.6));
+    }
+    const useFree = connOpt(this.conn, 'freeTier') !== false && (await this.free()).has(air.raw.toLowerCase());
     const body = { steps: [{ $type: 'imageGen', input }], ...(useFree ? { tier: 'free' } : {}) };
 
     let wf = await apiJson<Workflow>(`${this.base}/v2/consumer/workflows?wait=55`, {

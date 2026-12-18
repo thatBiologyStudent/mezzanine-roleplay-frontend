@@ -27,7 +27,8 @@ export type AddonToHostMessage = HelloMessage | CallMessage;
 export interface WelcomeMessage {
   mz: typeof MZ_VERSION;
   kind: 'welcome';
-  apiVersion: 1;
+  /** The addon API version: 2 since Phase 7c (tool chat, the image engine, blobs). Addons feature-detect on it. */
+  apiVersion: 2;
   addonId: string;
   permissions: string[];
   /** The sites the user granted (checked by net.fetch). Additive in API v1. */
@@ -74,15 +75,26 @@ export type HostToAddonMessage =
   | EventMessage;
 
 /**
- * The single source of truth for which permission each v1 method needs.
+ * The single source of truth for which permission each method needs.
  * null = always allowed (no permission required).
  * Methods without an entry are unknown and get `unknown_method`.
- * Phase 2 implements the handlers; until then an implemented-permission method
- * without a handler returns `failed` "Not available yet".
+ * API v2 (Phase 7c) added no new permission names: llm.connections/llm.models and the
+ * v2 llm.chat shapes ride on `llm.chat`, every images.* method on `images.generate`,
+ * and blobs.* needs none, like storage.*.
  */
 export const METHOD_PERMISSIONS: Record<string, string | null> = {
   'llm.chat': 'llm.chat',
+  'llm.connections': 'llm.chat',
+  'llm.models': 'llm.chat',
   'images.generate': 'images.generate',
+  'images.connections': 'images.generate',
+  'images.models': 'images.generate',
+  'images.samplers': 'images.generate',
+  'images.upscalers': 'images.generate',
+  'images.modelDefaults': 'images.generate',
+  'images.edit': 'images.generate',
+  'images.upscale': 'images.generate',
+  'images.interrogate': 'images.generate',
   'cards.list': 'cards.read',
   'cards.get': 'cards.read',
   'cards.save': 'cards.write',
@@ -93,6 +105,12 @@ export const METHOD_PERMISSIONS: Record<string, string | null> = {
   'storage.set': null,
   'storage.remove': null,
   'storage.keys': null,
+  /** Large binary blobs (Phase 7c); no permission, like storage.*. */
+  'blobs.put': null,
+  'blobs.get': null,
+  'blobs.remove': null,
+  'blobs.list': null,
+  'blobs.usage': null,
   'ui.toast': null,
   'ui.theme': null,
   'ui.setTitle': null,

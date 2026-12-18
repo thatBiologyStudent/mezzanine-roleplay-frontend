@@ -1,15 +1,22 @@
 /**
- * The addon API v1 handlers, built against the injected AddonHostDeps.
+ * The addon API handlers, built against the injected AddonHostDeps.
  * Every param is validated strictly — never trust the addon. Params and results
  * stay structured-cloneable and JSON-sized; images cross as base64 data URLs.
  * ui.toast, ui.theme, context.get and addon.done stay in AddonFrame.
+ *
+ * API v2 (Phase 7c): llm.connections/llm.models, tool-calling llm.chat shapes,
+ * the full image engine (images.*) and the blob store (blobs.*). Calls without
+ * any v2 field or shape keep the exact v1 code path.
  */
-import { BridgeError, type AddonHandler } from '../bridge';
+import { BridgeError, type AddonHandler, type HandlerContext } from '../bridge';
 import type { AddonHostDeps, CardKind, CardSummary, ChatMessage } from './deps';
+import type { LLMMessage, ToolCall, ToolDef } from '../../llm/toolChat';
+import type { GenImage } from '../../image/backends/types';
 import {
   blobToDataUrl,
   bytesToBase64,
   dataUrlToBlob,
+  LLM_IMAGE_MIMES,
   MAX_FILE_BYTES,
   MAX_PORTRAIT_BYTES,
   parseDataUrl,
@@ -27,6 +34,15 @@ const MAX_FETCH_BODY = 5 * 1024 * 1024;
 const MAX_FETCH_RESPONSE = 20 * 1024 * 1024;
 const DROP_HEADERS = new Set(['cookie', 'host', 'origin', 'referer']);
 const FETCH_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as const;
+
+// API v2 limits (Phase 7c)
+const MAX_TOOLS = 64;
+const MAX_TOOLS_JSON = 100 * 1024;
+const MAX_IMAGES_PER_REQUEST = 20;
+const MAX_BLOB_BYTES = 50 * 1024 * 1024;
+/** Overall cap for one engine image call (v2 paths only; v1 keeps its own timeouts). */
+export const IMAGE_CALL_TIMEOUT_MS = 5 * 60 * 1000;
+const BLOB_KEY_PATTERN = /^[A-Za-z0-9._/-]+$/;
 
 function bad(message: string): never {
   throw new BridgeError('bad_request', message);
@@ -79,58 +95,586 @@ function jsonSize(value: unknown, what: string, max: number): void {
   if (size > max) bad(`${what} is too large (max ${Math.round(max / 1024 / 1024)} MB).`);
 }
 
+// ---------------------------------------------------------------------------
+// API v2 helpers (Phase 7c)
+// ---------------------------------------------------------------------------
+
+/** True when the param is neither undefined nor null. */
+function present(value: unknown): boolean {
+  return value !== undefined && value !== null;
+}
+
+function notAvailable(): never {
+  throw new BridgeError('failed', 'Not available yet.');
+}
+
+function optConnId(p: Record<string, unknown>): string | undefined {
+  return present(p.connectionId) ? str(p.connectionId, 'connectionId', 1, 200) : undefined;
+}
+
+function optModel(p: Record<string, unknown>): string | undefined {
+  return present(p.model) ? str(p.model, 'model', 1, 200) : undefined;
+}
+
+/** Blob keys: 1–200 chars of [A-Za-z0-9._/-], no "..", no leading "/". Rust re-checks. */
+function blobKey(value: unknown, what = 'key'): string {
+  const k = str(value, what, 1, 200);
+  if (!BLOB_KEY_PATTERN.test(k) || k.includes('..') || k.startsWith('/')) {
+    bad(`${what} must be 1–200 characters of A–Z, a–z, 0–9, ".", "_", "/", "-", with no ".." and no leading "/".`);
+  }
+  return k;
+}
+
+export interface TimeoutScope {
+  signal: AbortSignal;
+  cancel: () => void;
+  timedOut: () => boolean;
+}
+
+/**
+ * A child signal that aborts when the external one does or after `ms`.
+ * Exported for tests. Used for the v2 engine image calls (v1 keeps its own timeouts).
+ */
+export function withTimeout(external: AbortSignal, ms: number): TimeoutScope {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onAbort = () => controller.abort();
+  if (external.aborted) controller.abort();
+  else external.addEventListener('abort', onAbort);
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, ms);
+  return {
+    signal: controller.signal,
+    timedOut: () => timedOut,
+    cancel: () => {
+      clearTimeout(timer);
+      external.removeEventListener('abort', onAbort);
+    },
+  };
+}
+
+/**
+ * Throttles progress events to at most one per `minIntervalMs` (default 250 ms = 4/s).
+ * The first update and a final (fraction ≥ 1) update always get through.
+ * Exported for tests; `now` is injectable.
+ */
+export function createProgressEmitter(
+  emit: (data: { fraction: number; preview?: string }) => void,
+  now: () => number = Date.now,
+  minIntervalMs = 250
+): (fraction: number, preview?: string) => void {
+  let last = -Infinity;
+  return (fraction, preview) => {
+    const t = now();
+    if (last !== -Infinity && t - last < minIntervalMs && fraction < 1) return;
+    last = t;
+    emit({ fraction, ...(preview ? { preview } : {}) });
+  };
+}
+
+/** Engine GenImages → API image objects (Blob → data URL). */
+async function genImagesToApi(gen: GenImage[]): Promise<{ dataUrl: string; mime: string; seed?: number }[]> {
+  const out: { dataUrl: string; mime: string; seed?: number }[] = [];
+  for (const g of gen) {
+    if (!(g.blob instanceof Blob) || g.blob.size === 0) continue;
+    out.push({
+      dataUrl: await blobToDataUrl(g.blob),
+      mime: g.blob.type || 'image/png',
+      ...(g.seed !== undefined ? { seed: g.seed } : {}),
+    });
+  }
+  return out;
+}
+
+async function requireImageEngine(
+  deps: AddonHostDeps,
+  args: { connectionId?: string; model?: string }
+): Promise<{ connection: { id: string; name: string; backend: string }; engine: import('../../image/backends/types').ImageBackend }> {
+  if (!deps.imageEngine) notAvailable();
+  return deps.imageEngine(args);
+}
+
+/** The images.progress emitter for one call (throttled, carries the callId). */
+function progressEmitter(ctx: HandlerContext): (fraction: number, preview?: string) => void {
+  const emit = createProgressEmitter((data) => ctx.emit('images.progress', { callId: ctx.callId, ...data }));
+  return (fraction, preview) => emit(fraction, preview);
+}
+
+/** Runs an engine image call under the 5-minute cap; maps a timeout to a clear error. */
+async function runImageCall<T>(ctx: HandlerContext, fn: (scope: TimeoutScope) => Promise<T>): Promise<T> {
+  const scope = withTimeout(ctx.signal, IMAGE_CALL_TIMEOUT_MS);
+  try {
+    return await fn(scope);
+  } catch (err) {
+    if (scope.timedOut()) {
+      throw new BridgeError('failed', 'The image request took too long (max 5 minutes).');
+    }
+    throw err;
+  } finally {
+    scope.cancel();
+  }
+}
+
+/** True when an llm.chat call carries any v2 field or message shape. */
+function llmChatWantsV2(p: Record<string, unknown>): boolean {
+  if (present(p.connectionId) || present(p.model) || present(p.system) || present(p.tools) || present(p.toolChoice)) {
+    return true;
+  }
+  const raw = p.messages;
+  if (!Array.isArray(raw)) return false;
+  return raw.some((m) => {
+    if (typeof m !== 'object' || m === null) return false;
+    const r = m as Record<string, unknown>;
+    // Shape-strict: only genuine v2 shapes route to v2. A v1-shaped call (e.g. a
+    // role:'tool' message with `content` instead of `results`) stays on the v1
+    // path and keeps its v1 validation errors.
+    if (r.role === 'tool') return Array.isArray(r.results);
+    if (r.role === 'assistant' && present(r.toolCalls)) return true;
+    if (r.role === 'user' && Array.isArray(r.content)) return true;
+    return false;
+  });
+}
+
+/** True when an images.generate call carries any v2 field. */
+function imagesGenerateWantsV2(p: Record<string, unknown>): boolean {
+  return (
+    present(p.connectionId) ||
+    present(p.model) ||
+    present(p.steps) ||
+    present(p.cfg) ||
+    present(p.sampler) ||
+    present(p.seed) ||
+    present(p.count) ||
+    present(p.pose)
+  );
+}
+
+// ---------------------------------------------------------------------------
+// llm.chat: the v1 path (unchanged behaviour) and the v2 tool-chat path
+// ---------------------------------------------------------------------------
+
+/** The v1 llm.chat handler, verbatim: plain {role, content} messages, deps.chat. */
+async function llmChatV1(p: Record<string, unknown>, ctx: HandlerContext, deps: AddonHostDeps): Promise<unknown> {
+  const raw = p.messages;
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_MESSAGES) {
+    bad(`messages must be an array of 1–${MAX_MESSAGES} messages.`);
+  }
+  let total = 0;
+  const messages: ChatMessage[] = raw.map((m, i) => {
+    const r = asRecord(m, `messages[${i}]`);
+    const role = r.role;
+    if (role !== 'system' && role !== 'user' && role !== 'assistant') {
+      bad(`messages[${i}].role must be "system", "user" or "assistant".`);
+    }
+    const content = str(r.content, `messages[${i}].content`, 0, MAX_MESSAGES_CHARS);
+    total += content.length;
+    return { role, content };
+  });
+  if (total > MAX_MESSAGES_CHARS) bad('messages are too long (max 400k characters total).');
+  const maxTokens = optInt(p.maxTokens, 'maxTokens', 1, 16384);
+  const temperature = optNum(p.temperature, 'temperature', 0, 2);
+  if (p.stream !== undefined && typeof p.stream !== 'boolean') bad('stream must be a boolean.');
+  const stream = p.stream === true;
+  let task: 'creation' | 'utility' | undefined;
+  if (p.task !== undefined && p.task !== null) {
+    if (p.task !== 'creation' && p.task !== 'utility') bad('task must be "creation" or "utility".');
+    task = p.task;
+  }
+  const result = await deps.chat({
+    messages,
+    maxTokens,
+    temperature,
+    task,
+    signal: ctx.signal,
+    onDelta: stream ? (delta: string) => ctx.emit('llm.delta', { callId: ctx.callId, delta }) : undefined,
+  });
+  return {
+    text: typeof result.text === 'string' ? result.text : '',
+    ...(result.finishReason ? { finishReason: result.finishReason } : {}),
+  };
+}
+
+/**
+ * The v2 llm.chat handler: 7b message shapes (user text/image parts, assistant
+ * toolCalls, tool results with images), tools, and connection/model picking.
+ * System-role messages are folded into the system string (7b messages have no
+ * system role); the 400k cap counts text only, never image data.
+ */
+async function llmChatV2(p: Record<string, unknown>, ctx: HandlerContext, deps: AddonHostDeps): Promise<unknown> {
+  if (!deps.chatV2) notAvailable();
+  const raw = p.messages;
+  if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_MESSAGES) {
+    bad(`messages must be an array of 1–${MAX_MESSAGES} messages.`);
+  }
+  let total = 0;
+  let imageCount = 0;
+  const countImage = (what: string, value: unknown): string => {
+    imageCount += 1;
+    if (imageCount > MAX_IMAGES_PER_REQUEST) bad(`too many images (max ${MAX_IMAGES_PER_REQUEST} per request).`);
+    const parsed = parseImageDataUrl(value, MAX_FILE_BYTES, LLM_IMAGE_MIMES);
+    if (!parsed) bad(`${what} must be a png, jpeg, webp or gif image data URL (max 20 MB).`);
+    return value as string;
+  };
+  const systemParts: string[] = [];
+  const messages: LLMMessage[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const r = asRecord(raw[i], `messages[${i}]`);
+    const role = r.role;
+    if (role === 'system') {
+      const content = str(r.content, `messages[${i}].content`, 0, MAX_MESSAGES_CHARS);
+      total += content.length;
+      systemParts.push(content);
+    } else if (role === 'user') {
+      if (typeof r.content === 'string') {
+        total += r.content.length;
+        messages.push({ role: 'user', content: [{ type: 'text', text: r.content }] });
+      } else {
+        if (!Array.isArray(r.content) || r.content.length === 0) {
+          bad(`messages[${i}].content must be a string or a non-empty parts array.`);
+        }
+        const parts = r.content.map((part, j) => {
+          const pr = asRecord(part, `messages[${i}].content[${j}]`);
+          if (pr.type === 'text') {
+            const text = str(pr.text, `messages[${i}].content[${j}].text`, 0, MAX_MESSAGES_CHARS);
+            total += text.length;
+            return { type: 'text' as const, text };
+          }
+          if (pr.type === 'image') {
+            return { type: 'image' as const, dataUrl: countImage(`messages[${i}].content[${j}].dataUrl`, pr.dataUrl) };
+          }
+          bad(`messages[${i}].content[${j}].type must be "text" or "image".`);
+        });
+        messages.push({ role: 'user', content: parts });
+      }
+    } else if (role === 'assistant') {
+      const content = present(r.content) ? str(r.content, `messages[${i}].content`, 0, MAX_MESSAGES_CHARS) : '';
+      total += content.length;
+      let toolCalls: ToolCall[] | undefined;
+      if (present(r.toolCalls)) {
+        if (!Array.isArray(r.toolCalls) || r.toolCalls.length > MAX_TOOLS) {
+          bad(`messages[${i}].toolCalls must be an array of up to ${MAX_TOOLS} calls.`);
+        }
+        toolCalls = r.toolCalls.map((c, j) => {
+          const cr = asRecord(c, `messages[${i}].toolCalls[${j}]`);
+          const name = str(cr.name, `messages[${i}].toolCalls[${j}].name`, 1, 64);
+          const args = present(cr.args) ? asRecord(cr.args, `messages[${i}].toolCalls[${j}].args`) : {};
+          const id = present(cr.id) ? str(cr.id, `messages[${i}].toolCalls[${j}].id`, 1, 200) : '';
+          return { id, name, args };
+        });
+      }
+      messages.push({ role: 'assistant', content, ...(toolCalls ? { toolCalls } : {}) });
+    } else if (role === 'tool') {
+      if (!Array.isArray(r.results) || r.results.length < 1 || r.results.length > MAX_TOOLS) {
+        bad(`messages[${i}].results must be an array of 1–${MAX_TOOLS} tool results.`);
+      }
+      const results = r.results.map((res, j) => {
+        const rr = asRecord(res, `messages[${i}].results[${j}]`);
+        const callId = str(rr.callId, `messages[${i}].results[${j}].callId`, 1, 200);
+        const name = str(rr.name, `messages[${i}].results[${j}].name`, 1, 64);
+        const content = str(rr.content, `messages[${i}].results[${j}].content`, 0, MAX_MESSAGES_CHARS);
+        total += content.length;
+        let images: string[] | undefined;
+        if (present(rr.images)) {
+          if (!Array.isArray(rr.images)) bad(`messages[${i}].results[${j}].images must be an array of data URLs.`);
+          images = rr.images.map((img, k) => countImage(`messages[${i}].results[${j}].images[${k}]`, img));
+        }
+        if (present(rr.isError) && typeof rr.isError !== 'boolean') {
+          bad(`messages[${i}].results[${j}].isError must be a boolean.`);
+        }
+        return {
+          callId,
+          name,
+          content,
+          ...(images ? { images } : {}),
+          ...(rr.isError === true ? { isError: true } : {}),
+        };
+      });
+      messages.push({ role: 'tool', results });
+    } else {
+      bad(`messages[${i}].role must be "system", "user", "assistant" or "tool".`);
+    }
+  }
+  const systemParam = present(p.system) ? str(p.system, 'system', 0, MAX_MESSAGES_CHARS) : '';
+  total += systemParam.length;
+  if (total > MAX_MESSAGES_CHARS) bad('messages are too long (max 400k characters of text total).');
+  const system = [systemParam, ...systemParts].filter((s) => s.trim()).join('\n\n');
+
+  let tools: ToolDef[] | undefined;
+  if (present(p.tools)) {
+    if (!Array.isArray(p.tools) || p.tools.length > MAX_TOOLS) {
+      bad(`tools must be an array of up to ${MAX_TOOLS} tool definitions.`);
+    }
+    tools = p.tools.map((t, i) => {
+      const tr = asRecord(t, `tools[${i}]`);
+      const name = str(tr.name, `tools[${i}].name`, 1, 64);
+      if (!/^[A-Za-z0-9_-]+$/.test(name)) bad(`tools[${i}].name must use only letters, digits, "_" and "-".`);
+      const description = present(tr.description) ? str(tr.description, `tools[${i}].description`, 0, 8000) : '';
+      const parameters = present(tr.parameters) ? asRecord(tr.parameters, `tools[${i}].parameters`) : {};
+      return { name, description, parameters };
+    });
+    jsonSize(tools, 'tools', MAX_TOOLS_JSON);
+  }
+  let toolChoice: 'auto' | 'none' | 'required' | undefined;
+  if (present(p.toolChoice)) {
+    if (p.toolChoice !== 'auto' && p.toolChoice !== 'none' && p.toolChoice !== 'required') {
+      bad('toolChoice must be "auto", "none" or "required".');
+    }
+    toolChoice = p.toolChoice;
+  }
+  const maxTokens = optInt(p.maxTokens, 'maxTokens', 1, 16384);
+  const temperature = optNum(p.temperature, 'temperature', 0, 2);
+  if (p.stream !== undefined && typeof p.stream !== 'boolean') bad('stream must be a boolean.');
+  const stream = p.stream === true;
+  let task: 'creation' | 'utility' | undefined;
+  if (present(p.task)) {
+    if (p.task !== 'creation' && p.task !== 'utility') bad('task must be "creation" or "utility".');
+    task = p.task;
+  }
+  const result = await deps.chatV2!({
+    connectionId: optConnId(p),
+    model: optModel(p),
+    system: system || undefined,
+    messages,
+    tools,
+    toolChoice,
+    maxTokens,
+    temperature,
+    task,
+    signal: ctx.signal,
+    onDelta: stream ? (delta: string) => ctx.emit('llm.delta', { callId: ctx.callId, delta }) : undefined,
+  });
+  return {
+    text: typeof result.text === 'string' ? result.text : '',
+    ...(result.finishReason ? { finishReason: result.finishReason } : {}),
+    toolCalls: Array.isArray(result.toolCalls) ? result.toolCalls : [],
+    ...(result.usage ? { usage: result.usage } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// images.*: the v1 generate path and the v2 engine paths (Phase 7c)
+// ---------------------------------------------------------------------------
+
+/** A required png/jpeg/webp image data URL param (max 20 MB decoded) as a Blob. */
+function imageParam(value: unknown, what: string): Blob {
+  const parsed = parseImageDataUrl(value, MAX_FILE_BYTES);
+  if (!parsed) bad(`${what} must be a png, jpeg or webp image data URL (max 20 MB).`);
+  return new Blob([parsed.bytes], { type: parsed.mime });
+}
+
+/** The v1 images.generate handler; the result gains an `images` array (additive). */
+async function imagesGenerateV1(p: Record<string, unknown>, ctx: HandlerContext, deps: AddonHostDeps): Promise<unknown> {
+  const prompt = str(p.prompt, 'prompt', 1, 4000);
+  const negativePrompt = optStr(p.negativePrompt, 'negativePrompt', 2000);
+  const width = optInt(p.width, 'width', 256, 2048) ?? 1024;
+  const height = optInt(p.height, 'height', 256, 2048) ?? 1024;
+  const blob = await deps.generateImage({ prompt, negativePrompt, width, height, signal: ctx.signal });
+  if (!(blob instanceof Blob) || blob.size === 0) throw new BridgeError('failed', 'Image generation returned no image.');
+  const dataUrl = await blobToDataUrl(blob);
+  const mime = blob.type || 'image/png';
+  return { dataUrl, mime, images: [{ dataUrl, mime }] };
+}
+
+/** Shared v2 image param parsing (prompt, size, sampling, count). */
+function imageGenParams(p: Record<string, unknown>) {
+  const prompt = str(p.prompt, 'prompt', 1, 4000);
+  const negativePrompt = optStr(p.negativePrompt, 'negativePrompt', 2000);
+  const width = optInt(p.width, 'width', 256, 2048) ?? 1024;
+  const height = optInt(p.height, 'height', 256, 2048) ?? 1024;
+  const steps = optInt(p.steps, 'steps', 1, 200);
+  const cfg = optNum(p.cfg, 'cfg', 0, 50);
+  const sampler = optStr(p.sampler, 'sampler', 100);
+  const seed = optInt(p.seed, 'seed', -1, 2147483647);
+  const count = optInt(p.count, 'count', 1, 8) ?? 1;
+  return { prompt, negativePrompt, width, height, steps, cfg, sampler, seed, count };
+}
+
+/** images.generate through the 7a engine (any v2 field present). */
+async function imagesGenerateV2(p: Record<string, unknown>, ctx: HandlerContext, deps: AddonHostDeps): Promise<unknown> {
+  const { engine, connection } = await requireImageEngine(deps, {
+    connectionId: optConnId(p),
+    model: optModel(p),
+  });
+  const { prompt, negativePrompt, width, height, steps, cfg, sampler, seed, count } = imageGenParams(p);
+  let pose: Blob | undefined;
+  if (present(p.pose)) {
+    if (!engine.capabilities.pose) {
+      throw new BridgeError('failed', `${connection.name} does not support pose images.`);
+    }
+    pose = imageParam(p.pose, 'pose');
+  }
+  return runImageCall(ctx, async (scope) => {
+    const gen = await engine.txt2img(
+      { prompt, negative: negativePrompt, width, height, steps, cfg, sampler, seed, count, pose },
+      { signal: scope.signal, onProgress: progressEmitter(ctx) }
+    );
+    const images = await genImagesToApi(gen);
+    if (images.length === 0) throw new BridgeError('failed', 'Image generation returned no image.');
+    return { images, dataUrl: images[0].dataUrl, mime: images[0].mime };
+  });
+}
+
+/** images.edit through the engine's img2img (mask = inpaint, reference mode with references). */
+async function imagesEdit(p: Record<string, unknown>, ctx: HandlerContext, deps: AddonHostDeps): Promise<unknown> {
+  const { engine, connection } = await requireImageEngine(deps, {
+    connectionId: optConnId(p),
+    model: optModel(p),
+  });
+  if (!engine.capabilities.img2img) {
+    throw new BridgeError('failed', `${connection.name} cannot edit images (img2img is not supported).`);
+  }
+  const image = imageParam(p.image, 'image');
+  const denoise = optNum(p.denoise, 'denoise', 0, 1);
+  if (denoise === undefined) bad('denoise is required (0–1).');
+  const { prompt, negativePrompt, width, height, steps, cfg, sampler, seed, count } = imageGenParams(p);
+  let mask: Blob | undefined;
+  if (present(p.mask)) {
+    if (!engine.capabilities.inpaint) {
+      throw new BridgeError('failed', `${connection.name} does not support masked inpainting.`);
+    }
+    mask = imageParam(p.mask, 'mask');
+  }
+  let reference = false;
+  if (present(p.reference)) {
+    if (typeof p.reference !== 'boolean') bad('reference must be a boolean.');
+    reference = p.reference;
+  }
+  let references: Blob[] | undefined;
+  if (present(p.references)) {
+    if (!Array.isArray(p.references) || p.references.length > 8) {
+      bad('references must be an array of up to 8 image data URLs.');
+    }
+    references = p.references.map((r, i) => imageParam(r, `references[${i}]`));
+  }
+  return runImageCall(ctx, async (scope) => {
+    const gen = await engine.img2img(
+      {
+        prompt,
+        negative: negativePrompt,
+        width,
+        height,
+        steps,
+        cfg,
+        sampler,
+        seed,
+        count,
+        image,
+        denoise,
+        mask,
+        reference,
+        references,
+      },
+      { signal: scope.signal, onProgress: progressEmitter(ctx) }
+    );
+    const images = await genImagesToApi(gen);
+    if (images.length === 0) throw new BridgeError('failed', 'Image editing returned no image.');
+    return { images };
+  });
+}
+
 export function createApiHandlers(deps: AddonHostDeps): Record<string, AddonHandler> {
   const handlers: Record<string, AddonHandler> = {
     'llm.chat': async (params, ctx) => {
       const p = asRecord(params);
-      const raw = p.messages;
-      if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_MESSAGES) {
-        bad(`messages must be an array of 1–${MAX_MESSAGES} messages.`);
-      }
-      let total = 0;
-      const messages: ChatMessage[] = raw.map((m, i) => {
-        const r = asRecord(m, `messages[${i}]`);
-        const role = r.role;
-        if (role !== 'system' && role !== 'user' && role !== 'assistant') {
-          bad(`messages[${i}].role must be "system", "user" or "assistant".`);
-        }
-        const content = str(r.content, `messages[${i}].content`, 0, MAX_MESSAGES_CHARS);
-        total += content.length;
-        return { role, content };
-      });
-      if (total > MAX_MESSAGES_CHARS) bad('messages are too long (max 400k characters total).');
-      const maxTokens = optInt(p.maxTokens, 'maxTokens', 1, 16384);
-      const temperature = optNum(p.temperature, 'temperature', 0, 2);
-      if (p.stream !== undefined && typeof p.stream !== 'boolean') bad('stream must be a boolean.');
-      const stream = p.stream === true;
-      let task: 'creation' | 'utility' | undefined;
-      if (p.task !== undefined && p.task !== null) {
-        if (p.task !== 'creation' && p.task !== 'utility') bad('task must be "creation" or "utility".');
-        task = p.task;
-      }
-      const result = await deps.chat({
-        messages,
-        maxTokens,
-        temperature,
-        task,
-        signal: ctx.signal,
-        onDelta: stream ? (delta: string) => ctx.emit('llm.delta', { callId: ctx.callId, delta }) : undefined,
-      });
-      return {
-        text: typeof result.text === 'string' ? result.text : '',
-        ...(result.finishReason ? { finishReason: result.finishReason } : {}),
-      };
+      if (llmChatWantsV2(p)) return llmChatV2(p, ctx, deps);
+      return llmChatV1(p, ctx, deps);
+    },
+
+    'llm.connections': async (params) => {
+      asRecord(params ?? {});
+      if (!deps.listTextConnections) notAvailable();
+      return await deps.listTextConnections();
+    },
+
+    'llm.models': async (params) => {
+      const p = asRecord(params);
+      const connectionId = str(p.connectionId, 'connectionId', 1, 200);
+      if (!deps.listTextModels) notAvailable();
+      return await deps.listTextModels(connectionId);
     },
 
     'images.generate': async (params, ctx) => {
       const p = asRecord(params);
-      const prompt = str(p.prompt, 'prompt', 1, 4000);
-      const negativePrompt = optStr(p.negativePrompt, 'negativePrompt', 2000);
-      const width = optInt(p.width, 'width', 256, 2048) ?? 1024;
-      const height = optInt(p.height, 'height', 256, 2048) ?? 1024;
-      const blob = await deps.generateImage({ prompt, negativePrompt, width, height, signal: ctx.signal });
-      if (!(blob instanceof Blob) || blob.size === 0) throw new BridgeError('failed', 'Image generation returned no image.');
-      return { dataUrl: await blobToDataUrl(blob), mime: blob.type || 'image/png' };
+      if (imagesGenerateWantsV2(p)) return imagesGenerateV2(p, ctx, deps);
+      return imagesGenerateV1(p, ctx, deps);
+    },
+
+    'images.connections': async (params) => {
+      asRecord(params ?? {});
+      if (!deps.listImageConnections) notAvailable();
+      return await deps.listImageConnections();
+    },
+
+    'images.models': async (params) => {
+      const p = asRecord(params ?? {});
+      const detailed = p.detailed === true;
+      if (present(p.detailed) && typeof p.detailed !== 'boolean') bad('detailed must be a boolean.');
+      const { engine } = await requireImageEngine(deps, { connectionId: optConnId(p) });
+      if (detailed && engine.listModelsDetailed) {
+        return await engine.listModelsDetailed();
+      }
+      const ids = await engine.listModels();
+      // Detailed was asked but the engine cannot provide it: fall back to {id} objects.
+      return detailed ? ids.map((id) => ({ id })) : ids;
+    },
+
+    'images.samplers': async (params) => {
+      const p = asRecord(params ?? {});
+      const { engine } = await requireImageEngine(deps, { connectionId: optConnId(p) });
+      return engine.listSamplers ? await engine.listSamplers() : [];
+    },
+
+    'images.upscalers': async (params) => {
+      const p = asRecord(params ?? {});
+      const { engine } = await requireImageEngine(deps, { connectionId: optConnId(p) });
+      return engine.listUpscalers ? await engine.listUpscalers() : [];
+    },
+
+    'images.modelDefaults': async (params) => {
+      const p = asRecord(params);
+      const model = str(p.model, 'model', 1, 200);
+      const { engine } = await requireImageEngine(deps, { connectionId: optConnId(p) });
+      return engine.modelDefaults ? (await engine.modelDefaults(model)) ?? null : null;
+    },
+
+    'images.edit': async (params, ctx) => imagesEdit(asRecord(params), ctx, deps),
+
+    'images.upscale': async (params, ctx) => {
+      const p = asRecord(params);
+      const { engine, connection } = await requireImageEngine(deps, {
+        connectionId: optConnId(p),
+        model: optModel(p),
+      });
+      if (!engine.capabilities.upscale || !engine.upscale) {
+        throw new BridgeError('failed', `${connection.name} cannot upscale images.`);
+      }
+      const image = imageParam(p.image, 'image');
+      const scale = optNum(p.scale, 'scale', 1, 8);
+      if (scale === undefined) bad('scale is required (1–8).');
+      return runImageCall(ctx, async (scope) => {
+        const gen = await engine.upscale!(image, scale, { signal: scope.signal, onProgress: progressEmitter(ctx) }, {
+          ...(optModel(p) ? { model: optModel(p) } : {}),
+        });
+        const [first] = await genImagesToApi([gen]);
+        if (!first) throw new BridgeError('failed', 'Upscaling returned no image.');
+        return first;
+      });
+    },
+
+    'images.interrogate': async (params, ctx) => {
+      const p = asRecord(params);
+      const { engine, connection } = await requireImageEngine(deps, { connectionId: optConnId(p) });
+      if (!engine.capabilities.interrogate || !engine.interrogate) {
+        throw new BridgeError('failed', `${connection.name} cannot interrogate images.`);
+      }
+      const image = imageParam(p.image, 'image');
+      return runImageCall(ctx, async (scope) => {
+        void scope;
+        const text = await engine.interrogate!(image);
+        return { text };
+      });
     },
 
     'cards.list': async (params) => {
@@ -224,6 +768,56 @@ export function createApiHandlers(deps: AddonHostDeps): Record<string, AddonHand
     'storage.keys': async (params, ctx) => {
       asRecord(params ?? {});
       return await deps.storageKeys(ctx.addon.id);
+    },
+
+    'blobs.put': async (params, ctx) => {
+      const p = asRecord(params);
+      const k = blobKey(p.key);
+      const parsed = parseDataUrl(p.dataUrl);
+      if (!parsed) bad('dataUrl must be a valid base64 data URL.');
+      if (parsed.byteLength > MAX_BLOB_BYTES) bad('dataUrl is too large (max 50 MB per blob).');
+      if (!deps.blobsPut) notAvailable();
+      const result = await deps.blobsPut(ctx.addon.id, k, new Blob([parsed.bytes], { type: parsed.mime }));
+      return { size: typeof result.size === 'number' ? result.size : parsed.byteLength };
+    },
+
+    'blobs.get': async (params, ctx) => {
+      const p = asRecord(params);
+      if (!deps.blobsGet) notAvailable();
+      const found = await deps.blobsGet(ctx.addon.id, blobKey(p.key));
+      if (!found) return null;
+      return {
+        dataUrl: await blobToDataUrl(found.blob),
+        mime: found.mime,
+        size: found.size,
+        updatedAt: found.updatedAt,
+      };
+    },
+
+    'blobs.remove': async (params, ctx) => {
+      const p = asRecord(params);
+      if (!deps.blobsRemove) notAvailable();
+      await deps.blobsRemove(ctx.addon.id, blobKey(p.key));
+      return null;
+    },
+
+    'blobs.list': async (params, ctx) => {
+      const p = asRecord(params ?? {});
+      let prefix: string | undefined;
+      if (present(p.prefix)) {
+        prefix = str(p.prefix, 'prefix', 1, 200);
+        if (!BLOB_KEY_PATTERN.test(prefix) || prefix.includes('..') || prefix.startsWith('/')) {
+          bad('prefix must follow the blob key rules.');
+        }
+      }
+      if (!deps.blobsList) notAvailable();
+      return await deps.blobsList(ctx.addon.id, prefix);
+    },
+
+    'blobs.usage': async (params, ctx) => {
+      asRecord(params ?? {});
+      if (!deps.blobsUsage) notAvailable();
+      return await deps.blobsUsage(ctx.addon.id);
     },
 
     'ui.setTitle': async (params, ctx) => {

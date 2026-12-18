@@ -1,8 +1,15 @@
 /**
- * The host capabilities the addon API v1 handlers need, as plain async functions.
+ * The host capabilities the addon API handlers need, as plain async functions.
  * Tests supply fakes; part b supplies the real app implementations. Nothing here
  * knows about Tauri, the DB or React.
+ *
+ * The API v2 members (Phase 7c) are optional so hosts and test fakes built for
+ * v1 keep compiling; the v2 handlers answer `failed` "Not available yet." when
+ * one is missing. createHostDeps implements all of them.
  */
+import type { TokenUsage } from '../../llm/client';
+import type { LLMMessage, ToolCall, ToolDef } from '../../llm/toolChat';
+import type { BackendCapabilities, ImageBackend } from '../../image/backends/types';
 
 export type CardKind = 'character' | 'world';
 
@@ -94,4 +101,51 @@ export interface AddonHostDeps {
     body?: string;
     signal: AbortSignal;
   }): Promise<{ status: number; headers: Record<string, string>; blob: Blob }>;
+
+  // --- API v2 (Phase 7c) ---
+
+  /** The user's text connections for addon pickers, default flagged. No URL, no key. */
+  listTextConnections?(): Promise<{ id: string; name: string; preset: string; isDefault: boolean }[]>;
+
+  /** The model catalog of one text connection (context length when the provider reports it). */
+  listTextModels?(connectionId: string): Promise<{ id: string; name?: string; contextLength?: number }[]>;
+
+  /**
+   * Tool-calling chat (7b) on a resolved connection. Used only when the call carries
+   * v2 fields or message shapes; plain calls keep the v1 `chat` path above.
+   */
+  chatV2?(args: {
+    connectionId?: string;
+    model?: string;
+    system?: string;
+    messages: LLMMessage[];
+    tools?: ToolDef[];
+    toolChoice?: 'auto' | 'none' | 'required';
+    maxTokens?: number;
+    temperature?: number;
+    task?: 'creation' | 'utility';
+    signal: AbortSignal;
+    onDelta?: (delta: string) => void;
+  }): Promise<{ text: string; finishReason?: string; toolCalls: ToolCall[]; usage?: TokenUsage }>;
+
+  /** The user's image connections with what each engine can do. No URL, no key. */
+  listImageConnections?(): Promise<
+    { id: string; name: string; backend: string; capabilities: BackendCapabilities; isDefault: boolean }[]
+  >;
+
+  /**
+   * The full image engine (7a) for a connection — the one behind Mezzanine's normal
+   * image profile when connectionId is absent. Throws a clear error when there is none.
+   */
+  imageEngine?(args: { connectionId?: string; model?: string }): Promise<{
+    connection: { id: string; name: string; backend: string };
+    engine: ImageBackend;
+  }>;
+
+  /** Per-addon large binary blobs (Rust-backed; no permission needed). */
+  blobsPut?(addonId: string, key: string, blob: Blob): Promise<{ size: number }>;
+  blobsGet?(addonId: string, key: string): Promise<{ blob: Blob; mime: string; size: number; updatedAt: number } | null>;
+  blobsRemove?(addonId: string, key: string): Promise<void>;
+  blobsList?(addonId: string, prefix?: string): Promise<{ key: string; size: number; mime: string; updatedAt: number }[]>;
+  blobsUsage?(addonId: string): Promise<{ used: number; quota: number }>;
 }

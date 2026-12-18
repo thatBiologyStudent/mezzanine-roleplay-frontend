@@ -1,4 +1,4 @@
-/** Registry of the ported image backends (text-to-image only). OpenArt is not here yet: it needs an OAuth + MCP port first. */
+/** Registry of the ported image backends. OpenArt is not here: it needs an OAuth + MCP port first. */
 import type { PortedImageBackend } from '../../../types';
 import type { BackendConn } from './conn';
 import { ChatImageBackend } from './chatImage';
@@ -29,7 +29,8 @@ export function createPortedBackend(backend: PortedImageBackend, conn: BackendCo
 /**
  * What each ported backend's txt2img accepts, read from the backend files
  * (Alembic's capabilities, txt2img slice). The settings UI uses this to show
- * the steps / negative-prompt fields only where they are sent.
+ * the steps / negative-prompt fields only where they are sent. Kept as a static
+ * record for the UI; engine.test.ts asserts it matches each class's capabilities.
  */
 export const PORTED_CAPABILITIES: Record<PortedImageBackend, { negative: boolean; steps: boolean }> = {
   // cloudflare.ts: negative_prompt for the sd family; steps for flux-2-dev/leonardo/sd

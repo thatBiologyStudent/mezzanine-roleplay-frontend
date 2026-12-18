@@ -14,6 +14,18 @@ import {
 /** Params over this many bytes (JSON length estimate) are refused. */
 export const MAX_PARAMS_BYTES = 10 * 1024 * 1024;
 
+/** Methods whose params can carry image data URLs get a larger budget (Phase 7c). */
+export const MAX_PARAMS_BYTES_LARGE = 80 * 1024 * 1024;
+
+const LARGE_PARAMS_METHODS = new Set([
+  'llm.chat',
+  'images.generate',
+  'images.edit',
+  'images.upscale',
+  'images.interrogate',
+  'blobs.put',
+]);
+
 /** A handler throws this to answer with a specific error code (default: 'failed'). */
 export class BridgeError extends Error {
   constructor(
@@ -116,7 +128,7 @@ export function createBridge(opts: BridgeOpts): Bridge {
       post({
         mz: MZ_VERSION,
         kind: 'welcome',
-        apiVersion: 1,
+        apiVersion: 2,
         addonId: opts.addon.id,
         permissions: opts.addon.permissions,
         network: opts.addon.network,
@@ -170,8 +182,9 @@ export function createBridge(opts: BridgeOpts): Bridge {
       sendError(id, 'bad_request', 'Params are not serializable.');
       return;
     }
-    if (size > MAX_PARAMS_BYTES) {
-      sendError(id, 'too_large', 'Params are too large (max 10 MB).');
+    const limit = LARGE_PARAMS_METHODS.has(method) ? MAX_PARAMS_BYTES_LARGE : MAX_PARAMS_BYTES;
+    if (size > limit) {
+      sendError(id, 'too_large', `Params are too large (max ${Math.round(limit / 1024 / 1024)} MB).`);
       return;
     }
 
@@ -208,6 +221,8 @@ export function createBridge(opts: BridgeOpts): Bridge {
       return;
     }
     if (outcome.ok) {
+      // Results are never size-capped here: image-carrying answers (data URLs) can be
+      // tens of MB, and postMessage structured-clones them without a limit.
       post({ mz: MZ_VERSION, kind: 'result', id, ok: true, value: outcome.value });
     } else {
       sendError(id, outcome.code, outcome.message);

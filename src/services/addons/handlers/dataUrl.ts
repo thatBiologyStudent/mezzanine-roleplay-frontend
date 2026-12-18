@@ -3,6 +3,8 @@
 export const MAX_PORTRAIT_BYTES = 10 * 1024 * 1024;
 export const MAX_FILE_BYTES = 20 * 1024 * 1024;
 export const IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp'] as const;
+/** llm.chat image parts also accept gif (Phase 7c). */
+export const LLM_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
 
 export interface ParsedDataUrl {
   mime: string;
@@ -27,10 +29,14 @@ export function parseDataUrl(value: unknown): ParsedDataUrl | null {
 }
 
 /** A data URL whose mime is one of `allowed` and whose decoded size is within `maxBytes`. */
-export function parseImageDataUrl(value: unknown, maxBytes = MAX_PORTRAIT_BYTES): ParsedDataUrl | null {
+export function parseImageDataUrl(
+  value: unknown,
+  maxBytes = MAX_PORTRAIT_BYTES,
+  allowed: readonly string[] = IMAGE_MIMES
+): ParsedDataUrl | null {
   const parsed = parseDataUrl(value);
   if (!parsed) return null;
-  if (!(IMAGE_MIMES as readonly string[]).includes(parsed.mime)) return null;
+  if (!allowed.includes(parsed.mime)) return null;
   if (parsed.byteLength > maxBytes) return null;
   return parsed;
 }

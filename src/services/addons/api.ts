@@ -100,6 +100,61 @@ export async function addonStorageKeys(id: string): Promise<string[]> {
   return invoke<string[]>('addons_storage_keys', { id });
 }
 
+/** Per-addon large binary blobs (Rust: src-tauri/src/addons/blobs.rs). */
+export interface AddonBlobMeta {
+  key: string;
+  size: number;
+  mime: string;
+  updatedAt: number;
+}
+
+export interface AddonBlobGetResult {
+  mime: string;
+  size: number;
+  updatedAt: number;
+  dataBase64: string;
+}
+
+/** Store a blob; returns its size in bytes. `dataBase64` is the raw base64 payload. */
+export async function addonBlobsPut(id: string, key: string, mime: string, dataBase64: string): Promise<number> {
+  requireTauri();
+  return invoke<number>('addons_blobs_put', { id, key, mime, dataBase64 });
+}
+
+export async function addonBlobsGet(id: string, key: string): Promise<AddonBlobGetResult | null> {
+  requireTauri();
+  return invoke<AddonBlobGetResult | null>('addons_blobs_get', { id, key });
+}
+
+export async function addonBlobsRemove(id: string, key: string): Promise<void> {
+  requireTauri();
+  return invoke('addons_blobs_remove', { id, key });
+}
+
+export async function addonBlobsList(id: string, prefix?: string): Promise<AddonBlobMeta[]> {
+  requireTauri();
+  return invoke<AddonBlobMeta[]>('addons_blobs_list', { id, prefix: prefix ?? null });
+}
+
+export async function addonBlobsUsage(id: string): Promise<{ used: number; quota: number }> {
+  requireTauri();
+  return invoke<{ used: number; quota: number }>('addons_blobs_usage', { id });
+}
+
+/** Storage + blob usage of one addon, for Settings → Addons. */
+export async function addonDataUsage(
+  id: string
+): Promise<{ storageBytes: number; blobsUsed: number; blobsQuota: number }> {
+  requireTauri();
+  return invoke<{ storageBytes: number; blobsUsed: number; blobsQuota: number }>('addons_data_usage', { id });
+}
+
+/** Delete an addon's key-value storage and all its blobs (the addon stays installed). */
+export async function addonClearData(id: string): Promise<void> {
+  requireTauri();
+  return invoke('addons_clear_data', { id });
+}
+
 let cachedBase: string | null = null;
 
 /**
