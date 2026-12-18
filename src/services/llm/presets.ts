@@ -5,6 +5,8 @@ import type {
   ImageBackendType,
   ImageConnection,
   ImageProfileConfig,
+  PortedImageBackend,
+  PortedImageConfig,
   SavedImageModel,
   SavedTextModel,
   SamplingParams,
@@ -15,14 +17,42 @@ import type {
   TextTask,
 } from '../../types';
 
+export type TextProviderPresetGroup =
+  | 'Cloud'
+  | 'Aggregators & subscriptions'
+  | 'Free'
+  | 'Local'
+  | 'Other';
+
+/** Display order for grouped pickers. */
+export const TEXT_PRESET_GROUP_ORDER: TextProviderPresetGroup[] = [
+  'Cloud',
+  'Aggregators & subscriptions',
+  'Free',
+  'Local',
+  'Other',
+];
+
 export interface TextProviderPresetMeta {
   id: TextProviderPresetId;
   label: string;
   baseUrl: string;
   description: string;
   requiresKey: boolean;
+  group?: TextProviderPresetGroup;
+  /** Where to create an API key. */
+  keyUrl?: string;
+  /** Extra provider-specific hint shown under the picker. */
+  note?: string;
 }
 
+/**
+ * Presets only pre-fill the form: everything stays editable. The first six are
+ * Mezzanine's original presets (ids, labels, URLs and descriptions unchanged, so saved
+ * connections keep working); the rest come from Alembic's preset list (chat providers
+ * with an OpenAI-compatible or Anthropic endpoint). Cloudflare Workers AI is left out:
+ * its URL embeds the account ID and needs a dedicated field Mezzanine does not have.
+ */
 export const TEXT_PROVIDER_PRESETS: TextProviderPresetMeta[] = [
   {
     id: 'openrouter',
@@ -30,6 +60,8 @@ export const TEXT_PROVIDER_PRESETS: TextProviderPresetMeta[] = [
     baseUrl: 'https://openrouter.ai/api/v1',
     description: 'Unified routing across Claude, DeepSeek, Llama, Mistral, and more.',
     requiresKey: true,
+    group: 'Aggregators & subscriptions',
+    keyUrl: 'https://openrouter.ai/keys',
   },
   {
     id: 'nanogpt',
@@ -37,6 +69,8 @@ export const TEXT_PROVIDER_PRESETS: TextProviderPresetMeta[] = [
     baseUrl: 'https://nano-gpt.com/api/v1',
     description: 'Pay-per-prompt access to frontier and roleplay-tuned models.',
     requiresKey: true,
+    group: 'Aggregators & subscriptions',
+    keyUrl: 'https://nano-gpt.com/api',
   },
   {
     id: 'literouter',
@@ -44,6 +78,8 @@ export const TEXT_PROVIDER_PRESETS: TextProviderPresetMeta[] = [
     baseUrl: 'https://api.literouter.com/v1',
     description: 'Lightweight OpenAI-compatible multi-model inference router.',
     requiresKey: true,
+    group: 'Aggregators & subscriptions',
+    keyUrl: 'https://literouter.com',
   },
   {
     id: 'featherless',
@@ -51,6 +87,9 @@ export const TEXT_PROVIDER_PRESETS: TextProviderPresetMeta[] = [
     baseUrl: 'https://api.featherless.ai/v1',
     description: 'Serverless hosting for thousands of open-weight & uncensored RP models.',
     requiresKey: true,
+    group: 'Aggregators & subscriptions',
+    keyUrl: 'https://featherless.ai/account/api-keys',
+    note: 'Very large open-model catalogue (text only). Use the search box in the model picker.',
   },
   {
     id: 'arliai',
@@ -58,6 +97,8 @@ export const TEXT_PROVIDER_PRESETS: TextProviderPresetMeta[] = [
     baseUrl: 'https://api.arliai.com/v1',
     description: 'Dedicated creative writing and roleplay model inference.',
     requiresKey: true,
+    group: 'Aggregators & subscriptions',
+    keyUrl: 'https://www.arliai.com/account',
   },
   {
     id: 'custom',
@@ -65,6 +106,166 @@ export const TEXT_PROVIDER_PRESETS: TextProviderPresetMeta[] = [
     baseUrl: 'http://127.0.0.1:11434/v1',
     description: 'Ollama, LM Studio, KoboldCpp, TabbyAPI, or any self-hosted endpoint.',
     requiresKey: false,
+    group: 'Other',
+  },
+  // ---- Cloud ----
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1',
+    description: 'Frontier GPT models with the broadest model catalogue.',
+    requiresKey: true,
+    group: 'Cloud',
+    keyUrl: 'https://platform.openai.com/api-keys',
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic (Claude)',
+    baseUrl: 'https://api.anthropic.com/v1',
+    description: 'Claude models; strong prose and long context for storytelling.',
+    requiresKey: true,
+    group: 'Cloud',
+    keyUrl: 'https://console.anthropic.com/settings/keys',
+    note: 'Chat goes through the OpenAI-compatible endpoint; the model list uses Anthropic’s own headers.',
+  },
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    description: 'Google Gemini models through the OpenAI-compatible endpoint.',
+    requiresKey: true,
+    group: 'Cloud',
+    keyUrl: 'https://aistudio.google.com/apikey',
+  },
+  {
+    id: 'xai',
+    label: 'xAI (Grok)',
+    baseUrl: 'https://api.x.ai/v1',
+    description: 'Grok models from xAI.',
+    requiresKey: true,
+    group: 'Cloud',
+    keyUrl: 'https://console.x.ai',
+  },
+  {
+    id: 'mistral',
+    label: 'Mistral',
+    baseUrl: 'https://api.mistral.ai/v1',
+    description: 'Mistral models, including large open-weight releases.',
+    requiresKey: true,
+    group: 'Cloud',
+    keyUrl: 'https://console.mistral.ai/api-keys',
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    description: 'DeepSeek models; strong value for long-form writing.',
+    requiresKey: true,
+    group: 'Cloud',
+    keyUrl: 'https://platform.deepseek.com/api_keys',
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    description: 'Very fast inference for open models on dedicated hardware.',
+    requiresKey: true,
+    group: 'Cloud',
+    keyUrl: 'https://console.groq.com/keys',
+  },
+  {
+    id: 'together',
+    label: 'Together AI',
+    baseUrl: 'https://api.together.xyz/v1',
+    description: 'Hosted open models with per-model pricing.',
+    requiresKey: true,
+    group: 'Cloud',
+    keyUrl: 'https://api.together.ai/settings/api-keys',
+  },
+  {
+    id: 'deepinfra',
+    label: 'DeepInfra',
+    baseUrl: 'https://api.deepinfra.com/v1/openai',
+    description: 'Low-cost hosted open models, OpenAI-compatible.',
+    requiresKey: true,
+    group: 'Cloud',
+    keyUrl: 'https://deepinfra.com/dash/api_keys',
+  },
+  // ---- Aggregators & subscriptions ----
+  {
+    id: 'opencode-go',
+    label: 'OpenCode Go',
+    baseUrl: 'https://opencode.ai/zen/go/v1',
+    description: 'OpenCode’s curated model subscription (Zen Go).',
+    requiresKey: true,
+    group: 'Aggregators & subscriptions',
+    keyUrl: 'https://opencode.ai/auth',
+  },
+  {
+    id: 'commandcode',
+    label: 'Command Code',
+    baseUrl: 'https://api.commandcode.ai/provider/v1',
+    description: 'Command Code’s provider-plan models.',
+    requiresKey: true,
+    group: 'Aggregators & subscriptions',
+    keyUrl: 'https://commandcode.ai',
+    note: 'Requires the Provider plan.',
+  },
+  {
+    id: 'chutes',
+    label: 'Chutes',
+    baseUrl: 'https://llm.chutes.ai/v1',
+    description: 'Community GPU cloud with many open models.',
+    requiresKey: true,
+    group: 'Aggregators & subscriptions',
+    keyUrl: 'https://chutes.ai/app/api',
+  },
+  {
+    id: 'requesty',
+    label: 'Requesty',
+    baseUrl: 'https://router.requesty.ai/v1',
+    description: 'Router across many providers with one key.',
+    requiresKey: true,
+    group: 'Aggregators & subscriptions',
+    keyUrl: 'https://app.requesty.ai/api-keys',
+  },
+  {
+    id: 'sogni',
+    label: 'Sogni AI',
+    baseUrl: 'https://api.sogni.ai',
+    description: 'Decentralised GPU network paid with Spark tokens or a subscription.',
+    requiresKey: true,
+    group: 'Aggregators & subscriptions',
+    keyUrl: 'https://dashboard.sogni.ai/api-keys',
+    note: 'Text models are included in Unlimited plans; create a developer key (sogni_dev_…) with a spending limit.',
+  },
+  // ---- Free ----
+  {
+    id: 'nvidia',
+    label: 'NVIDIA NIM (build.nvidia.com)',
+    baseUrl: 'https://integrate.api.nvidia.com/v1',
+    description: 'Large open models (Llama, Qwen, DeepSeek, Mistral, …) with a free tier.',
+    requiresKey: true,
+    group: 'Free',
+    keyUrl: 'https://build.nvidia.com/settings/api-keys',
+    note: 'Free with an NVIDIA Developer account (trial terms): about 40 requests per minute across all models.',
+  },
+  // ---- Local ----
+  {
+    id: 'ollama',
+    label: 'Ollama',
+    baseUrl: 'http://localhost:11434/v1',
+    description: 'Runs models on this computer; no API key needed.',
+    requiresKey: false,
+    group: 'Local',
+  },
+  {
+    id: 'lmstudio',
+    label: 'LM Studio',
+    baseUrl: 'http://localhost:1234/v1',
+    description: 'Local model server with a built-in UI; no API key needed.',
+    requiresKey: false,
+    group: 'Local',
   },
 ];
 
@@ -388,6 +589,10 @@ export function withImageModel(
     case 'sogni':
       return { ...profile, backend, sogni: { ...profile.sogni, model } };
     default:
+      if (isPortedImageBackend(backend)) {
+        const cfg = { ...defaultPortedConfig(backend), ...profile.ported?.[backend], model };
+        return { ...profile, backend, ported: { ...profile.ported, [backend]: cfg } };
+      }
       return profile;
   }
 }
@@ -403,6 +608,9 @@ export function getImageProfileModel(profile: ImageProfileConfig): string {
     case 'sogni':
       return profile.sogni.model;
     default:
+      if (isPortedImageBackend(profile.backend)) {
+        return profile.ported?.[profile.backend]?.model ?? '';
+      }
       return '';
   }
 }
@@ -427,7 +635,47 @@ export const IMAGE_BACKEND_LABELS: Record<ImageBackendType, string> = {
   a1111: 'A1111 / Forge',
   comfyui: 'ComfyUI',
   sogni: 'Sogni',
+  cloudflare: 'Cloudflare Workers AI',
+  nvidia: 'NVIDIA',
+  civitai: 'Civitai',
+  gemini: 'Google Gemini / Imagen',
+  chat_image: 'Chat model images',
+  sdnext: 'SD.Next',
 };
+
+/** The backends ported from Alembic (text-to-image only; OpenArt needs an OAuth/MCP port first). */
+export const PORTED_IMAGE_BACKENDS: PortedImageBackend[] = ['cloudflare', 'nvidia', 'civitai', 'gemini', 'chat_image', 'sdnext'];
+
+export function isPortedImageBackend(backend: ImageBackendType): backend is PortedImageBackend {
+  return (PORTED_IMAGE_BACKENDS as string[]).includes(backend);
+}
+
+/** Default settings for a ported backend; base URLs from Alembic's presets.ts. */
+export function defaultPortedConfig(backend: PortedImageBackend): PortedImageConfig {
+  const base: PortedImageConfig = {
+    base_url: '',
+    api_key: '',
+    model: '',
+    width: 1024,
+    height: 1024,
+    negative_prompt: '',
+  };
+  switch (backend) {
+    case 'cloudflare':
+      // The account id completes this URL; a full .../accounts/<id> base_url works too.
+      return { ...base, base_url: 'https://api.cloudflare.com/client/v4/accounts' };
+    case 'nvidia':
+      return { ...base, base_url: 'https://ai.api.nvidia.com/v1' };
+    case 'civitai':
+      return { ...base, base_url: 'https://orchestration.civitai.com' };
+    case 'gemini':
+      return { ...base, base_url: 'https://generativelanguage.googleapis.com' };
+    case 'chat_image':
+      return { ...base, base_url: 'https://openrouter.ai/api/v1' };
+    case 'sdnext':
+      return { ...base, base_url: 'http://127.0.0.1:7860' };
+  }
+}
 
 /**
  * The art style for a chat's images: the chat's own pick, else the card's, else the global
@@ -453,7 +701,7 @@ export function resolveCardArtStyle(
 
 /** Whether a backend takes a key (OpenAI-compatible key, Sogni token); local ones do not. */
 export function imageBackendUsesKey(backend: ImageBackendType): boolean {
-  return backend === 'openai' || backend === 'sogni';
+  return backend !== 'a1111' && backend !== 'comfyui' && backend !== 'sdnext';
 }
 
 /** URL and key from an image profile's own fields for one backend. */
@@ -468,6 +716,10 @@ export function imageBackendAccess(profile: ImageProfileConfig, backend: ImageBa
     case 'comfyui':
       return { base_url: profile.comfyui.base_url, api_key: '' };
     default:
+      if (isPortedImageBackend(backend)) {
+        const cfg = { ...defaultPortedConfig(backend), ...profile.ported?.[backend] };
+        return { base_url: cfg.base_url, api_key: cfg.api_key };
+      }
       return { base_url: '', api_key: '' };
   }
 }
@@ -489,6 +741,10 @@ export function withImageConnection(
     case 'comfyui':
       return { ...profile, comfyui: { ...profile.comfyui, base_url: conn.base_url } };
     default:
+      if (isPortedImageBackend(backend)) {
+        const cfg = { ...defaultPortedConfig(backend), ...profile.ported?.[backend], base_url: conn.base_url, api_key: conn.api_key };
+        return { ...profile, ported: { ...profile.ported, [backend]: cfg } };
+      }
       return profile;
   }
 }

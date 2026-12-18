@@ -30,12 +30,10 @@ interface ModelLibraryPanelProps {
 /** A connection id, or 'utility' / 'custom'. */
 type TextSource = string;
 
-const IMAGE_BACKENDS: Array<{ id: ImageBackendType; label: string }> = [
-  { id: 'openai', label: 'OpenAI-Compatible' },
-  { id: 'a1111', label: 'A1111 / Forge' },
-  { id: 'comfyui', label: 'ComfyUI' },
-  { id: 'sogni', label: 'Sogni' },
-];
+/** All image backends, derived from the shared labels so new backends appear here too. */
+const IMAGE_BACKENDS: Array<{ id: ImageBackendType; label: string }> = (
+  Object.keys(IMAGE_BACKEND_LABELS) as ImageBackendType[]
+).map((id) => ({ id, label: IMAGE_BACKEND_LABELS[id] }));
 
 const inputCls =
   'mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-3 py-1.5 font-mono text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none';

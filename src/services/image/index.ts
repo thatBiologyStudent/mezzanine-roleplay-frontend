@@ -1,7 +1,10 @@
-import type { ArtStyle, ImageProfileConfig, StoryCard } from '../../types';
+import type { ArtStyle, ImageBackendType, ImageProfileConfig, PortedImageBackend, PortedImageConfig, StoryCard } from '../../types';
 import { completeText } from '../llm/client';
+import { defaultPortedConfig, IMAGE_BACKEND_LABELS, isPortedImageBackend } from '../llm/presets';
 import { base64ToBlob } from '../platform/files';
 import { platformFetch, readHttpErrorDetail } from '../platform/http';
+import { createPortedBackend } from './backends';
+import type { BackendConn } from './backends/conn';
 
 function trimTrailingSlash(url: string): string {
   return url.trim().replace(/\/+$/, '');
@@ -129,6 +132,9 @@ export async function fetchImageModelsForProfile(
     case 'sogni':
       return fetchSogniImageModels(profile.sogni.base_url);
     default:
+      if (isPortedImageBackend(backend)) {
+        return createPortedBackend(backend, portedConn(profile, backend)).listModels();
+      }
       return [];
   }
 }
@@ -147,8 +153,57 @@ export async function generateImageWithProfile(
     case 'sogni':
       return generateViaSogni(profile, req);
     default:
+      if (isPortedImageBackend(profile.backend)) {
+        return generateViaPorted(profile, req, profile.backend);
+      }
       throw new Error(`Unsupported image backend: ${String(profile.backend)}`);
   }
+}
+
+/** A ported backend's config: provider defaults under the stored values. */
+function portedConfig(profile: ImageProfileConfig, backend: PortedImageBackend): PortedImageConfig {
+  return { ...defaultPortedConfig(backend), ...profile.ported?.[backend] };
+}
+
+/** The connection a ported backend reads, built from the profile (connection URL/key already overlaid). */
+function portedConn(profile: ImageProfileConfig, backend: PortedImageBackend): BackendConn {
+  const cfg = portedConfig(profile, backend);
+  if (!cfg.base_url.trim() && !cfg.account_id?.trim()) {
+    throw new Error(`Set up ${IMAGE_BACKEND_LABELS[backend]} in Image settings first.`);
+  }
+  return {
+    name: IMAGE_BACKEND_LABELS[backend],
+    baseUrl: cfg.base_url,
+    apiKey: cfg.api_key,
+    model: cfg.model.trim() || undefined,
+    accountId: cfg.account_id?.trim() || undefined,
+  };
+}
+
+/** Text-to-image through one of the ported Alembic backends. */
+async function generateViaPorted(
+  profile: ImageProfileConfig,
+  req: GenerateImageRequest,
+  backend: PortedImageBackend
+): Promise<GenerateImageResult> {
+  const cfg = portedConfig(profile, backend);
+  // Same negative handling as the A1111 backend; backends without negative support ignore it.
+  const negative = req.negativePromptOverride ?? cfg.negative_prompt;
+  const images = await createPortedBackend(backend, portedConn(profile, backend)).txt2img(
+    {
+      prompt: req.prompt,
+      negative: negative.trim() || undefined,
+      width: cfg.width || 1024,
+      height: cfg.height || 1024,
+      steps: cfg.steps,
+      model: cfg.model.trim() || undefined,
+      count: 1,
+    },
+    { signal: req.signal }
+  );
+  const first = images[0];
+  if (!first) throw new Error(`${IMAGE_BACKEND_LABELS[backend]} returned no image.`);
+  return { blob: first.blob, prompt: req.prompt, negativePrompt: negative };
 }
 
 async function generateViaOpenAI(
@@ -651,6 +706,11 @@ export function applyArtStyleToPrompt(prompt: string, artStyle: ArtStyle | undef
   return tagBased ? `${prompt.trim()}, ${style}` : `${prompt.trim()} Rendered in this art style: ${style}.`;
 }
 
+/** Backends whose models want comma-separated tags rather than natural language (SD-family). */
+export function isTagBasedImageBackend(backend: ImageBackendType): boolean {
+  return backend === 'a1111' || backend === 'comfyui' || backend === 'sdnext' || backend === 'civitai';
+}
+
 /**
  * Turn a character's or NPC's sheet into a real portrait prompt: one subject, face visible,
  * appearance spelled out (image models don't know names), background and style from the world.
@@ -666,7 +726,7 @@ export async function buildPortraitPrompt(params: {
 }): Promise<{ prompt: string; fallbackReason?: string }> {
   const { promptModel, imageProfile, subject } = params;
   const setting = params.setting ?? null;
-  const tagBased = imageProfile.backend === 'a1111' || imageProfile.backend === 'comfyui';
+  const tagBased = isTagBasedImageBackend(imageProfile.backend);
   const fallback = () => applyArtStyleToPrompt(fallbackPortraitPrompt(subject, setting, tagBased), params.artStyle, tagBased);
 
   if (!subject.visualTags.trim() && !subject.description.trim()) {
@@ -761,7 +821,7 @@ export async function extractSceneImagePrompt(params: {
   const { utilityProvider, imageProfile, card, recentMessagesText } = params;
   const moment = params.moment?.trim() || '';
 
-  const isTagBased = imageProfile.backend === 'a1111' || imageProfile.backend === 'comfyui';
+  const isTagBased = isTagBasedImageBackend(imageProfile.backend);
   const formatHint = isTagBased
     ? 'Write comma-separated Stable Diffusion / booru tags: subject count (e.g. 1girl, 1boy, 2girls), each character\'s appearance tags, expression, pose, clothing, setting, lighting, framing, art style. 35-70 tags.'
     : 'Write flowing natural-language art direction in one paragraph of 70-130 words: who is in frame and what each looks like, what they are doing, the setting, lighting, mood, and camera framing.';

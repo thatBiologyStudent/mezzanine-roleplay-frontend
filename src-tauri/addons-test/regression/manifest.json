@@ -1,0 +1,17 @@
+{
+  "id": "dev.mezzanine.regression",
+  "name": "Addon regression tests",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "author": "Mezzanine",
+  "description": "Runs the permanent addon security and bridge checks and reports them to the dev host via dev.report.",
+  "icon": "icon.png",
+  "entry": "index.html",
+  "permissions": ["cards.read"],
+  "network": ["api.github.com"],
+  "contributes": {
+    "page": { "title": "Regression" },
+    "newCard": [],
+    "cardActions": []
+  }
+}

@@ -1,6 +1,11 @@
 import { useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
-import { hostLabel, IMAGE_BACKEND_LABELS, imageBackendUsesKey } from '../../services/llm/presets';
+import {
+  hostLabel,
+  IMAGE_BACKEND_LABELS,
+  imageBackendUsesKey,
+  PORTED_IMAGE_BACKENDS,
+} from '../../services/llm/presets';
 import { DEFAULT_MAX_PARALLEL } from '../../services/platform/http';
 import type { AppSettings, ImageBackendType, ImageConnection } from '../../types';
 import { useToast } from '../ui/ToastProvider';
@@ -18,7 +23,31 @@ const DEFAULT_URLS: Record<ImageBackendType, string> = {
   a1111: 'http://127.0.0.1:7860',
   comfyui: 'http://127.0.0.1:8188',
   sogni: 'https://api.sogni.ai/v1',
+  // Ported backends (service layer only so far; the picker UI comes in a later run).
+  cloudflare: 'https://api.cloudflare.com/client/v4/accounts',
+  nvidia: 'https://ai.api.nvidia.com/v1',
+  civitai: 'https://orchestration.civitai.com',
+  gemini: 'https://generativelanguage.googleapis.com',
+  chat_image: 'https://openrouter.ai/api/v1',
+  sdnext: 'http://127.0.0.1:7860',
 };
+
+const CORE_BACKENDS: ImageBackendType[] = ['openai', 'a1111', 'comfyui', 'sogni'];
+
+/** The backend options, grouped: the original four, then the ported ones. */
+function BackendOptions() {
+  const option = (b: ImageBackendType) => (
+    <option key={b} value={b}>
+      {IMAGE_BACKEND_LABELS[b]}
+    </option>
+  );
+  return (
+    <>
+      <optgroup label="Image backends">{CORE_BACKENDS.map(option)}</optgroup>
+      <optgroup label="More providers">{PORTED_IMAGE_BACKENDS.map(option)}</optgroup>
+    </>
+  );
+}
 
 /** What uses an image connection, by name. */
 function usersOf(draft: AppSettings, id: string): string[] {
@@ -108,11 +137,7 @@ export function ImageConnectionsPanel({ draft, setDraft }: ImageConnectionsPanel
                     }}
                     className={inputCls}
                   >
-                    {(Object.keys(IMAGE_BACKEND_LABELS) as ImageBackendType[]).map((b) => (
-                      <option key={b} value={b}>
-                        {IMAGE_BACKEND_LABELS[b]}
-                      </option>
-                    ))}
+                    <BackendOptions />
                   </select>
                 </label>
                 <button
@@ -129,6 +154,7 @@ export function ImageConnectionsPanel({ draft, setDraft }: ImageConnectionsPanel
                     type="url"
                     value={c.base_url}
                     onChange={(e) => patch(c.id, { base_url: e.target.value })}
+                    placeholder={DEFAULT_URLS[c.backend]}
                     className={`${inputCls} font-mono`}
                   />
                 </label>
@@ -181,11 +207,7 @@ export function ImageConnectionsPanel({ draft, setDraft }: ImageConnectionsPanel
           aria-label="Backend for the new image connection"
           className="rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-2.5 py-1.5 text-xs text-[#ECEAE4]"
         >
-          {(Object.keys(IMAGE_BACKEND_LABELS) as ImageBackendType[]).map((b) => (
-            <option key={b} value={b}>
-              {IMAGE_BACKEND_LABELS[b]}
-            </option>
-          ))}
+          <BackendOptions />
         </select>
         <button
           type="button"

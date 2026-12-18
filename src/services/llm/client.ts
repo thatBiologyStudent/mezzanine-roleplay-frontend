@@ -40,9 +40,17 @@ export async function fetchModelCatalog(baseUrl: string, apiKey: string): Promis
     throw new Error('Base URL is required before fetching models.');
   }
   const url = `${cleanBase}/models`;
+  const headers = buildHeaders(apiKey, cleanBase);
+  const host = hostOf(cleanBase);
+  if (host === 'api.anthropic.com' && apiKey.trim()) {
+    // Anthropic's OpenAI-compatible endpoint takes Bearer for chat, but /models wants
+    // these headers too (the preset is not passed here, so detect by host).
+    headers['x-api-key'] = apiKey.trim();
+    headers['anthropic-version'] = '2023-06-01';
+  }
   const res = await platformFetch(url, {
     method: 'GET',
-    headers: buildHeaders(apiKey, cleanBase),
+    headers,
     timeoutMs: 20000,
   });
 
@@ -67,7 +75,12 @@ export async function fetchModelCatalog(baseUrl: string, apiKey: string): Promis
 
   const byId = new Map<string, ModelCatalogEntry>();
   for (const item of list) {
-    const id = item.id || item.name || '';
+    let id = item.id || item.name || '';
+    // Gemini's OpenAI-compatible /models returns ids prefixed with "models/"; the chat
+    // endpoint wants the bare model name.
+    if (host === 'generativelanguage.googleapis.com' && id.startsWith('models/')) {
+      id = id.slice('models/'.length);
+    }
     if (!id || byId.has(id)) continue;
     byId.set(id, {
       id,

@@ -15,6 +15,7 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-minimize",
     "opener:default",
+    "dialog:default",
     {
       "identifier": "http:default",
       "allow": [

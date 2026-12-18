@@ -1,6 +1,11 @@
 import { useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
-import { getPresetMeta, hostLabel, TEXT_PROVIDER_PRESETS } from '../../services/llm/presets';
+import {
+  getPresetMeta,
+  hostLabel,
+  TEXT_PRESET_GROUP_ORDER,
+  TEXT_PROVIDER_PRESETS,
+} from '../../services/llm/presets';
 import { DEFAULT_MAX_PARALLEL } from '../../services/platform/http';
 import type { AppSettings, TextConnection, TextProviderPresetId } from '../../types';
 import { useToast } from '../ui/ToastProvider';
@@ -12,6 +17,27 @@ interface ConnectionsPanelProps {
 
 const inputCls =
   'mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-3 py-1.5 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none';
+
+/** The preset options, grouped under <optgroup> headings. */
+function PresetOptions() {
+  return (
+    <>
+      {TEXT_PRESET_GROUP_ORDER.map((group) => {
+        const presets = TEXT_PROVIDER_PRESETS.filter((p) => (p.group ?? 'Other') === group);
+        if (presets.length === 0) return null;
+        return (
+          <optgroup key={group} label={group}>
+            {presets.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.label}
+              </option>
+            ))}
+          </optgroup>
+        );
+      })}
+    </>
+  );
+}
 
 /** What uses a connection, by name (the hidden legacy chat provider does not count). */
 function usersOf(draft: AppSettings, id: string): string[] {
@@ -112,11 +138,7 @@ Switch them to another connection (Model Library, Spicy Text Profile) or delete 
                   }}
                   className={inputCls}
                 >
-                  {TEXT_PROVIDER_PRESETS.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
+                  <PresetOptions />
                 </select>
               </label>
               <button
@@ -142,7 +164,7 @@ Switch them to another connection (Model Library, Spicy Text Profile) or delete 
                   type="password"
                   value={c.api_key}
                   onChange={(e) => patch(c.id, { api_key: e.target.value })}
-                  placeholder={c.preset === 'custom' ? 'Optional for local servers' : 'Paste API key…'}
+                  placeholder={getPresetMeta(c.preset).requiresKey ? 'Paste API key…' : 'Optional for local servers'}
                   className={`${inputCls} font-mono`}
                 />
               </label>
@@ -184,11 +206,7 @@ Switch them to another connection (Model Library, Spicy Text Profile) or delete 
           aria-label="Provider for the new connection"
           className="rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-2.5 py-1.5 text-xs text-[#ECEAE4]"
         >
-          {TEXT_PROVIDER_PRESETS.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.label}
-            </option>
-          ))}
+          <PresetOptions />
         </select>
         <button
           type="button"
@@ -198,6 +216,26 @@ Switch them to another connection (Model Library, Spicy Text Profile) or delete 
           <Plus className="h-3.5 w-3.5 text-[#D99B3E]" /> Add connection
         </button>
       </div>
+      {(() => {
+        const meta = getPresetMeta(newPreset);
+        if (!meta.note && !meta.keyUrl) return null;
+        return (
+          <p className="-mt-1 text-[11px] leading-relaxed text-[#706D64]">
+            {meta.note}
+            {meta.note && meta.keyUrl ? ' ' : ''}
+            {meta.keyUrl && (
+              <a
+                href={meta.keyUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#D99B3E] hover:underline"
+              >
+                Get a key
+              </a>
+            )}
+          </p>
+        );
+      })()}
     </section>
   );
 }

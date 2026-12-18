@@ -1,0 +1,11 @@
+body {
+  background: #101014;
+  color: #eceae4;
+  font-family: sans-serif;
+  margin: 1em;
+}
+
+pre {
+  font-size: 12px;
+  white-space: pre-wrap;
+}
