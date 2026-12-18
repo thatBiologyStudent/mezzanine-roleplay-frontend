@@ -743,4 +743,6 @@ export interface ToastItem {
   type: 'info' | 'success' | 'warning' | 'error';
   title: string;
   description?: string;
+  /** Optional action button (e.g. Undo for changes an addon made). Stays until dismissed. */
+  action?: { label: string; onClick: () => void };
 }

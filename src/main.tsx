@@ -26,6 +26,9 @@ if (import.meta.env.VITE_ADDONS_DEV !== '1') {
 } else {
   // Addon dev host (debug only). Vite replaces the env value at build time, so this
   // branch is dead code in normal builds. App/db still load here — that is fine.
+  // installTauriFetch too: the dev host exercises net.fetch, which needs the native
+  // fetch (no CORS, maxRedirections honored) to behave like it does in the real app.
+  installTauriFetch();
   void import('./addons-dev/AddonsDevHost.tsx').then((m) =>
     m.mountAddonsDevHost(document.getElementById('root')!),
   );

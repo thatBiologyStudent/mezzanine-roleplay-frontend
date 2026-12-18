@@ -49,6 +49,27 @@ export async function rollbackAddon(id: string): Promise<AddonInfo> {
   return invoke<AddonInfo>('addons_rollback', { id });
 }
 
+/** Per-addon key-value storage (Rust: src-tauri/src/addons/storage.rs). */
+export async function addonStorageGet(id: string, key: string): Promise<unknown | null> {
+  requireTauri();
+  return invoke<unknown | null>('addons_storage_get', { id, key });
+}
+
+export async function addonStorageSet(id: string, key: string, value: unknown): Promise<void> {
+  requireTauri();
+  return invoke('addons_storage_set', { id, key, value });
+}
+
+export async function addonStorageRemove(id: string, key: string): Promise<void> {
+  requireTauri();
+  return invoke('addons_storage_remove', { id, key });
+}
+
+export async function addonStorageKeys(id: string): Promise<string[]> {
+  requireTauri();
+  return invoke<string[]>('addons_storage_keys', { id });
+}
+
 let cachedBase: string | null = null;
 
 /**

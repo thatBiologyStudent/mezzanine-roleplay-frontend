@@ -14,6 +14,7 @@ pub mod install;
 pub mod manifest;
 pub mod protocol;
 pub mod registry;
+pub mod storage;
 
 use std::fs;
 use std::path::{Path, PathBuf};

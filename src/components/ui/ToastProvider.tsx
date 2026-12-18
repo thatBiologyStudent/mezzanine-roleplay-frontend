@@ -31,6 +31,8 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   const notify = useCallback((toast: Omit<ToastItem, 'id'>) => {
     const id = crypto.randomUUID();
     setToasts((prev) => [...prev.slice(-4), { ...toast, id }]);
+    // Toasts with an action (e.g. Undo) stay until dismissed or the action is clicked.
+    if (toast.action) return;
     const duration = toast.type === 'error' ? 7000 : 4200;
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -97,6 +99,18 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                   <p className="mt-0.5 text-xs leading-relaxed text-[#9C988D] break-words">
                     {t.description}
                   </p>
+                )}
+                {t.action && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      t.action!.onClick();
+                      dismiss(t.id);
+                    }}
+                    className="mt-1.5 rounded-md border border-[#2E2E38] bg-[#1C1C22] px-2 py-1 text-xs font-medium text-[#E5AB52] transition-colors hover:bg-[#25252E]"
+                  >
+                    {t.action.label}
+                  </button>
                 )}
               </div>
               <button

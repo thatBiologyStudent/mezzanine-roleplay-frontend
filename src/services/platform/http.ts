@@ -75,6 +75,12 @@ export interface PlatformFetchOptions extends RequestInit {
    * through the dev/preview server's same-origin relay. Ignored on Tauri / custom fetch.
    */
   viaRelay?: boolean;
+  /**
+   * Tauri http plugin only: maximum redirects to follow; 0 returns a 3xx response as-is
+   * instead of following it. Passed through to the plugin's fetch. Plain window.fetch
+   * ignores it (browser dev) — callers that need it (addon net.fetch) run in the app.
+   */
+  maxRedirections?: number;
 }
 
 export class PlatformHttpError extends Error {

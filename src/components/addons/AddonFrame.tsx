@@ -3,18 +3,24 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { addonUrl } from '../../services/addons/api';
 import { createBridge, type AddonHandler, type Bridge } from '../../services/addons/bridge';
+import { createApiHandlers } from '../../services/addons/handlers';
+import { createHostDeps } from '../../services/addons/hostDeps';
 import type { AddonInfo } from '../../services/addons/types';
 import { useToast } from '../ui/ToastProvider';
 
 export interface AddonFrameProps {
   addon: AddonInfo;
   context?: unknown;
-  /** Caller handlers override the built-ins (ui.toast, context.get, ui.theme, addon.done). */
+  /** Caller handlers override the built-ins and the API handlers. */
   handlers?: Partial<Record<string, AddonHandler>>;
   onDone?: (result: unknown) => void;
   className?: string;
   /** Dev hosts only: extra methods the bridge accepts (see createBridge). */
   extraMethods?: Record<string, string | null>;
+  /** ui.setTitle from the addon lands here. */
+  onTitle?: (title: string) => void;
+  /** The chat the user currently has open (for chat.current and model resolution). */
+  getOpenChat?: () => { chatId: string } | null;
 }
 
 /** Mezzanine's CSS custom properties (src/index.css @theme) as a flat name → value map. */
@@ -38,18 +44,30 @@ export function AddonFrame({
   onDone,
   className,
   extraMethods,
+  onTitle,
+  getOpenChat,
 }: AddonFrameProps) {
   const { notify } = useToast();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   // Always-current props for the bridge created once per addon.
-  const latest = useRef({ context, handlers, onDone, notify });
-  latest.current = { context, handlers, onDone, notify };
+  const latest = useRef({ context, handlers, onDone, notify, onTitle, getOpenChat });
+  latest.current = { context, handlers, onDone, notify, onTitle, getOpenChat };
 
   const src = useMemo(() => addonUrl(addon.id), [addon.id]);
 
   useEffect(() => {
     if (!addon.enabled || !addon.manifest) return;
     const theme = { mode: 'dark' as const, tokens: readThemeTokens() };
+
+    // The real API handlers, built once per addon identity; their deps read settings
+    // fresh per call and reach the current props through `latest`.
+    const deps = createHostDeps({
+      notify: (toast) => latest.current.notify(toast),
+      getOpenChat: () => latest.current.getOpenChat?.() ?? null,
+      setTitle: (_addonId, title) => latest.current.onTitle?.(title),
+      addonName: addon.manifest?.name ?? addon.id,
+    });
+    const apiHandlers = createApiHandlers(deps);
 
     const builtIns: Partial<Record<string, AddonHandler>> = {
       'ui.toast': (params) => {
@@ -69,8 +87,8 @@ export function AddonFrame({
 
     const bridge: Bridge = createBridge({
       getFrameWindow: () => iframeRef.current?.contentWindow ?? null,
-      addon: { id: addon.id, permissions: addon.grantedPermissions },
-      handlers: { ...builtIns, ...(latest.current.handlers ?? {}) },
+      addon: { id: addon.id, permissions: addon.grantedPermissions, network: addon.grantedNetwork },
+      handlers: { ...apiHandlers, ...builtIns, ...(latest.current.handlers ?? {}) },
       context: latest.current.context,
       theme,
       extraMethods,

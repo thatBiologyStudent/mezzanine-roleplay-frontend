@@ -19,6 +19,13 @@ import {
   importFullBackup,
   type ChooseImportType,
 } from './services/backup';
+import {
+  createChatSessionForCard,
+  deleteCardWithChats,
+  mergeCardEdits,
+  pickPersonaForCard,
+  refreshGreetingsInUntouchedChats,
+} from './services/cards/cardSessions';
 import { classifyImportFile, hasFiles } from './services/platform/fileDrop';
 import { buildPortraitPrompt, extractSceneImagePrompt, generateImageWithProfile } from './services/image';
 import {
@@ -60,7 +67,6 @@ import {
   joinContinuation,
   impersonateInstruction,
   cleanImpersonation,
-  buildGreetingMessages,
   renameInGreetings,
   openingScenePresence,
   getSiblingsForMessage,
@@ -438,56 +444,13 @@ function StudioShell() {
   // Create a fresh chat session for a card
   const createNewChatForCard = useCallback(
     async (card: StoryCard): Promise<ChatSession> => {
-      const now = Date.now();
-      const chatId = `chat-${crypto.randomUUID().slice(0, 10)}`;
-      // Each card remembers the persona you last played it with.
-      const preferred = card.preferred_persona_id && personas.some((p) => p.id === card.preferred_persona_id);
-      const personaId = preferred
-        ? card.preferred_persona_id!
-        : settings.default_persona_id || personas[0]?.id || 'persona-chronicler';
-      const personaName = personas.find((p) => p.id === personaId)?.name || 'Traveler';
-
-      const activeChildren: Record<string, string> = {};
-      let activeLeafId: string | null = null;
-
-      // The greeting and any alternate greetings become sibling openings you can swipe between.
-      const greetingMessages = buildGreetingMessages(card, chatId, personaName, now);
-      if (greetingMessages.length > 0) {
-        await db.messages.bulkPut(greetingMessages);
-        activeChildren[ROOT_PARENT_KEY] = greetingMessages[0].id;
-        activeLeafId = greetingMessages[0].id;
-      }
-
-      const session: ChatSession = {
-        id: chatId,
-        card_id: card.id,
-        title: `Session ${new Date(now).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`,
-        persona_id: personaId,
-        active_leaf_id: activeLeafId,
-        active_children: activeChildren,
-        authors_note: '',
-        authors_note_depth: 2,
-        scan_depth: 6,
-        memory_interval: settings.advanced.default_memory_interval,
-        summary_interval: settings.advanced.default_summary_interval,
-        last_memory_msg_count: activeLeafId ? 1 : 0,
-        last_summary_msg_count: 0,
-        rolling_summary: '',
-        auto_visualize_every: 0,
-        spicy_override: 'inherit',
-        // The story clock starts where the card says, else at the default start.
-        current_story_time: card.story_start ?? DEFAULT_STORY_TIME,
-        chat_npcs: [],
-        chat_locations: [],
-        // Worlds start with only the people the greeting brings on stage.
-        npc_scene_overrides:
-          card.type === 'world' && card.npcs.length > 0
-            ? openingScenePresence(card.npcs, card.first_message)
-            : {},
-        created_at: now,
-        updated_at: now,
-      };
-      await db.chats.put(session);
+      const { personaId, personaName } = pickPersonaForCard(card, settings, personas);
+      const session = await createChatSessionForCard(card, {
+        personaId,
+        personaName,
+        memoryInterval: settings.advanced.default_memory_interval,
+        summaryInterval: settings.advanced.default_summary_interval,
+      });
       setActiveCardId(card.id);
       setActiveChatId(session.id);
       return session;
@@ -698,19 +661,7 @@ function StudioShell() {
   const handleSaveCard = async (edited: StoryCard, isNew: boolean) => {
     const previous = isNew ? undefined : await db.cards.get(edited.id);
     // Persona progress and location backdrops change outside the editor; keep the stored ones.
-    const card: StoryCard = previous
-      ? {
-          ...edited,
-          preferred_persona_id: previous.preferred_persona_id ?? edited.preferred_persona_id,
-          persona_progress: previous.persona_progress ?? edited.persona_progress,
-          locations: (edited.locations ?? []).map((l) => {
-            const stored = previous.locations?.find((pl) => pl.id === l.id);
-            return stored?.background_blob_id && !l.background_blob_id
-              ? { ...l, background_blob_id: stored.background_blob_id }
-              : l;
-          }),
-        }
-      : edited;
+    const card: StoryCard = mergeCardEdits(previous, edited);
     await db.cards.put(card);
     if (isNew) {
       await createNewChatForCard(card);
@@ -718,32 +669,13 @@ function StudioShell() {
       return;
     }
     // Chats hold a copy of the greetings. Refresh them in chats that are still just the greetings.
-    let refreshed = 0;
-    const greetingsChanged =
-      previous &&
-      (previous.first_message !== card.first_message ||
-        JSON.stringify(previous.alternate_greetings ?? []) !== JSON.stringify(card.alternate_greetings ?? []));
-    if (greetingsChanged && card.first_message.trim()) {
-      const chats = await db.chats.where('card_id').equals(card.id).toArray();
-      for (const chat of chats) {
-        const msgs = await db.messages.where('chat_id').equals(chat.id).toArray();
-        if (msgs.length === 0 || msgs.some((m) => m.role !== 'assistant' || m.parent_id !== null)) continue;
-        const personaName = personas.find((p) => p.id === chat.persona_id)?.name || 'Traveler';
-        const fresh = buildGreetingMessages(card, chat.id, personaName, Date.now());
-        await db.transaction('rw', [db.messages, db.chats], async () => {
-          await db.messages.bulkDelete(msgs.map((m) => m.id));
-          await db.messages.bulkPut(fresh);
-          await db.chats.update(chat.id, {
-            active_children: { [ROOT_PARENT_KEY]: fresh[0].id },
-            active_leaf_id: fresh[0].id,
-            ...(card.type === 'world' && card.npcs.length > 0
-              ? { npc_scene_overrides: openingScenePresence(card.npcs, card.first_message) }
-              : {}),
-          });
-        });
-        refreshed += 1;
-      }
-    }
+    const { greetingsChanged, refreshed } = previous
+      ? await refreshGreetingsInUntouchedChats(
+          card,
+          previous,
+          (chat) => personas.find((p) => p.id === chat.persona_id)?.name || 'Traveler'
+        )
+      : { greetingsChanged: false, refreshed: 0 };
     notify({
       type: 'success',
       title: `Saved changes to "${card.name}"`,
@@ -757,15 +689,7 @@ function StudioShell() {
   };
 
   const handleDeleteCard = async (card: StoryCard) => {
-    const relatedChats = await db.chats.where('card_id').equals(card.id).toArray();
-    await db.transaction('rw', [db.cards, db.chats, db.messages, db.memories], async () => {
-      for (const ch of relatedChats) {
-        await db.messages.where('chat_id').equals(ch.id).delete();
-        await db.memories.where('chat_id').equals(ch.id).delete();
-      }
-      await db.chats.where('card_id').equals(card.id).delete();
-      await db.cards.delete(card.id);
-    });
+    await deleteCardWithChats(card.id);
     notify({ type: 'info', title: `Deleted card "${card.name}"` });
   };
 

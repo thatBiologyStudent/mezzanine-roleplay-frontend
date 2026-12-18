@@ -14,9 +14,22 @@ import {
 /** Params over this many bytes (JSON length estimate) are refused. */
 export const MAX_PARAMS_BYTES = 10 * 1024 * 1024;
 
+/** A handler throws this to answer with a specific error code (default: 'failed'). */
+export class BridgeError extends Error {
+  constructor(
+    public code: ErrorCode,
+    message: string
+  ) {
+    super(message);
+    this.name = 'BridgeError';
+  }
+}
+
 export interface BridgeAddon {
   id: string;
   permissions: string[];
+  /** The sites the user granted (checked by net.fetch). */
+  network: string[];
 }
 
 export interface HandlerContext {
@@ -24,6 +37,10 @@ export interface HandlerContext {
   context: unknown;
   theme: { mode: 'dark'; tokens: Record<string, string> };
   emit: (name: string, data: unknown) => void;
+  /** The id of the call being handled (for events like llm.delta). */
+  callId: string;
+  /** Aborted when the call is cancelled (call.cancel) or the bridge is disposed. */
+  signal: AbortSignal;
 }
 
 export type AddonHandler = (
@@ -58,6 +75,12 @@ export interface Bridge {
   emit: (name: string, data: unknown) => void;
 }
 
+interface InFlight {
+  controller: AbortController;
+  /** True once a result (or the cancelled error) has been posted for this call. */
+  answered: boolean;
+}
+
 export function createBridge(opts: BridgeOpts): Bridge {
   const win: MessageWin = opts.win ?? (window as unknown as MessageWin);
   const theme = opts.theme ?? { mode: 'dark' as const, tokens: {} };
@@ -65,8 +88,11 @@ export function createBridge(opts: BridgeOpts): Bridge {
     ...METHOD_PERMISSIONS,
     ...(opts.extraMethods ?? {}),
   };
+  const inFlight = new Map<string, InFlight>();
+  let disposed = false;
 
   const post = (msg: HostToAddonMessage): void => {
+    if (disposed) return;
     const frame = opts.getFrameWindow();
     if (frame) frame.postMessage(msg, '*');
   };
@@ -77,13 +103,6 @@ export function createBridge(opts: BridgeOpts): Bridge {
 
   const sendError = (id: string, code: ErrorCode, message: string): void => {
     post({ mz: MZ_VERSION, kind: 'result', id, ok: false, error: { code, message } });
-  };
-
-  const ctx: HandlerContext = {
-    addon: opts.addon,
-    context: opts.context ?? null,
-    theme,
-    emit,
   };
 
   const onMessage = async (event: MessageEvent): Promise<void> => {
@@ -118,6 +137,26 @@ export function createBridge(opts: BridgeOpts): Bridge {
       sendError(id, 'permission_denied', `The user did not grant "${needed}".`);
       return;
     }
+
+    // call.cancel is answered by the bridge itself: abort the target call and
+    // answer it with 'cancelled' immediately; its handler may still settle later,
+    // but its result is never posted (answered already).
+    if (method === 'call.cancel') {
+      const target = (params as { id?: unknown } | null | undefined)?.id;
+      if (typeof target !== 'string' || target.length === 0) {
+        sendError(id, 'bad_request', 'call.cancel needs an "id" string.');
+        return;
+      }
+      const entry = inFlight.get(target);
+      if (entry && !entry.answered) {
+        entry.answered = true;
+        entry.controller.abort();
+        sendError(target, 'cancelled', 'The call was cancelled.');
+      }
+      post({ mz: MZ_VERSION, kind: 'result', id, ok: true, value: null });
+      return;
+    }
+
     const handler = opts.handlers?.[method];
     if (!handler) {
       sendError(id, 'failed', 'Not available yet.');
@@ -134,19 +173,54 @@ export function createBridge(opts: BridgeOpts): Bridge {
       sendError(id, 'too_large', 'Params are too large (max 10 MB).');
       return;
     }
+
+    const controller = new AbortController();
+    const entry: InFlight = { controller, answered: false };
+    inFlight.set(id, entry);
+    const ctx: HandlerContext = {
+      addon: opts.addon,
+      context: opts.context ?? null,
+      theme,
+      emit,
+      callId: id,
+      signal: controller.signal,
+    };
+
+    let outcome: { ok: true; value: unknown } | { ok: false; code: ErrorCode; message: string };
     try {
       const value = await handler(params, ctx);
-      post({ mz: MZ_VERSION, kind: 'result', id, ok: true, value: value ?? null });
+      outcome = { ok: true, value: value ?? null };
     } catch (err) {
-      // Strip stacks: only the message crosses the bridge.
-      const message = err instanceof Error ? err.message : String(err);
-      sendError(id, 'failed', message);
+      if (err instanceof BridgeError) {
+        outcome = { ok: false, code: err.code, message: err.message };
+      } else {
+        // Strip stacks: only the message crosses the bridge.
+        outcome = { ok: false, code: 'failed', message: err instanceof Error ? err.message : String(err) };
+      }
+    }
+
+    inFlight.delete(id);
+    if (entry.answered || disposed) return; // cancelled via call.cancel, or the bridge is gone
+    entry.answered = true;
+    if (controller.signal.aborted) {
+      sendError(id, 'cancelled', 'The call was cancelled.');
+      return;
+    }
+    if (outcome.ok) {
+      post({ mz: MZ_VERSION, kind: 'result', id, ok: true, value: outcome.value });
+    } else {
+      sendError(id, outcome.code, outcome.message);
     }
   };
 
   win.addEventListener('message', onMessage);
   return {
-    dispose: () => win.removeEventListener('message', onMessage),
+    dispose: () => {
+      disposed = true;
+      for (const entry of inFlight.values()) entry.controller.abort();
+      inFlight.clear();
+      win.removeEventListener('message', onMessage);
+    },
     emit,
   };
 }

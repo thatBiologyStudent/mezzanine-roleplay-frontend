@@ -55,6 +55,7 @@ function AddonsDevHost() {
   const [busy, setBusy] = useState(false);
   const [openedId, setOpenedId] = useState<string | null>(null);
   const [results, setResults] = useState<TestResult[]>([]);
+  const [addonTitle, setAddonTitle] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -176,7 +177,13 @@ function AddonsDevHost() {
                   {addon.previousVersion ? ` · previous ${addon.previousVersion}` : ''}
                 </div>
                 <div className="mt-2 flex flex-wrap gap-1.5">
-                  <button className={btn} onClick={() => setOpenedId(addon.id)}>
+                  <button
+                    className={btn}
+                    onClick={() => {
+                      setAddonTitle(null);
+                      setOpenedId(addon.id);
+                    }}
+                  >
                     Open
                   </button>
                   <button className={btn} onClick={() => void toggle(addon)}>
@@ -225,19 +232,30 @@ function AddonsDevHost() {
           )}
         </aside>
 
-        <main className="min-w-0 flex-1 bg-[#0B0B0D]">
+        <main className="flex min-w-0 flex-1 flex-col bg-[#0B0B0D]">
           {opened ? (
-            <AddonFrame
-              addon={opened}
-              extraMethods={{ 'dev.report': null }}
-              handlers={{
-                'dev.report': (params) => {
-                  window.__ADDON_TEST_RESULTS__ = params;
-                  setResults(asResults(params));
-                  return { ok: true };
-                },
-              }}
-            />
+            <>
+              {addonTitle && (
+                <div className="shrink-0 border-b border-[#23232B] bg-[#101014] px-4 py-2 text-xs font-medium text-[#9C988D]">
+                  {addonTitle}
+                </div>
+              )}
+              <div className="min-h-0 flex-1">
+                <AddonFrame
+                  addon={opened}
+                  onTitle={setAddonTitle}
+                  getOpenChat={() => null}
+                  extraMethods={{ 'dev.report': null }}
+                  handlers={{
+                    'dev.report': (params) => {
+                      window.__ADDON_TEST_RESULTS__ = params;
+                      setResults(asResults(params));
+                      return { ok: true };
+                    },
+                  }}
+                />
+              </div>
+            </>
           ) : (
             <div className="flex h-full items-center justify-center text-sm text-[#706D64]">
               Open an addon to run it here.

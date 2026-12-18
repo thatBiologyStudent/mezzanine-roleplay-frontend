@@ -316,6 +316,11 @@ export async function completeTextWithReason(params: {
   timeoutMs?: number;
   /** Ask reasoning models to think less; dropped and retried if the provider rejects it. */
   reasoningEffort?: SamplingParams['reasoning_effort'];
+  /**
+   * The model rejects sampling controls (temperature, reasoning effort): send max_tokens
+   * only, like streamChatCompletion does with omitSampling.
+   */
+  omitSampling?: boolean;
 }): Promise<{ text: string; finishReason: string | null }> {
   const cleanBase = trimTrailingSlash(params.baseUrl);
   if (!cleanBase) throw new Error('Provider Base URL is not configured.');
@@ -331,9 +336,9 @@ export async function completeTextWithReason(params: {
         model: params.model.trim(),
         messages: params.messages,
         stream: false,
-        temperature: params.temperature ?? 0.5,
+        ...(params.omitSampling ? {} : { temperature: params.temperature ?? 0.5 }),
         max_tokens: params.maxTokens ?? 900,
-        ...reasoningBody(cleanBase, effort),
+        ...reasoningBody(cleanBase, params.omitSampling ? undefined : effort),
       }),
       signal: params.signal,
       timeoutMs: params.timeoutMs ?? 90000,

@@ -1,0 +1,97 @@
+/**
+ * The host capabilities the addon API v1 handlers need, as plain async functions.
+ * Tests supply fakes; part b supplies the real app implementations. Nothing here
+ * knows about Tauri, the DB or React.
+ */
+
+export type CardKind = 'character' | 'world';
+
+export interface CardSummary {
+  id: string;
+  name: string;
+  kind: CardKind;
+  tags: string[];
+  updatedAt: number;
+  hasPortrait: boolean;
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface CurrentChatMessage {
+  role: 'user' | 'assistant' | 'system';
+  name?: string;
+  content: string;
+}
+
+export interface CurrentChat {
+  chatId: string;
+  cardId: string;
+  cardName: string;
+  messages: CurrentChatMessage[];
+}
+
+export interface AddonHostDeps {
+  /** Text generation through the user's connection. The addon never sees URL, key or model. */
+  chat(args: {
+    messages: ChatMessage[];
+    maxTokens?: number;
+    temperature?: number;
+    task?: 'creation' | 'utility';
+    signal: AbortSignal;
+    onDelta?: (delta: string) => void;
+  }): Promise<{ text: string; finishReason?: string | null }>;
+
+  /** Image generation through the user's image connection. */
+  generateImage(args: {
+    prompt: string;
+    negativePrompt?: string;
+    width: number;
+    height: number;
+    signal: AbortSignal;
+  }): Promise<Blob>;
+
+  listCards(args: { kind?: CardKind }): Promise<CardSummary[]>;
+
+  /** The Character Card V3 object plus its portrait; null when the id is unknown. */
+  getCard(id: string): Promise<{ kind: CardKind; card: unknown; portrait?: Blob | null } | null>;
+
+  /** Import/create or update a card; shows the undo toast in the app (part b). */
+  saveCard(args: { card: unknown; id?: string; portrait?: Blob | null }): Promise<{ id: string; created: boolean }>;
+
+  setPortrait(id: string, image: Blob): Promise<void>;
+
+  listPersonas(): Promise<{ id: string; name: string; description: string }[]>;
+
+  /** The open chat, or null when no chat is open. No memories or persona progress. */
+  currentChat(): Promise<CurrentChat | null>;
+
+  /** Per-addon key-value storage (Rust commands in part b wire these). */
+  storageGet(addonId: string, key: string): Promise<unknown | null>;
+  storageSet(addonId: string, key: string, value: unknown): Promise<void>;
+  storageRemove(addonId: string, key: string): Promise<void>;
+  storageKeys(addonId: string): Promise<string[]>;
+
+  setTitle(addonId: string, title: string): Promise<void>;
+
+  /** Always through the user's dialog; null when cancelled. */
+  pickFile(args: { accept?: string[]; signal: AbortSignal }): Promise<{ name: string; blob: Blob } | null>;
+
+  /** Shows the save dialog; resolves false when cancelled. */
+  saveFile(args: { name: string; blob: Blob; signal: AbortSignal }): Promise<boolean>;
+
+  /**
+   * Host-side fetch to a declared site. Must apply a 60 s timeout and must not
+   * follow the addon's headers for cookie/host/origin/referer (the handler
+   * already drops those). Returns the raw response for the handler to size-check.
+   */
+  fetch(args: {
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    body?: string;
+    signal: AbortSignal;
+  }): Promise<{ status: number; headers: Record<string, string>; blob: Blob }>;
+}

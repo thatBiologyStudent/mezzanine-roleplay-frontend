@@ -39,7 +39,8 @@ export type ErrorCode =
   | 'permission_denied'
   | 'bad_request'
   | 'failed'
-  | 'too_large';
+  | 'too_large'
+  | 'cancelled';
 
 export interface ResultOkMessage {
   mz: typeof MZ_VERSION;
@@ -97,6 +98,10 @@ export const METHOD_PERMISSIONS: Record<string, string | null> = {
   'files.save': null,
   'context.get': null,
   'addon.done': null,
+  /** Host-side fetch to a declared site; the host checks the URL against the granted network. */
+  'net.fetch': null,
+  /** Abort an in-flight call by id; the cancelled call answers with error code 'cancelled'. */
+  'call.cancel': null,
 };
 
 function isRecord(data: unknown): data is Record<string, unknown> {

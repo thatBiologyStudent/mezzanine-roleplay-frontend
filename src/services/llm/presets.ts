@@ -597,6 +597,39 @@ export function withImageModel(
   }
 }
 
+/**
+ * Apply a requested width/height to the active backend's config where the backend has
+ * dimensions (a1111, sogni, ported: width/height; openai: size "WxH"). ComfyUI ignores it:
+ * its workflow fixes the dimensions. Used by the addon host's images.generate.
+ */
+export function withImageSize(
+  profile: ImageProfileConfig,
+  width: number,
+  height: number
+): ImageProfileConfig {
+  switch (profile.backend) {
+    case 'openai':
+      return { ...profile, openai: { ...profile.openai, size: `${width}x${height}` } };
+    case 'a1111':
+      return { ...profile, a1111: { ...profile.a1111, width, height } };
+    case 'sogni':
+      return { ...profile, sogni: { ...profile.sogni, width, height } };
+    case 'comfyui':
+      return profile;
+    default:
+      if (isPortedImageBackend(profile.backend)) {
+        const cfg = {
+          ...defaultPortedConfig(profile.backend),
+          ...profile.ported?.[profile.backend],
+          width,
+          height,
+        };
+        return { ...profile, ported: { ...profile.ported, [profile.backend]: cfg } };
+      }
+      return profile;
+  }
+}
+
 export function getImageProfileModel(profile: ImageProfileConfig): string {
   switch (profile.backend) {
     case 'openai':

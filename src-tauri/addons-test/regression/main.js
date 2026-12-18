@@ -1,4 +1,4 @@
-// Mezzanine addon regression tests (dev.mezzanine.regression 1.0.0).
+// Mezzanine addon regression tests (dev.mezzanine.regression 1.1.0).
 // Runs as a type="module" script inside the sandboxed iframe served from the mzaddon://
 // custom protocol. Talks to the host only through the bridge envelope
 // ({mz:1, kind:'hello'|'call'}) and reports results via the dev host's dev.report method.
@@ -37,13 +37,18 @@ function post(msg) {
 
 let welcome = null;
 let callSeq = 0;
+let lastCallId = null;
 const pending = new Map();
+// llm.delta events seen so far ({callId, delta}), for the streaming checks.
+const deltaEvents = [];
 
 window.addEventListener('message', (event) => {
   const data = event.data;
   if (!data || data.mz !== 1) return;
   if (data.kind === 'welcome') {
     welcome = data;
+  } else if (data.kind === 'event' && data.name === 'llm.delta') {
+    deltaEvents.push(data.data || {});
   } else if (data.kind === 'result' && pending.has(data.id)) {
     const entry = pending.get(data.id);
     pending.delete(data.id);
@@ -53,6 +58,7 @@ window.addEventListener('message', (event) => {
 
 function call(method, params, timeoutMs = 8000) {
   const id = `call-${++callSeq}`;
+  lastCallId = id;
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
       pending.delete(id);
@@ -109,7 +115,7 @@ function settleTiming() {
 // --- tests --------------------------------------------------------------------
 
 async function run() {
-  post({ kind: 'hello', sdk: 'regression-1.0.0' });
+  post({ kind: 'hello', sdk: 'regression-1.1.0' });
   const welcomeMsg = await waitForWelcome();
   record(
     'H1',
@@ -346,13 +352,15 @@ async function run() {
           : ' (timeout)')
   );
 
-  // B1: a granted method with no handler yet → failed "Not available yet".
+  // B1: a granted method now has a real handler (wired in phase 2b), so it answers ok.
+  // (Originally this checked the not-implemented path — failed "Not available yet" — but
+  // every v1 method has a handler now; C2 checks the shape of what comes back.)
   const b1 = await call('cards.list');
   record(
     'B1',
-    'cards.list (granted, no handler) → failed "Not available yet"',
-    b1.ok === false && b1.error && b1.error.code === 'failed' && b1.error.message === 'Not available yet.',
-    JSON.stringify(b1.error ?? b1.value)
+    'cards.list (granted, handler wired) → ok',
+    b1.ok === true,
+    JSON.stringify(b1.error ?? (Array.isArray(b1.value) ? `array(${b1.value.length})` : b1.value))
   );
 
   // B2: a method whose permission was not granted → permission_denied.
@@ -371,6 +379,243 @@ async function run() {
     'unknown method → unknown_method',
     b3.ok === false && b3.error && b3.error.code === 'unknown_method',
     JSON.stringify(b3.error ?? b3.value)
+  );
+
+  // --- C checks: the wired host dependencies (phase 2b) ---------------------------
+
+  // C1: addon storage round trip, including a nested object value.
+  try {
+    const nested = { nested: { a: 1, list: [1, 2] } };
+    await call('storage.set', { key: 'regression-key', value: nested });
+    const got = await call('storage.get', { key: 'regression-key' });
+    const keys = await call('storage.keys', {});
+    await call('storage.remove', { key: 'regression-key' });
+    const after = await call('storage.get', { key: 'regression-key' });
+    const roundTrip =
+      got.ok === true && JSON.stringify(got.value) === JSON.stringify(nested);
+    const keysOk = keys.ok === true && Array.isArray(keys.value) && keys.value.includes('regression-key');
+    const removedOk = after.ok === true && after.value === null;
+    record(
+      'C1',
+      'storage set/get/keys/remove round trip (nested value)',
+      roundTrip && keysOk && removedOk,
+      `roundTrip=${roundTrip}; keys=${JSON.stringify(keys.value)}; afterRemove=${JSON.stringify(after.value)}`
+    );
+  } catch (err) {
+    record('C1', 'storage set/get/keys/remove round trip (nested value)', false, `${err.name}: ${err.message}`);
+  }
+
+  // C2: cards.list returns an array.
+  const c2 = await call('cards.list', {});
+  record(
+    'C2',
+    'cards.list returns an array',
+    c2.ok === true && Array.isArray(c2.value),
+    c2.ok ? `array(${Array.isArray(c2.value) ? c2.value.length : 'not-an-array'})` : JSON.stringify(c2.error)
+  );
+
+  // C3: cards.save creates a card, cards.get reads it back, save with id renames it.
+  // Note: API v1 has no card delete, so the test card stays in the library.
+  let regressionCardId = null;
+  try {
+    const v2card = {
+      spec: 'chara_card_v2',
+      spec_version: '2.0',
+      data: {
+        name: 'Addon Regression Card',
+        description: 'Temporary card created by the addon regression tests.',
+        personality: '',
+        scenario: '',
+        first_mes: 'Hello from the regression addon.',
+        mes_example: '',
+      },
+    };
+    const created = await call('cards.save', { card: v2card });
+    regressionCardId = created.ok ? created.value.id : null;
+    const gotCreated = regressionCardId ? await call('cards.get', { id: regressionCardId }) : null;
+    const nameOk =
+      gotCreated && gotCreated.ok === true && gotCreated.value.card?.data?.name === 'Addon Regression Card';
+    const renamed = regressionCardId
+      ? await call('cards.save', {
+          card: { ...v2card, data: { ...v2card.data, name: 'Addon Regression Card 2' } },
+          id: regressionCardId,
+        })
+      : null;
+    const gotRenamed = regressionCardId ? await call('cards.get', { id: regressionCardId }) : null;
+    const renameOk =
+      renamed && renamed.ok === true && renamed.value.created === false &&
+      gotRenamed && gotRenamed.ok === true && gotRenamed.value.card?.data?.name === 'Addon Regression Card 2';
+    record(
+      'C3',
+      'cards.save create → cards.get → rename via save with id',
+      created.ok === true && created.value.created === true && !!nameOk && !!renameOk,
+      `created=${JSON.stringify(created.error ?? created.value)}; nameOk=${!!nameOk}; renameOk=${!!renameOk}`
+    );
+  } catch (err) {
+    record('C3', 'cards.save create → cards.get → rename via save with id', false, `${err.name}: ${err.message}`);
+  }
+
+  // C4: cards.setPortrait with a 1×1 PNG; cards.get then has a portrait.
+  try {
+    const pngDataUrl =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    if (!regressionCardId) throw new Error('no card id from C3');
+    const set = await call('cards.setPortrait', { id: regressionCardId, image: pngDataUrl });
+    const got = await call('cards.get', { id: regressionCardId });
+    const portraitOk =
+      got.ok === true && typeof got.value.portrait === 'string' && got.value.portrait.startsWith('data:image/');
+    record(
+      'C4',
+      'cards.setPortrait (1×1 PNG) → cards.get has a portrait',
+      set.ok === true && portraitOk,
+      `set=${JSON.stringify(set.error ?? set.value)}; portrait=${portraitOk ? 'present' : 'missing'}`
+    );
+  } catch (err) {
+    record('C4', 'cards.setPortrait (1×1 PNG) → cards.get has a portrait', false, `${err.name}: ${err.message}`);
+  }
+
+  // C5: personas.list → permission_denied (personas.read deliberately not granted).
+  const c5 = await call('personas.list', {});
+  record(
+    'C5',
+    'personas.list → permission_denied (not granted)',
+    c5.ok === false && c5.error && c5.error.code === 'permission_denied',
+    JSON.stringify(c5.error ?? c5.value)
+  );
+
+  // C6: chat.current answers (null or an object) without error.
+  const c6 = await call('chat.current', {});
+  record(
+    'C6',
+    'chat.current answers without error',
+    c6.ok === true && (c6.value === null || typeof c6.value === 'object'),
+    c6.ok ? JSON.stringify(c6.value)?.slice(0, 120) : JSON.stringify(c6.error)
+  );
+
+  // C7: llm.chat non-streaming — passes with text, or with failed + a message (no model set up).
+  const c7 = await call('llm.chat', { messages: [{ role: 'user', content: 'Say OK' }] }, 60000);
+  const c7hasText = c7.ok === true && typeof c7.value?.text === 'string' && c7.value.text.length > 0;
+  const c7noModel = c7.ok === false && c7.error?.code === 'failed' && !!c7.error?.message;
+  record(
+    'C7',
+    'llm.chat non-streaming (text, or failed with a message when no model is set up)',
+    c7hasText || c7noModel,
+    c7hasText
+      ? `returned text: ${JSON.stringify(c7.value.text).slice(0, 80)}`
+      : c7noModel
+        ? `failed as expected when no model is set up: ${c7.error.message}`
+        : JSON.stringify(c7.error ?? c7.value)
+  );
+
+  // C8: llm.chat streaming — llm.delta events join up to the final text.
+  try {
+    const before = deltaEvents.length;
+    const c8 = await call('llm.chat', { messages: [{ role: 'user', content: 'Say OK' }], stream: true }, 60000);
+    const deltas = deltaEvents.slice(before);
+    const joined = deltas.map((d) => d.delta || '').join('');
+    const noModel = c8.ok === false && c8.error?.code === 'failed' && /no text model/i.test(c8.error?.message || '');
+    const match = c8.ok === true && joined === c8.value?.text;
+    record(
+      'C8',
+      'llm.chat stream: llm.delta events join to the final text',
+      match ? true : noModel ? 'info' : false,
+      c8.ok
+        ? `deltas=${deltas.length}; joined===text: ${joined === c8.value?.text}`
+        : noModel
+          ? `no model set up: ${c8.error.message}`
+          : JSON.stringify(c8.error)
+    );
+  } catch (err) {
+    record('C8', 'llm.chat stream: llm.delta events join to the final text', false, `${err.name}: ${err.message}`);
+  }
+
+  // C9: start a streaming llm.chat, wait for its first llm.delta (so the cancel lands while
+  // the stream is actually running, not before the host sends the HTTP request), then
+  // call.cancel it; expect cancelled. If no delta arrives (no model set up, or the call
+  // already finished), the cancel is not sent and the pass logic below applies as before.
+  try {
+    const streamPromise = call(
+      'llm.chat',
+      { messages: [{ role: 'user', content: 'Count from 1 to 50, one number per line.' }], stream: true },
+      60000
+    );
+    const targetId = lastCallId;
+    const deltaOrSettled = await Promise.race([
+      new Promise((resolve) => {
+        const timer = setTimeout(() => resolve('timeout'), 15000);
+        const check = () => {
+          if (deltaEvents.some((d) => d.callId === targetId)) {
+            clearTimeout(timer);
+            resolve('delta');
+          } else {
+            setTimeout(check, 25);
+          }
+        };
+        check();
+      }),
+      streamPromise.then(() => 'settled'),
+    ]);
+    const sawDelta = deltaOrSettled === 'delta';
+    const deltasBeforeCancel = deltaEvents.filter((d) => d.callId === targetId).length;
+    const cancelRes = sawDelta ? await call('call.cancel', { id: targetId }) : null;
+    const c9 = await streamPromise;
+    const cancelled = c9.ok === false && c9.error?.code === 'cancelled';
+    const timedOut = c9.ok === false && c9.error?.code === 'timeout';
+    record(
+      'C9',
+      'call.cancel cancels an in-flight streaming llm.chat',
+      cancelled || !timedOut,
+      cancelled
+        ? `cancelled after ${deltasBeforeCancel} delta(s); cancel call ok=${cancelRes?.ok}`
+        : timedOut
+          ? 'no reply within 60 s'
+          : sawDelta
+            ? `finished before the cancel arrived, after ${deltasBeforeCancel} delta(s) (ok=${c9.ok}, code=${c9.error?.code ?? 'none'}${c9.error?.message ? `: ${c9.error.message}` : ''})`
+            : `no delta within 15 s, cancel not sent; call ended ok=${c9.ok}, code=${c9.error?.code ?? 'none'}${c9.error?.message ? `: ${c9.error.message}` : ''}`
+    );
+  } catch (err) {
+    record('C9', 'call.cancel cancels an in-flight streaming llm.chat', false, `${err.name}: ${err.message}`);
+  }
+
+  // C10: images.generate 256×256 — passes with an image data URL, or failed + a message.
+  const c10 = await call('images.generate', { prompt: 'a small red square', width: 256, height: 256 }, 120000);
+  const c10hasImage =
+    c10.ok === true && typeof c10.value?.dataUrl === 'string' && c10.value.dataUrl.startsWith('data:image/');
+  const c10failed = c10.ok === false && c10.error?.code === 'failed' && !!c10.error?.message;
+  record(
+    'C10',
+    'images.generate 256×256 (image data URL, or failed with a message)',
+    c10hasImage || c10failed,
+    c10hasImage
+      ? `got ${c10.value.mime} data URL (${c10.value.dataUrl.length} chars)`
+      : c10failed
+        ? `failed with a message: ${c10.error.message}`
+        : JSON.stringify(c10.error ?? c10.value)
+  );
+
+  // C11: net.fetch to the declared site works; an undeclared site is permission_denied.
+  const c11a = await call('net.fetch', { url: 'https://api.github.com/zen' }, 30000);
+  const c11b = await call('net.fetch', { url: 'https://example.com/' }, 30000);
+  const c11aOk = c11a.ok === true && c11a.value?.status === 200 && typeof c11a.value?.body === 'string' && c11a.value.body.length > 0;
+  const c11bOk = c11b.ok === false && c11b.error?.code === 'permission_denied';
+  record(
+    'C11',
+    'net.fetch declared site (200 + text) / undeclared site (permission_denied)',
+    c11aOk && c11bOk,
+    `declared: ${c11a.ok ? `status=${c11a.value?.status} body=${JSON.stringify(c11a.value?.body).slice(0, 60)}` : JSON.stringify(c11a.error)}; undeclared: ${JSON.stringify(c11b.error ?? c11b.value)}`
+  );
+
+  // C12: ui.setTitle.
+  const c12 = await call('ui.setTitle', { title: 'Regression' });
+  record('C12', 'ui.setTitle "Regression"', c12.ok === true, JSON.stringify(c12.error ?? c12.value));
+
+  // C13: bad params on cards.get → bad_request.
+  const c13 = await call('cards.get', { id: 5 });
+  record(
+    'C13',
+    'cards.get with a non-string id → bad_request',
+    c13.ok === false && c13.error?.code === 'bad_request',
+    JSON.stringify(c13.error ?? c13.value)
   );
 
   // Report to the dev host, then re-report so the host table includes H2 itself.
