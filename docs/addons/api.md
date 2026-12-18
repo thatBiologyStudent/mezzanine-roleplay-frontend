@@ -1,0 +1,578 @@
+# The API
+
+All examples use the SDK from the
+[template](https://github.com/thatBiologyStudent/mezzanine-addon-template)
+(`sdk/mezzanine.ts`, one dependency-free file). The SDK speaks the app's
+postMessage protocol for you; everything below also describes what the app
+itself enforces.
+
+## Connecting
+
+```ts
+import { connect } from './sdk/mezzanine';
+
+const mz = await connect();
+```
+
+`connect()` posts `hello` to the host frame and waits up to 5 seconds for the
+`welcome` answer. If there is no host — a plain browser tab, or no answer in
+time — it resolves with a **mock host** instead and sets `mz.isStandalone` to
+`true`, so your UI works standalone during development.
+
+From `welcome` you get:
+
+- `mz.addonId` — the manifest id;
+- `mz.permissions` — the permissions the user granted;
+- `mz.network` — the sites the user granted;
+- `mz.apiVersion` — `2` on current Mezzanine, `1` on older hosts. Use
+  `mz.supports(2)` to feature-detect the API v2 calls marked below.
+
+The welcome also carries the app's theme; the SDK applies its tokens as CSS
+variables on `<html>` automatically (see [The theme](#the-theme)).
+
+Every call returns a promise. Failures reject with `MezzanineError`, which has
+`err.code` (one of the error codes below) and `err.message` (plain English,
+safe to show the user). Calls time out after 60 seconds; `llm.chat`, the
+`images.*` calls and `blobs.put`/`blobs.get` get 5 minutes. Params must be
+JSON-serialisable and under 10 MB — or 80 MB for `llm.chat` (which can carry
+image parts), `images.generate`, `images.edit`, `images.upscale`,
+`images.interrogate` and `blobs.put` — or the call fails with `too_large`.
+Responses are not size-capped.
+
+### Error codes
+
+| Code | Meaning |
+|---|---|
+| `unknown_method` | The method name is not one the host knows (check `mz.apiVersion`). |
+| `permission_denied` | The user did not grant the permission this call needs (or, for `net.fetch`, the site is not declared). |
+| `bad_request` | The params are invalid — wrong type, out of range, too long. The message says what. |
+| `failed` | The call was valid but could not be completed (no model configured, card not found, network error, a capability the connection lacks, …). |
+| `too_large` | The params are over the method's limit (10 MB, or 80 MB for the image and blob methods). |
+| `cancelled` | The call was cancelled via `call.cancel` (the SDK sends this when you pass an `AbortSignal` that aborts). |
+
+## `mz.llm.chat` — generate text
+
+Permission: `llm.chat`.
+
+```ts
+const result = await mz.llm.chat({
+  messages: [
+    { role: 'system', content: 'You invent character names. One per line.' },
+    { role: 'user', content: 'Give me 5 fantasy names.' },
+  ],
+  task: 'creation',
+});
+console.log(result.text);
+```
+
+Params:
+
+- `messages` — 1 to 200 messages, at most 400,000 characters **of text** in
+  total (image data does not count). V1 shape:
+  `{ role: 'system' | 'user' | 'assistant', content: string }`. API v2 also
+  accepts the shapes described under [Tool calling](#tool-calling-api-v2)
+  below.
+- `maxTokens?` — integer, 1–16384.
+- `temperature?` — number, 0–2.
+- `stream?` — boolean; see below.
+- `task?` — `'creation'` or `'utility'`; picks which of the user's text
+  connections to use.
+- `connectionId?` (v2) — run on this connection (see
+  [`mz.llm.connections`](#mzllmconnections--mzllmmodels--text-connections-and-models-api-v2)).
+- `model?` (v2) — run this model.
+- `system?` (v2) — a system prompt; `role: 'system'` messages are folded in too.
+- `tools?` (v2) — up to 64 tool definitions, 100 KB of JSON in total.
+- `toolChoice?` (v2) — `'auto'` (default), `'none'` or `'required'`.
+
+**Routing rule:** the call uses the v2 path (and can return `toolCalls`) when
+any v2 field above is present or any message uses a v2 shape; otherwise it
+behaves exactly like API v1. A v1-shaped call is never rejected for lacking v2
+fields.
+
+Returns `{ text, finishReason? }`, plus on the v2 path `toolCalls: [{ id,
+name, args }]` (empty when the model called nothing) and `usage?`
+(`{ prompt_tokens, completion_tokens, … }` when the provider reports it). The
+addon never sees the URL, key or model — those stay in the app.
+
+If the user has no text model configured, the call fails with `failed` and a
+message saying so.
+
+### Streaming and cancelling
+
+```ts
+const controller = new AbortController();
+
+const result = await mz.llm.chat({
+  messages: [{ role: 'user', content: 'Tell me a story.' }],
+  stream: true,
+  signal: controller.signal,
+  onDelta: (delta) => console.log('delta:', delta),
+});
+// result.text is the full text; the deltas join up to the same text.
+
+// Later, to stop it:
+controller.abort(); // the call rejects with code 'cancelled'
+```
+
+With `stream: true` the app emits `llm.delta` events as tokens arrive; the SDK
+matches them to your call and invokes `onDelta`. Passing an `AbortSignal` lets
+you cancel: the SDK sends `call.cancel`, and the pending call rejects with
+`cancelled`.
+
+### Tool calling (API v2)
+
+Permission: `llm.chat`. Give the model tools, get back the calls it wants to
+make, run them yourself, and hand the results back:
+
+```ts
+const tools = [{
+  name: 'get_weather',
+  description: 'Get the current weather for a city',
+  parameters: {
+    type: 'object',
+    properties: { city: { type: 'string' } },
+    required: ['city'],
+  },
+}];
+
+const first = await mz.llm.chat({
+  messages: [{ role: 'user', content: 'Weather in Paris?' }],
+  tools,
+});
+// first.toolCalls: [{ id, name: 'get_weather', args: { city: 'Paris' } }]
+
+for (const call of first.toolCalls ?? []) {
+  const args = call.args as { city: string };
+  const weather = await myLookUpWeather(args.city); // your own code
+
+  const second = await mz.llm.chat({
+    messages: [
+      { role: 'user', content: 'Weather in Paris?' },
+      { role: 'assistant', content: '', toolCalls: [call] },
+      {
+        role: 'tool',
+        results: [{ callId: call.id, name: call.name, content: JSON.stringify(weather) }],
+      },
+    ],
+    tools,
+  });
+  console.log(second.text); // the model's final answer
+}
+```
+
+Message shapes (v2):
+
+- user: `content` is a string, or parts
+  `[{ type: 'text', text }, { type: 'image', dataUrl }]` — image parts are png,
+  jpeg, webp or gif data URLs, max 20 MB each, at most 20 images per request;
+- assistant: `{ role: 'assistant', content, toolCalls?: [{ id, name, args }] }`;
+- tool: `{ role: 'tool', results: [{ callId, name, content, images?, isError? }] }`
+  — `images` hands image data URLs back to the model (same limits as user image
+  parts);
+- system: `{ role: 'system', content }` — folded into the `system` prompt.
+
+Tool names are 1–64 characters of letters, digits, `_` and `-`. Streaming and
+cancelling work exactly as above. On hosts where the connection is
+Anthropic-native the tool loop runs over the native Messages API; everywhere
+else over chat completions — the shapes above are the same either way.
+
+### `mz.llm.connections` / `mz.llm.models` — text connections and models (API v2)
+
+Permission: `llm.chat`.
+
+```ts
+const connections = await mz.llm.connections();
+// [{ id, name, preset, isDefault, models, defaultModel? }] — names only, never URLs or keys.
+// isDefault marks the connection the app picks for task 'creation'.
+// models: the user's saved models on this connection (Settings → Models),
+//   as { id, label } — id is the model name to pass as `model`.
+// defaultModel?: the model Settings → Default Models assigns to the chat task,
+//   when that saved model is on this connection.
+
+const models = await mz.llm.models(connections[0].id);
+// [{ id, name?, contextLength? }]
+```
+
+Pass a `connectionId` (and optionally `model`) to `mz.llm.chat` to run on a
+specific connection — `model` accepts the ids from `models` above (and raw
+provider model names). Unknown ids fail with `failed` and a clear message.
+Saved models whose connection was removed, and legacy saved models (no linked
+connection) whose own URL/key matches no listed connection, are left out of
+`models`; a legacy model still runs when you pass just its `model` id.
+
+## `mz.images.generate` — generate an image
+
+Permission: `images.generate`.
+
+```ts
+const { dataUrl, mime } = await mz.images.generate({
+  prompt: 'A lighthouse on a cliff at dusk, painterly',
+  width: 1024,
+  height: 1024,
+});
+img.src = dataUrl;
+```
+
+Params: `prompt` (1–4000 characters), `negativePrompt?` (up to 2000),
+`width?` / `height?` (integers, 256–2048, default 1024). Also accepts a
+`signal` like `llm.chat`.
+
+Returns `{ dataUrl, mime, images }` — `dataUrl`/`mime` are the first image;
+`images` lists every generated image as `{ dataUrl, mime, seed? }` (the v1
+path returns exactly one). Fails with `failed` if the user has no image
+connection configured.
+
+**Routing rule (API v2):** passing any of `connectionId`, `model`, `steps`
+(1–200), `cfg` (0–50), `sampler`, `seed` (-1 = random), `count` (1–8) or
+`pose` (an OpenPose skeleton data URL) routes the call through the full image
+engine instead of the simple v1 path; without them the call behaves exactly
+like v1. `pose` needs a backend with `capabilities.pose`, otherwise the call
+fails with `failed`.
+
+### The image engine (API v2)
+
+Permission: `images.generate`. These methods talk to the user's image
+connections directly. Omitting `connectionId` uses the connection behind the
+app's normal image profile; if none is configured the call fails with
+`failed`. `model` accepts the saved-model ids from `images.connections()`
+entries' `models` (pass them together with that entry's `connectionId`, or
+alone to run on the default connection).
+
+```ts
+const connections = await mz.images.connections();
+// [{ id, name, backend, capabilities, isDefault, models, defaultModel? }] — names only, never URLs or keys.
+// capabilities: { img2img, inpaint, upscale, interrogate, negative, steps,
+//                 samplers, seed, denoise, promptStyle, pose? }
+// models: the user's saved image models on this connection, as { id, label }.
+// defaultModel?: the image task's Default Models pick, when it is on this
+//   connection. Saved models without a linked connection belong to the default
+//   image connection when their backend matches it; ones that match no listed
+//   connection are left out (they still run when you pass just `model`).
+
+const models = await mz.images.models({ connectionId: id, detailed: true });
+// string[] normally; ImageModelInfo[] when detailed and the backend supports
+// it, otherwise [{ id }] objects.
+
+const samplers = await mz.images.samplers(id);   // string[], [] when unsupported
+const upscalers = await mz.images.upscalers(id); // string[], [] when unsupported
+const defaults = await mz.images.modelDefaults('model-a', id); // { steps, cfg, … } | null
+```
+
+Editing, upscaling and captioning:
+
+```ts
+// img2img — edit, inpaint (mask) or reference mode. Needs capabilities.img2img;
+// a mask needs capabilities.inpaint.
+const edited = await mz.images.edit({
+  image: photoDataUrl,       // png/jpeg/webp, max 20 MB decoded
+  prompt: 'make it night',
+  denoise: 0.6,              // 0–1, required
+  mask: maskDataUrl,         // optional; white = repaint
+  reference: true,           // optional: image is a reference, not a canvas
+  references: [refDataUrl],  // optional, up to 8
+  width: 512, height: 512,
+});
+// { images: [{ dataUrl, mime, seed? }] }
+
+const upscaled = await mz.images.upscale({ image: photoDataUrl, scale: 2 });
+// { dataUrl, mime, seed? } — needs capabilities.upscale
+
+const caption = await mz.images.interrogate({ image: photoDataUrl });
+// { text } — needs capabilities.interrogate
+```
+
+When the connection's backend cannot do the operation, the call fails with
+`failed` and a message naming the connection (e.g. "Local cannot edit images
+(img2img is not supported).") — check `capabilities` from
+`mz.images.connections()` first. Image inputs are png, jpeg or webp data URLs,
+max 20 MB decoded each.
+
+**Progress:** `images.generate` (v2 path), `images.edit` and `images.upscale`
+accept `onProgress(fraction, preview?)`; the app emits `images.progress`
+events (throttled to about 4 per second; `preview` is a data URL when the
+backend provides one). All image calls also accept `signal` and run under a
+5-minute cap — beyond that they fail with `failed` "The image request took too
+long (max 5 minutes)."
+
+## Cards
+
+### `mz.cards.list` — list cards
+
+Permission: `cards.read`.
+
+```ts
+const cards = await mz.cards.list({ kind: 'character' }); // kind optional
+// [{ id, name, kind: 'character' | 'world', tags: string[], updatedAt: number, hasPortrait: boolean }]
+```
+
+### `mz.cards.get` — read one card
+
+Permission: `cards.read`.
+
+```ts
+const { id, kind, card, portrait } = await mz.cards.get(cardId);
+// card is the Character Card V2 or V3 object — the fields live under
+// card.data, and most of them can be missing. Only card.data.name is
+// guaranteed. portrait is a data URL when the card has one.
+console.log(card.data.name, card.data.description ?? 'no description');
+```
+
+Fails with `failed` "Card not found." for an unknown id. No chats, memories or
+persona progress are included. The SDK types the result as `CharacterCard`
+(`data.name` plus the common optional fields; anything else reads as
+`unknown`).
+
+### `mz.cards.save` — create or update a card
+
+Permission: `cards.write`.
+
+```ts
+// Create:
+const created = await mz.cards.save({
+  card: {
+    spec: 'chara_card_v2',
+    spec_version: '2.0',
+    data: {
+      name: 'Mira Vale',
+      description: 'A lamp-lighter in the old quarter.',
+      personality: '',
+      scenario: '',
+      first_mes: '"You are late," Mira says.',
+      mes_example: '',
+    },
+  },
+});
+// { id, created: true }
+
+// Update (keeps the card's identity, portrait and persona progress):
+const updated = await mz.cards.save({ id: created.id, card: { ...card, data: { ...card.data, name: 'New name' } } });
+// { id, created: false }
+```
+
+Params: `card` (a Character Card V2 or V3 object — fields under `data`, most
+optional, only `data.name` required; JSON under 5 MB), `id?`
+(update that card instead of creating), `portrait?` (a png, jpeg or webp image
+data URL, max 10 MB decoded).
+
+The app shows an undo toast after the save. Updates keep the stored card's id,
+creation date, portrait (unless you pass a new one) and persona progress, and
+refresh the greeting in chats that have not started yet.
+
+### `mz.cards.setPortrait` — change a card's portrait
+
+Permission: `cards.write`.
+
+```ts
+await mz.cards.setPortrait(cardId, pngDataUrl); // -> { ok: true }
+```
+
+The image must be a png, jpeg or webp data URL, max 10 MB decoded. The app
+shows an undo toast.
+
+### `mz.cards.images` — a world card's portraits and backdrops (API v2)
+
+Permission: `cards.read`. Chat-discovered entries additionally need
+`chat.read` (see below).
+
+```ts
+const { portrait, npcs, locations } = await mz.cards.images(worldCardId);
+// portrait?: data URL — the card's own portrait, when it has one.
+// npcs / locations: [{
+//   id, name, description, visualTags?, image?, source: 'card' | 'chat',
+//   chatId?, chatTitle?   // chat entries only
+// }]
+```
+
+For world cards this lists the prewritten NPCs (`npcs`) and locations
+(`locations`) plus the NPCs and locations discovered in every chat on that
+card — including group chats that hold the world as a member card. NPC
+`description` is its short description, location `description` its
+description; `visualTags` carries the entry's visual tags when it has any.
+`image` is a data URL when the entry has a readable image; one unreadable
+image omits only its own `image` field, never the whole answer. Character
+cards answer `npcs: []`, `locations: []` plus the portrait.
+
+Entries with `source: 'chat'` (with `chatId`/`chatTitle`) are included only
+when the addon also holds `chat.read`; without it they are omitted silently.
+Card-level entries are always included. Fails with `failed` "Card not
+found." for an unknown id. Bridge responses are not size-capped, so a world
+with many images answers with all of them.
+
+### `mz.cards.setImage` — set a portrait, NPC portrait or backdrop (API v2)
+
+Permission: `cards.write`. Passing `chatId` also requires `chat.read` —
+without it the call fails with `permission_denied`.
+
+```ts
+// Card portrait — exactly cards.setPortrait:
+await mz.cards.setImage({ id: cardId, target: 'portrait', image: pngDataUrl });
+
+// An NPC's portrait or a location's backdrop, on the card:
+await mz.cards.setImage({ id: worldId, target: 'npc', targetId: npcId, image: pngDataUrl });
+await mz.cards.setImage({ id: worldId, target: 'location', targetId: locId, image: pngDataUrl });
+
+// …or on one of the card's chats (the chat must belong to the card):
+await mz.cards.setImage({ id: worldId, target: 'npc', targetId: npcId, chatId, image: pngDataUrl });
+// -> { ok: true }
+```
+
+`image` must be a png, jpeg or webp data URL, max 10 MB decoded;
+`targetId` is required for `npc` and `location` (the entry ids from
+`cards.images`). Card-level changes patch the card's `npcs`/`locations` and
+bump its updated date; chat-level changes patch that chat's discovered
+`chat_npcs`/`chat_locations` (an NPC portrait also clears its fallback
+avatar URL, like the app's own save path). Unknown card, chat or target
+fail with `failed` and a clear message. The app shows an undo toast —
+"`<Addon>` set the portrait of `<name>`" / "set the backdrop of `<name>`" —
+whose Undo button restores the previous image (and fallback URL).
+
+## `mz.personas.list` — list personas
+
+Permission: `personas.read`.
+
+```ts
+const personas = await mz.personas.list();
+// [{ id, name, description }]
+```
+
+## `mz.chat.current` — the open chat
+
+Permission: `chat.read`.
+
+```ts
+const chat = await mz.chat.current();
+// null when no chat is open, otherwise:
+// { chatId, cardId, cardName, messages: [{ role: 'user'|'assistant'|'system', name?, content }] }
+```
+
+`messages` are the last 200 messages in order, on the active branch.
+
+## Storage
+
+Always allowed — no permission needed. Storage is per addon and persists
+across sessions; removing the addon deletes its storage.
+
+```ts
+await mz.storage.set('lastGenre', 'fantasy');
+const genre = await mz.storage.get('lastGenre'); // unknown | null
+await mz.storage.remove('lastGenre');
+const keys = await mz.storage.keys(); // string[]
+```
+
+- Keys are 1–200 characters.
+- Values must be JSON-serialisable and under 5 MB each.
+- The total per addon is 50 MB; beyond that, `set` fails with `failed` "Addon
+  storage is full (50 MB)".
+
+## Blobs (API v2)
+
+Always allowed — no permission needed. Large binary storage for things that do
+not fit in `mz.storage` (generated images, exports, caches). Per addon, on
+disk; survives app restarts and addon **updates**, and is deleted when the
+addon is uninstalled. The user can also wipe it any time with **Clear data**
+in Settings → Addons (which clears `mz.storage` too).
+
+```ts
+await mz.blobs.put('renders/castle.png', pngDataUrl); // -> { size }
+const got = await mz.blobs.get('renders/castle.png');
+// null, or { dataUrl, mime, size, updatedAt }
+await mz.blobs.remove('renders/castle.png');
+const list = await mz.blobs.list('renders/'); // [{ key, size, mime, updatedAt }]
+const { used, quota } = await mz.blobs.usage(); // bytes; quota is 2 GB
+```
+
+- Keys are 1–200 characters of `A–Z a–z 0–9 . _ / -`, with no `..` and no
+  leading `/`. `list` takes an optional prefix.
+- Each blob is at most 50 MB decoded; the total per addon is 2 GB. Beyond
+  that, `put` fails with `failed` "Addon file storage is full (2 GB)." (or
+  "That file is too large (max 50 MB per blob).").
+- `blobs.put` params may be up to 80 MB (base64 inflates data by ~33%).
+
+## UI
+
+Always allowed.
+
+```ts
+await mz.ui.toast({ type: 'success', title: 'Saved', description: 'Optional detail' });
+// type: 'info' | 'success' | 'warning' | 'error' (default 'info')
+
+const theme = await mz.ui.theme(); // { mode: 'dark', tokens: { ... } }
+
+await mz.ui.setTitle('My addon'); // up to 80 characters; sets the page header title
+```
+
+## Files
+
+Always allowed — and always through the user's own dialogs.
+
+```ts
+// Open: null when the user cancels.
+const file = await mz.files.open({ accept: ['.json'], as: 'text' });
+// { name, text } or, with as: 'dataUrl', { name, dataUrl }. Max 20 MB.
+
+// Save: exactly one of text or dataUrl; name is a plain filename, max 120 chars.
+const { saved } = await mz.files.save({ name: 'export.json', text: '{}' });
+```
+
+One caveat: on some platforms the app cannot tell a cancelled save dialog from
+a successful one, so `saved` may be `true` even when the user cancelled.
+
+## `mz.net.fetch` — fetch a declared site
+
+Always allowed as a method, but the app checks the URL against the sites the
+user granted for your addon (`mz.network`). A host that is not declared fails
+with `permission_denied`.
+
+```ts
+const res = await mz.net.fetch({ url: 'https://api.github.com/zen' });
+// { status: 200, headers: { ... }, body: '...' }
+```
+
+Params:
+
+- `url` — 1–2000 characters. https only, except `localhost` which may use http
+  on any port. IP literals are refused. The host must match a declared entry
+  (bare host = exact match; `*.example.com` = proper subdomains only).
+- `method?` — `GET` (default), `POST`, `PUT`, `PATCH`, `DELETE`.
+- `headers?` — up to 50 headers; names up to 100 characters, values up to
+  8192. `cookie`, `host`, `origin` and `referer` are dropped — the app sets
+  those itself. `authorization` is allowed (your own key for your own site).
+- `body?` — string, up to 5 MB; not allowed on GET.
+- `as?` — `'text'` (default) or `'base64'`.
+
+Returns `{ status, headers, body }`. `set-cookie` never appears in the response
+headers. Limits: 60-second timeout, response at most 20 MB (refused up front
+when `content-length` says so, and cut off while reading otherwise).
+**Redirects are not followed** — a 3xx response is returned to you as-is, so a
+declared site cannot bounce your request to an undeclared host.
+
+## Context and finishing
+
+Always allowed.
+
+```ts
+const ctx = await mz.context();
+// null when opened plainly, or why the app opened you — typed as AddonContext:
+if (ctx?.action === 'cardAction') {
+  // ctx.cardId, ctx.contributionId — from a card editor button
+  const { card } = await mz.cards.get(ctx.cardId);
+} else if (ctx?.action === 'newCard') {
+  // ctx.contributionId — from the New Card menu
+}
+
+await mz.done({ cardId: 'the-card-id' }); // close the view; the app selects that card if it exists
+await mz.done();                          // just close
+```
+
+`mz.done(result)` closes the addon's view. If `result` is an object with a
+string `cardId` that exists, the app selects that card afterwards.
+
+## The theme
+
+`welcome` (and `mz.ui.theme()`) carry `{ mode: 'dark', tokens }`, where
+`tokens` maps CSS custom property names (without the leading `--`) to values —
+the app's current palette. The SDK's `connect()` applies them to
+`document.documentElement` automatically; `applyTheme(theme)` is exported if
+you want to re-apply manually. Prefer the `--mz-*` variables from the
+template's `ui/tokens.css` in your styles so your addon follows the app's
+look. See [Design](design.md).

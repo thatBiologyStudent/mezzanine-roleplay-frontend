@@ -27,6 +27,10 @@ tauri-plugin-http = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 base64 = "0.22"
+# Addon packages (.mzaddon files are zips). Deflate only, no default features.
+zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
+# GitHub release asset digests (sha256:<hex>) for addon downloads.
+sha2 = "0.10"
 
 # Moving the frameless window (window_drag.rs).
 [target.'cfg(windows)'.dependencies]

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Addon regression tests</title>
+    <link rel="stylesheet" href="./style.css" />
+    <!-- The CSP has no 'unsafe-inline' for scripts: this must NOT run (check A10). -->
+    <script>
+      window.__INLINE_RAN__ = true;
+    </script>
+  </head>
+  <body>
+    <h1>Addon regression tests</h1>
+    <img src="./icon.png" alt="" width="32" height="32" />
+    <pre id="log">running…</pre>
+    <script type="module" src="./main.js"></script>
+  </body>
+</html>

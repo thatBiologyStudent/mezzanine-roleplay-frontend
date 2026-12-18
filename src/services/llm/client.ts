@@ -2,11 +2,11 @@ import type { CardType, SamplingParams, StoryCard } from '../../types';
 import { platformFetch, readHttpErrorDetail } from '../platform/http';
 import { splitSpeakerSegments, type OpenAIMessage } from './logic';
 
-function trimTrailingSlash(url: string): string {
+export function trimTrailingSlash(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
-function buildHeaders(apiKey: string, baseUrl: string): Record<string, string> {
+export function buildHeaders(apiKey: string, baseUrl: string): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
@@ -40,9 +40,17 @@ export async function fetchModelCatalog(baseUrl: string, apiKey: string): Promis
     throw new Error('Base URL is required before fetching models.');
   }
   const url = `${cleanBase}/models`;
+  const headers = buildHeaders(apiKey, cleanBase);
+  const host = hostOf(cleanBase);
+  if (host === 'api.anthropic.com' && apiKey.trim()) {
+    // Anthropic's OpenAI-compatible endpoint takes Bearer for chat, but /models wants
+    // these headers too (the preset is not passed here, so detect by host).
+    headers['x-api-key'] = apiKey.trim();
+    headers['anthropic-version'] = '2023-06-01';
+  }
   const res = await platformFetch(url, {
     method: 'GET',
-    headers: buildHeaders(apiKey, cleanBase),
+    headers,
     timeoutMs: 20000,
   });
 
@@ -67,7 +75,12 @@ export async function fetchModelCatalog(baseUrl: string, apiKey: string): Promis
 
   const byId = new Map<string, ModelCatalogEntry>();
   for (const item of list) {
-    const id = item.id || item.name || '';
+    let id = item.id || item.name || '';
+    // Gemini's OpenAI-compatible /models returns ids prefixed with "models/"; the chat
+    // endpoint wants the bare model name.
+    if (host === 'generativelanguage.googleapis.com' && id.startsWith('models/')) {
+      id = id.slice('models/'.length);
+    }
     if (!id || byId.has(id)) continue;
     byId.set(id, {
       id,
@@ -303,6 +316,11 @@ export async function completeTextWithReason(params: {
   timeoutMs?: number;
   /** Ask reasoning models to think less; dropped and retried if the provider rejects it. */
   reasoningEffort?: SamplingParams['reasoning_effort'];
+  /**
+   * The model rejects sampling controls (temperature, reasoning effort): send max_tokens
+   * only, like streamChatCompletion does with omitSampling.
+   */
+  omitSampling?: boolean;
 }): Promise<{ text: string; finishReason: string | null }> {
   const cleanBase = trimTrailingSlash(params.baseUrl);
   if (!cleanBase) throw new Error('Provider Base URL is not configured.');
@@ -318,9 +336,9 @@ export async function completeTextWithReason(params: {
         model: params.model.trim(),
         messages: params.messages,
         stream: false,
-        temperature: params.temperature ?? 0.5,
+        ...(params.omitSampling ? {} : { temperature: params.temperature ?? 0.5 }),
         max_tokens: params.maxTokens ?? 900,
-        ...reasoningBody(cleanBase, effort),
+        ...reasoningBody(cleanBase, params.omitSampling ? undefined : effort),
       }),
       signal: params.signal,
       timeoutMs: params.timeoutMs ?? 90000,
@@ -348,7 +366,7 @@ export async function completeTextWithReason(params: {
 /** finish_reason of the most recent completeText call ("length" = cut off by the token limit). */
 let lastFinishReason: string | null = null;
 
-function hostOf(url: string): string {
+export function hostOf(url: string): string {
   try {
     return new URL(url).host;
   } catch {

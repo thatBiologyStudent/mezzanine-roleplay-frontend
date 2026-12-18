@@ -386,7 +386,24 @@ export type TextProviderPresetId =
   | 'literouter'
   | 'featherless'
   | 'arliai'
-  | 'custom';
+  | 'custom'
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'xai'
+  | 'mistral'
+  | 'deepseek'
+  | 'groq'
+  | 'together'
+  | 'deepinfra'
+  | 'opencode-go'
+  | 'commandcode'
+  | 'chutes'
+  | 'requesty'
+  | 'nvidia'
+  | 'sogni'
+  | 'ollama'
+  | 'lmstudio';
 
 /** A named provider account (URL + key). Several of the same provider are allowed. */
 export interface TextConnection {
@@ -569,7 +586,36 @@ export interface SpicyTextProfile {
   system_appendix: string;
 }
 
-export type ImageBackendType = 'openai' | 'a1111' | 'comfyui' | 'sogni';
+export type ImageBackendType =
+  | 'openai'
+  | 'a1111'
+  | 'comfyui'
+  | 'sogni'
+  | 'cloudflare'
+  | 'nvidia'
+  | 'civitai'
+  | 'gemini'
+  | 'chat_image'
+  | 'sdnext';
+
+/**
+ * Image backends ported from Alembic (text-to-image only). OpenArt is not among them:
+ * it signs in with OAuth and talks MCP, which Mezzanine does not have yet.
+ */
+export type PortedImageBackend = 'cloudflare' | 'nvidia' | 'civitai' | 'gemini' | 'chat_image' | 'sdnext';
+
+/** Settings for a ported image backend, stored under ImageProfileConfig.ported. */
+export interface PortedImageConfig {
+  base_url: string;
+  api_key: string;
+  model: string;
+  width: number;
+  height: number;
+  steps?: number;
+  negative_prompt: string;
+  /** Cloudflare account id; alternative to a base_url that already contains /accounts/<id>. */
+  account_id?: string;
+}
 
 export interface OpenAIImageConfig {
   base_url: string;
@@ -641,6 +687,8 @@ export interface ImageProfileConfig {
   a1111: A1111ImageConfig;
   comfyui: ComfyUIImageConfig;
   sogni: SogniImageConfig;
+  /** Ported backends (cloudflare, nvidia, …). Absent on settings saved before they existed. */
+  ported?: Partial<Record<PortedImageBackend, PortedImageConfig>>;
   prompt_extractor_instructions: string;
 }
 
@@ -695,4 +743,6 @@ export interface ToastItem {
   type: 'info' | 'success' | 'warning' | 'error';
   title: string;
   description?: string;
+  /** Optional action button (e.g. Undo for changes an addon made). Stays until dismissed. */
+  action?: { label: string; onClick: () => void };
 }

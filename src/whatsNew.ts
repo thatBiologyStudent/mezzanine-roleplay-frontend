@@ -18,6 +18,37 @@ export interface WhatsNewEntry {
 /** Newest first. */
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: '0.4.0',
+    title: 'Addons: Alembic and Dramatis inside Mezzanine, and more providers',
+    items: [
+      {
+        text: 'Addons: small apps that run inside Mezzanine and use your connections. Install them from the Discover list, from a GitHub link (they then update themselves) or from a downloaded .mzaddon file. Each addon asks before it gets access to your cards, chats or AI, and runs walled off from everything else.',
+        where: 'Settings → Addons',
+      },
+      {
+        text: 'Alembic, the image studio: design a character\'s portrait, or every NPC portrait and location backdrop of a world, including people and places your chats discovered. It uses the models you saved in Mezzanine, and every change can be undone.',
+        where: 'Card editor → Design portrait in Alembic / Design world images in Alembic',
+      },
+      {
+        text: 'Dramatis, the card builder: create character and world cards step by step; they land straight in your library.',
+        where: 'New Card menu → Create character with Dramatis / Create world with Dramatis',
+      },
+      {
+        text: 'Installed addons get their own section in the left sidebar. Fold it to a row of icons if it takes too much room.',
+        where: 'Left sidebar → Addons',
+      },
+      {
+        text: 'Many more providers: OpenAI, Anthropic, Gemini, xAI, Mistral, DeepSeek, Groq, Together, DeepInfra, Requesty, Chutes, Ollama, LM Studio and more for text; Cloudflare, NVIDIA, Civitai, Gemini, SD.Next and more for images.',
+        where: 'Settings → Providers → Add connection',
+      },
+      {
+        text: 'Build your own addon: a template with the SDK, a UI kit and a mock host, plus full documentation.',
+        where: 'github.com/thatBiologyStudent/mezzanine-addon-template',
+      },
+      { text: 'The Settings tabs wrap onto a second row on narrow windows instead of running off the edge.' },
+    ],
+  },
+  {
     version: '0.3.3',
     title: 'A Discord server, and an easier way to report bugs',
     items: [

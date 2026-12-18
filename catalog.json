@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "addons": [
+    {
+      "id": "dev.thatbio.alembic",
+      "name": "Alembic",
+      "description": "An AI image studio with an assistant: design character portraits and a world's NPC portraits and location backdrops with your Mezzanine connections.",
+      "repo": "thatBiologyStudent/alembic-generative-studio",
+      "author": "thatBio",
+      "icon": "https://raw.githubusercontent.com/thatBiologyStudent/alembic-generative-studio/main/addon/icon.png",
+      "verified": true,
+      "tags": [
+        "images",
+        "portraits",
+        "worlds"
+      ]
+    },
+    {
+      "id": "dev.thatbio.dramatis",
+      "name": "Dramatis",
+      "description": "Build character and world cards step by step; they land straight in your Mezzanine library.",
+      "repo": "thatBiologyStudent/dramatis-webapp",
+      "author": "thatBio",
+      "icon": "https://raw.githubusercontent.com/thatBiologyStudent/dramatis-webapp/main/addon/icon.png",
+      "verified": true,
+      "tags": [
+        "cards",
+        "writing",
+        "worlds"
+      ]
+    }
+  ]
+}

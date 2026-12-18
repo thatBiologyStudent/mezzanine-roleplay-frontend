@@ -73,9 +73,15 @@ Left alone, models wander or rush. Give the story a plan, a clock and a pace, an
 - **Reply length** in words, and **reasoning** shown in a collapsible block, with effort settings for models that support it.
 
 ### Providers
-- **Any OpenAI-compatible API:** OpenRouter, NanoGPT, Literouter, Featherless, ArliAI, or your own local server.
+- **Many providers:** OpenRouter, NanoGPT, Literouter, Featherless, ArliAI, OpenAI, Anthropic, Gemini, xAI, Mistral, DeepSeek, Groq, Together, DeepInfra and more, any OpenAI-compatible API, or your own local server (Ollama, LM Studio). Image backends from A1111, ComfyUI and SD.Next to Sogni, Cloudflare, NVIDIA and Civitai.
 - **Several connections and API keys**, a saved model library, and a separate model per task (chat, summaries, memories, image prompts, card creation). Set how many requests a provider may run at once.
 - **Spicy mode** with its own text and image profiles, switchable per chat.
+
+### Addons
+- **Apps inside Mezzanine** that use your connections: install from the built-in Discover list, a GitHub link (updates itself) or a `.mzaddon` file. Each addon runs sandboxed and asks before it can read or change your cards, chats or AI.
+- **[Alembic](https://github.com/thatBiologyStudent/alembic-generative-studio)**: an image studio with an assistant. Design a character's portrait, or all NPC portraits and location backdrops of a world.
+- **[Dramatis](https://github.com/thatBiologyStudent/dramatis-webapp)**: build character and world cards step by step.
+- **Build your own** with the [addon template](https://github.com/thatBiologyStudent/mezzanine-addon-template) and the [addon docs](docs/addons/README.md).
 
 ### Bring your chats with you
 - **Import chats** from SillyTavern, Wyvern (JSONL) or a plain-text transcript. Mezzanine can convert them to its formatting, write a summary of the whole chat, and scan it for memories and relationships.

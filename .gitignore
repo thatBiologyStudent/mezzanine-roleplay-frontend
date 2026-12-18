@@ -14,3 +14,6 @@ Samples/
 *.jks
 *.keystore
 keystore.properties
+
+# Packed test addons (built by scripts/pack-test-addon.mjs)
+src-tauri/addons-test/dist/

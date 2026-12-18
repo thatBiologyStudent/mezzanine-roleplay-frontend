@@ -1,8 +1,22 @@
 import { useState } from 'react';
 import { Loader2, RefreshCw, Upload } from 'lucide-react';
-import type { ImageBackendType, ImageConnection, ImageProfileConfig } from '../../types';
-import { imageBackendUsesKey, withImageConnection } from '../../services/llm/presets';
+import type {
+  ImageBackendType,
+  ImageConnection,
+  ImageProfileConfig,
+  PortedImageBackend,
+  PortedImageConfig,
+} from '../../types';
+import {
+  defaultPortedConfig,
+  IMAGE_BACKEND_LABELS,
+  imageBackendUsesKey,
+  isPortedImageBackend,
+  PORTED_IMAGE_BACKENDS,
+  withImageConnection,
+} from '../../services/llm/presets';
 import { fetchA1111Models, fetchImageModelsForProfile } from '../../services/image';
+import { PORTED_CAPABILITIES } from '../../services/image/backends';
 import { ModelCombobox } from '../ui/ModelCombobox';
 import { FileDropTarget, isJsonFile } from '../ui/FileDropTarget';
 import { pickFile } from '../../services/platform/files';
@@ -23,6 +37,39 @@ const BACKENDS: Array<{ id: ImageBackendType; label: string }> = [
   { id: 'comfyui', label: 'ComfyUI' },
   { id: 'sogni', label: 'Sogni' },
 ];
+
+/** The ported backends, shown under a "More providers" sub-label. */
+const PORTED_BACKENDS: Array<{ id: PortedImageBackend; label: string }> = PORTED_IMAGE_BACKENDS.map((id) => ({
+  id,
+  label: IMAGE_BACKEND_LABELS[id],
+}));
+
+/** One-line hint per ported backend (from Alembic's preset notes, rephrased and shortened). */
+const PORTED_HINTS: Record<PortedImageBackend, { hint: string; keyUrl?: string }> = {
+  cloudflare: {
+    hint: 'Free plan: 10,000 neurons per day. Enter your Account ID below, or use the full …/client/v4/accounts/<id> URL as the base URL.',
+    keyUrl: 'https://dash.cloudflare.com/profile/api-tokens',
+  },
+  nvidia: {
+    hint: 'Free with an NVIDIA Developer account (trial terms): about 40 requests per minute across all models.',
+    keyUrl: 'https://build.nvidia.com/settings/api-keys',
+  },
+  civitai: {
+    hint: 'Freemium: free-tier models cost no Buzz (daily quota, slower queue); others use Buzz. Models are AIR URNs — copy the AIR from the model page’s details box.',
+    keyUrl: 'https://civitai.com/user/account',
+  },
+  gemini: {
+    hint: 'Gemini image models and Imagen, through the native Google API.',
+    keyUrl: 'https://aistudio.google.com/apikey',
+  },
+  chat_image: {
+    hint: 'Image models reached through a chat-completions endpoint (e.g. OpenRouter): POST /images first, then chat completions.',
+    keyUrl: 'https://openrouter.ai/keys',
+  },
+  sdnext: {
+    hint: 'Local SD.Next server with the A1111-compatible API. No key needed; user:pass works for --api-auth.',
+  },
+};
 
 export function ImageProfileEditor({
   profile,
@@ -76,6 +123,52 @@ export function ImageProfileEditor({
     accent === 'crimson'
       ? 'bg-[#C83E4D] text-white'
       : 'bg-[#D99B3E] text-[#0B0B0D] font-semibold';
+
+  const selectBackend = (id: ImageBackendType) => {
+    const next: ImageProfileConfig = {
+      ...profile,
+      backend: id,
+      connection_id: connections.find((c) => c.backend === id)?.id,
+    };
+    // Fill a ported backend's fields with the provider defaults on first switch.
+    if (isPortedImageBackend(id) && !next.ported?.[id]) {
+      next.ported = { ...next.ported, [id]: defaultPortedConfig(id) };
+    }
+    onChange(next);
+  };
+
+  const backendButton = (b: { id: ImageBackendType; label: string }) => (
+    <button
+      key={b.id}
+      type="button"
+      onClick={() => selectBackend(b.id)}
+      className={`rounded-lg border px-2.5 py-2 text-xs transition-colors whitespace-nowrap ${
+        profile.backend === b.id
+          ? `border-transparent ${activeBtnClass}`
+          : 'border-[#282832] bg-[#141419] text-[#CFCBC0] hover:bg-[#1C1C23]'
+      }`}
+    >
+      {b.label}
+    </button>
+  );
+
+  // The ported backend's settings: provider defaults under the stored values.
+  const portedBackend = isPortedImageBackend(profile.backend) ? profile.backend : null;
+  const portedCfg: PortedImageConfig | null = portedBackend
+    ? { ...defaultPortedConfig(portedBackend), ...profile.ported?.[portedBackend] }
+    : null;
+
+  /** Merge a patch into profile.ported[backend] immutably. */
+  const updatePorted = (patch: Partial<PortedImageConfig>) => {
+    if (!portedBackend) return;
+    onChange({
+      ...profile,
+      ported: {
+        ...profile.ported,
+        [portedBackend]: { ...defaultPortedConfig(portedBackend), ...profile.ported?.[portedBackend], ...patch },
+      },
+    });
+  };
 
   const handleFetchA1111 = async () => {
     setFetchingCheckpoints(true);
@@ -133,27 +226,10 @@ export function ImageProfileEditor({
     <div className="space-y-4">
       <div>
         <span className="mb-1.5 block text-xs font-medium text-[#CFCBC0]">Image Backend</span>
-        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
-          {BACKENDS.map((b) => (
-            <button
-              key={b.id}
-              type="button"
-              onClick={() =>
-                onChange({
-                  ...profile,
-                  backend: b.id,
-                  connection_id: connections.find((c) => c.backend === b.id)?.id,
-                })
-              }
-              className={`rounded-lg border px-2.5 py-2 text-xs transition-colors whitespace-nowrap ${
-                profile.backend === b.id
-                  ? `border-transparent ${activeBtnClass}`
-                  : 'border-[#282832] bg-[#141419] text-[#CFCBC0] hover:bg-[#1C1C23]'
-              }`}
-            >
-              {b.label}
-            </button>
-          ))}
+        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">{BACKENDS.map(backendButton)}</div>
+        <div className="mt-2">
+          <span className="mb-1.5 block text-[11px] text-[#706D64]">More providers</span>
+          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">{PORTED_BACKENDS.map(backendButton)}</div>
         </div>
       </div>
 
@@ -784,6 +860,139 @@ export function ImageProfileEditor({
               className="mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-3 py-1.5 font-mono text-xs text-[#ECEAE4]"
             />
           </label>
+        </div>
+      )}
+
+      {portedBackend && portedCfg && (
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {!linked && (
+              <label className="block">
+                <span className="text-xs text-[#9C988D]">Base URL</span>
+                <input
+                  type="url"
+                  value={portedCfg.base_url}
+                  onChange={(e) => updatePorted({ base_url: e.target.value })}
+                  placeholder={defaultPortedConfig(portedBackend).base_url}
+                  className="mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-3 py-2 font-mono text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                />
+              </label>
+            )}
+            {!linked && (
+              <label className="block">
+                <span className="text-xs text-[#9C988D]">
+                  {portedBackend === 'sdnext' ? 'Login (user:pass, optional)' : 'API Key'}
+                </span>
+                <input
+                  type="password"
+                  value={portedCfg.api_key}
+                  onChange={(e) => updatePorted({ api_key: e.target.value })}
+                  placeholder={portedBackend === 'sdnext' ? 'user:pass (optional)' : 'Paste API key…'}
+                  className="mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-3 py-2 font-mono text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                />
+              </label>
+            )}
+            {portedBackend === 'cloudflare' && !linked && (
+              <label className="block sm:col-span-2">
+                <span className="text-xs text-[#9C988D]">Account ID</span>
+                <input
+                  type="text"
+                  value={portedCfg.account_id ?? ''}
+                  onChange={(e) => updatePorted({ account_id: e.target.value })}
+                  placeholder="32-character account ID"
+                  className="mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-3 py-2 font-mono text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                />
+                <span className="mt-1 block text-[11px] text-[#706D64]">
+                  Or use the full https://api.cloudflare.com/client/v4/accounts/&lt;id&gt; URL as the base URL instead.
+                </span>
+              </label>
+            )}
+            <label className="block">
+              <span className="flex items-center justify-between text-xs text-[#9C988D]">
+                Model
+                <button
+                  type="button"
+                  disabled={fetchingModels}
+                  onClick={handleFetchModels}
+                  className="inline-flex items-center gap-1 text-[11px] text-[#D99B3E] hover:underline disabled:opacity-50"
+                >
+                  {fetchingModels ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                  Fetch
+                </button>
+              </span>
+              <ModelCombobox
+                value={portedCfg.model}
+                onChange={(v) => updatePorted({ model: v })}
+                options={fetchedModels[portedBackend] ?? []}
+                placeholder="Model name"
+                ariaLabel={`${portedBackend} model`}
+              />
+            </label>
+          </div>
+
+          <div className={PORTED_CAPABILITIES[portedBackend].steps ? 'grid grid-cols-3 gap-2.5' : 'grid grid-cols-2 gap-2.5'}>
+            <label className="block">
+              <span className="text-xs text-[#9C988D]">Width</span>
+              <input
+                type="number"
+                step={64}
+                value={portedCfg.width}
+                onChange={(e) => updatePorted({ width: Number(e.target.value) || 1024 })}
+                className="mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-2.5 py-1.5 font-mono text-xs text-[#ECEAE4] tabular-nums"
+              />
+            </label>
+            <label className="block">
+              <span className="text-xs text-[#9C988D]">Height</span>
+              <input
+                type="number"
+                step={64}
+                value={portedCfg.height}
+                onChange={(e) => updatePorted({ height: Number(e.target.value) || 1024 })}
+                className="mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-2.5 py-1.5 font-mono text-xs text-[#ECEAE4] tabular-nums"
+              />
+            </label>
+            {PORTED_CAPABILITIES[portedBackend].steps && (
+              <label className="block">
+                <span className="text-xs text-[#9C988D]">Steps (empty = provider default)</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={portedCfg.steps ?? ''}
+                  placeholder="default"
+                  onChange={(e) =>
+                    updatePorted({ steps: e.target.value ? Math.max(1, Number(e.target.value) || 1) : undefined })
+                  }
+                  className="mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-2.5 py-1.5 font-mono text-xs text-[#ECEAE4] tabular-nums"
+                />
+              </label>
+            )}
+          </div>
+
+          {PORTED_CAPABILITIES[portedBackend].negative && (
+            <label className="block">
+              <span className="text-xs text-[#9C988D]">Negative Prompt</span>
+              <input
+                type="text"
+                value={portedCfg.negative_prompt}
+                onChange={(e) => updatePorted({ negative_prompt: e.target.value })}
+                className="mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-3 py-1.5 font-mono text-xs text-[#ECEAE4]"
+              />
+            </label>
+          )}
+
+          <p className="text-[11px] leading-relaxed text-[#706D64]">
+            {PORTED_HINTS[portedBackend].hint}{' '}
+            {PORTED_HINTS[portedBackend].keyUrl && (
+              <a
+                href={PORTED_HINTS[portedBackend].keyUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#D99B3E] hover:underline"
+              >
+                Get a key
+              </a>
+            )}
+          </p>
         </div>
       )}
 

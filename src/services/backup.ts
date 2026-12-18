@@ -228,6 +228,22 @@ export async function importCardFromFile(
 
   const text = new TextDecoder('utf-8').decode(bytes);
   const raw = JSON.parse(text) as Record<string, unknown>;
+  return importCardFromJsonObject(raw, fallbackAvatar, chooseType);
+}
+
+/**
+ * Import a card from an already-parsed JSON object (a V2/V3 spec or bare card data) — the
+ * exact path the JSON branch of importCardFromFile takes. The addon host's cards.save uses
+ * it so addon-made cards go through the same parsing and storing as a file import.
+ */
+export async function importCardFromJsonObject(
+  raw: Record<string, unknown>,
+  fallbackAvatar?: Blob,
+  chooseType?: ChooseImportType
+): Promise<{
+  card: StoryCard;
+  specLabel: string;
+}> {
   const parsed = parseImportedCardJson(raw);
   const card: StoryCard = {
     ...parsed,
