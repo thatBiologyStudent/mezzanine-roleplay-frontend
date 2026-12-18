@@ -128,20 +128,19 @@ fn rate_limited(res: &reqwest::Response) -> bool {
             == Some("0")
 }
 
-/// The latest release carrying exactly one .mzaddon asset. With `include_prerelease`,
-/// the first non-draft of the ten most recent releases (pre-releases included);
-/// otherwise GitHub's latest stable release.
+/// The latest release carrying exactly one .mzaddon asset. Both channels scan
+/// the ten most recent releases (drafts always skipped): stable takes the
+/// first non-prerelease release that has a .mzaddon asset, beta the first
+/// with one, pre-release or not. Scanning the list (instead of GitHub's
+/// releases/latest) keeps repos safe that also publish web or other
+/// releases without an addon file.
 pub async fn latest_release(
     owner: &str,
     repo: &str,
     include_prerelease: bool,
 ) -> Result<Release, String> {
     let base = api_base();
-    let url = if include_prerelease {
-        format!("{base}/repos/{owner}/{repo}/releases?per_page=10")
-    } else {
-        format!("{base}/repos/{owner}/{repo}/releases/latest")
-    };
+    let url = format!("{base}/repos/{owner}/{repo}/releases?per_page=10");
     let res = api_client()?
         .get(&url)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
@@ -164,36 +163,66 @@ pub async fn latest_release(
         .map_err(|e| format!("Could not read GitHub's answer: {e}"))?;
     let json: serde_json::Value = serde_json::from_str(&text)
         .map_err(|_| "GitHub's answer was not valid JSON.".to_string())?;
-    parse_release(&json, include_prerelease)
+    parse_release_list(&json, include_prerelease, &format!("{owner}/{repo}"))
 }
 
-/// Pick the release out of the API answer. Pure: unit-tested without network.
-fn parse_release(json: &serde_json::Value, include_prerelease: bool) -> Result<Release, String> {
-    let release = if include_prerelease {
-        let arr = json
-            .as_array()
-            .ok_or_else(|| "GitHub's answer had an unexpected shape.".to_string())?;
-        arr.iter()
-            .find(|r| r.get("draft").and_then(|d| d.as_bool()) == Some(false))
-            .ok_or_else(|| "No release found.".to_string())?
-    } else {
-        json
-    };
-    let tag = release
-        .get("tag_name")
-        .and_then(|t| t.as_str())
-        .unwrap_or("")
-        .to_string();
-    let prerelease = release
-        .get("prerelease")
-        .and_then(|p| p.as_bool())
-        .unwrap_or(false);
-    let asset = pick_asset(release)?;
-    Ok(Release {
-        tag,
-        prerelease,
-        asset,
-    })
+/// Does this release carry at least one .mzaddon asset?
+fn has_mzaddon_asset(release: &serde_json::Value) -> bool {
+    release
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .map(|assets| {
+            assets.iter().any(|a| {
+                a.get("name")
+                    .and_then(|n| n.as_str())
+                    .map(|n| n.ends_with(".mzaddon"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Pick the release out of the API answer (a list of the ten most recent
+/// releases). Drafts are always skipped; releases without a .mzaddon asset
+/// are skipped too, so repos that publish other things besides addons still
+/// resolve. A release that HAS addon files but is malformed (several, too
+/// large) surfaces its error instead of silently falling back to an older
+/// release. Pure: unit-tested without network.
+fn parse_release_list(
+    json: &serde_json::Value,
+    include_prerelease: bool,
+    repo_label: &str,
+) -> Result<Release, String> {
+    let arr = json
+        .as_array()
+        .ok_or_else(|| "GitHub's answer had an unexpected shape.".to_string())?;
+    for r in arr
+        .iter()
+        .filter(|r| r.get("draft").and_then(|d| d.as_bool()) == Some(false))
+    {
+        let prerelease = r
+            .get("prerelease")
+            .and_then(|p| p.as_bool())
+            .unwrap_or(false);
+        if !include_prerelease && prerelease {
+            continue;
+        }
+        if !has_mzaddon_asset(r) {
+            continue;
+        }
+        let asset = pick_asset(r)?;
+        let tag = r
+            .get("tag_name")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        return Ok(Release {
+            tag,
+            prerelease,
+            asset,
+        });
+    }
+    Err(format!("No release found for {repo_label}."))
 }
 
 /// The single asset whose name ends in .mzaddon; zero or several is an error.
@@ -310,16 +339,21 @@ pub fn verify_digest(bytes: &[u8], digest: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// The release tag as a hint only: a tag that parses as a semver (a leading `v` is
-/// stripped) not greater than the active version means "up to date" without
-/// downloading. An unparseable tag gives no hint — the downloaded manifest's
-/// version decides then.
+/// The release tag as a hint only: a tag whose version part (after an optional
+/// prefix ending in `v`, e.g. `v1.2.0` or `addon-v1.2.0`, or bare `1.2.0`)
+/// parses as a semver not greater than the active version means "up to date"
+/// without downloading. An unparseable tag gives no hint — the downloaded
+/// manifest's version decides then.
 pub fn tag_says_up_to_date(tag: &str, active_version: &str) -> bool {
-    let tag = tag.trim().trim_start_matches('v');
-    match (
-        parse_semver(tag),
-        parse_semver(active_version),
-    ) {
+    let tag = tag.trim();
+    // Try the whole tag first, then the suffix after each `v` (left to
+    // right), so a prefix like `addon-v` is stripped without breaking
+    // prerelease labels that themselves contain a `v`.
+    let parsed = parse_semver(tag).or_else(|| {
+        tag.match_indices('v')
+            .find_map(|(i, _)| parse_semver(&tag[i + 1..]))
+    });
+    match (parsed, parse_semver(active_version)) {
         (Some(t), Some(a)) => semver_cmp(&t, &a) != std::cmp::Ordering::Greater,
         _ => false,
     }
@@ -398,7 +432,7 @@ mod tests {
             asset("addon.mzaddon", 1024),
             asset("source.zip", 2048),
         ]));
-        let parsed = parse_release(&release, false).unwrap();
+        let parsed = parse_release_list(&json!([release]), false, "o/r").unwrap();
         assert_eq!(parsed.tag, "v1.2.0");
         assert_eq!(parsed.asset.name, "addon.mzaddon");
         assert_eq!(parsed.asset.size, 1024);
@@ -407,16 +441,47 @@ mod tests {
 
     #[test]
     fn pick_asset_rejects_zero_or_several() {
-        let none = release_json(json!([asset("source.zip", 1)]));
-        assert!(parse_release(&none, false).unwrap_err().contains("no .mzaddon"));
-        let two = release_json(json!([asset("a.mzaddon", 1), asset("b.mzaddon", 1)]));
-        assert!(parse_release(&two, false).unwrap_err().contains("several"));
+        // A release without an addon file is skipped; nothing qualifies.
+        let none = json!([release_json(json!([asset("source.zip", 1)]))]);
+        assert_eq!(
+            parse_release_list(&none, false, "o/r").unwrap_err(),
+            "No release found for o/r."
+        );
+        // A release with several addon files is a malformed release: error.
+        let two = json!([release_json(json!([asset("a.mzaddon", 1), asset("b.mzaddon", 1)]))]);
+        assert!(parse_release_list(&two, false, "o/r")
+            .unwrap_err()
+            .contains("several"));
     }
 
     #[test]
     fn pick_asset_enforces_the_size_cap() {
-        let big = release_json(json!([asset("addon.mzaddon", MAX_FILE_BYTES + 1)]));
-        assert!(parse_release(&big, false).unwrap_err().contains("too large"));
+        let big = json!([release_json(json!([asset("addon.mzaddon", MAX_FILE_BYTES + 1)]))]);
+        assert!(parse_release_list(&big, false, "o/r")
+            .unwrap_err()
+            .contains("too large"));
+    }
+
+    #[test]
+    fn stable_list_skips_prereleases_and_assetless_releases() {
+        let list = json!([
+            { "tag_name": "v3.0.0-web", "prerelease": false, "draft": false,
+              "assets": [asset("source.zip", 1)] },
+            { "tag_name": "v2.1.0-beta.1", "prerelease": true, "draft": false,
+              "assets": [asset("a.mzaddon", 1)] },
+            { "tag_name": "v2.0.0", "prerelease": false, "draft": false,
+              "assets": [asset("a.mzaddon", 1)] },
+            { "tag_name": "v1.0.0", "prerelease": false, "draft": false,
+              "assets": [asset("a.mzaddon", 1)] },
+        ]);
+        // Stable: first non-prerelease release that has an addon asset.
+        let stable = parse_release_list(&list, false, "o/r").unwrap();
+        assert_eq!(stable.tag, "v2.0.0");
+        assert!(!stable.prerelease);
+        // Beta: first release with an asset, pre-release or not.
+        let beta = parse_release_list(&list, true, "o/r").unwrap();
+        assert_eq!(beta.tag, "v2.1.0-beta.1");
+        assert!(beta.prerelease);
     }
 
     #[test]
@@ -427,14 +492,14 @@ mod tests {
             { "tag_name": "v2.0.0-rc1", "prerelease": true, "draft": false,
               "assets": [asset("a.mzaddon", 1)] },
         ]);
-        let parsed = parse_release(&list, true).unwrap();
+        let parsed = parse_release_list(&list, true, "o/r").unwrap();
         assert!(parsed.prerelease);
         assert_eq!(parsed.tag, "v2.0.0-rc1");
         // A list of only drafts is an error.
         let drafts = json!([
             { "tag_name": "v1", "draft": true, "assets": [asset("a.mzaddon", 1)] }
         ]);
-        assert!(parse_release(&drafts, true).is_err());
+        assert!(parse_release_list(&drafts, true, "o/r").is_err());
     }
 
     #[test]
@@ -460,6 +525,11 @@ mod tests {
         assert!(tag_says_up_to_date("v0.9.0", "1.0.0"));
         assert!(!tag_says_up_to_date("v1.1.0", "1.0.0"));
         assert!(!tag_says_up_to_date("v1.0.1", "1.0.0"));
+        // Prefixes ending in `v` are fine ("addon-v1.2.0").
+        assert!(tag_says_up_to_date("addon-v1.0.0", "1.0.0"));
+        assert!(tag_says_up_to_date("addon-v0.9.0", "1.0.0"));
+        assert!(!tag_says_up_to_date("addon-v1.1.0", "1.0.0"));
+        assert!(tag_says_up_to_date("dev-addon-v2.0.0-beta.1", "2.0.0-beta.1"));
         // Unparseable tags give no hint — the download decides.
         assert!(!tag_says_up_to_date("release-2024", "1.0.0"));
         assert!(!tag_says_up_to_date("v2", "1.0.0"));

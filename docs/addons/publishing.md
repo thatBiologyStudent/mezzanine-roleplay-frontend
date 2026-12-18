@@ -13,6 +13,11 @@ runs on any tag starting with `v`:
    `softprops/action-gh-release`.
 
 Tags with a `-` in them (like `v1.0.0-beta.1`) are marked as **pre-releases**.
+Tag prefixes are fine on the Mezzanine side: `v1.2.0`, `addon-v1.2.0` and bare
+`1.2.0` are all recognised when checking whether a release is newer (a prefix
+ending in `v` before the version is stripped). The template's own workflow
+expects `v` + the manifest version; a repo with its own workflow (like
+Dramatis's `addon-v*` tags) just has to attach exactly one `.mzaddon` asset.
 
 To publish manually instead: `npm run pack`, then create a GitHub release and
 attach the `.mzaddon` file yourself. Either way, the release must carry
@@ -22,9 +27,13 @@ on the installing side.
 ## How users install
 
 - **From GitHub:** Settings → Addons → Add an addon, with `owner/repo` or the
-  repo URL. Mezzanine fetches the latest release — or, for users who enabled
-  **Beta** on that addon, the newest non-draft release including pre-releases —
-  downloads the `.mzaddon` asset and shows the consent panel.
+  repo URL. Mezzanine scans the ten most recent releases (drafts skipped) and
+  takes the first one that carries a `.mzaddon` asset — for stable users the
+  first **non-pre-release** one, for users who enabled **Beta** on that addon
+  the first one including pre-releases. Releases without an addon file (web
+  releases, source-only tags) are skipped, so a repo can publish other things
+  alongside the addon. Mezzanine then downloads the `.mzaddon` asset and shows
+  the consent panel.
 - **From a file:** Settings → Addons → Install from file… with the `.mzaddon`.
 
 ## How updates reach users
@@ -37,7 +46,8 @@ auto-update on are checked — one at a time.
 For each addon:
 
 - If the release tag looks like a version not newer than the installed one,
-  the app skips the download entirely.
+  the app skips the download entirely. Tags may carry a prefix ending in `v`
+  before the version — `v1.2.0`, `addon-v1.2.0` and bare `1.2.0` all count.
 - Otherwise it downloads and inspects the new package. The manifest id must
   match, and the manifest must pass validation against the running app version
   (otherwise the user sees an "incompatible" note).
