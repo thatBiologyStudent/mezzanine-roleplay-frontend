@@ -18,6 +18,19 @@ export interface WhatsNewEntry {
 /** Newest first. */
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: '0.9.1',
+    title: 'Scenarios for alternative openings, and fixes',
+    items: [
+      {
+        text: 'Each alternative opening can have its own scenario. A chat that starts with that opening uses it instead of the card\'s scenario. Wyvern cards bring theirs along when imported.',
+        where: 'Card editor → Alternative openings → Scenario for this opening',
+      },
+      { text: 'Importing newer Wyvern cards no longer puts an alternative opening\'s scenario where its opening message should be.' },
+      { text: 'Fix Formatting on world openings now removes the old "Name:" speaker tags when it adds the [Name] sections.' },
+      { text: 'Asking the card wizard to change an alternative opening no longer overwrites the main opening. It can now edit, add and remove alternative openings.' },
+    ],
+  },
+  {
     version: '0.9.0',
     title: 'Beta: addons (Alembic and Dramatis inside Mezzanine) and more providers',
     items: [

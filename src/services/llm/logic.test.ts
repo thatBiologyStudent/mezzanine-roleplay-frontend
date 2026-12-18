@@ -8,6 +8,7 @@ import {
   openingScenePresence,
   assemblePromptMessages,
   buildForkedChatMessages,
+  buildGreetingMessages,
   FORMATTING_REMINDER,
   unwrapAsteriskNarration,
   getActiveBranchMessages,
@@ -476,4 +477,81 @@ test('messages sent per request caps the chat history, newest kept', () => {
   assert.ok(!capped.includes('third line') && !capped.includes('first line'));
   const all = sent(0);
   for (const line of ['first line', 'third line', 'fifth line']) assert.ok(all.includes(line), line);
+});
+
+test('buildGreetingMessages sets greeting_index before empty greetings are filtered out', () => {
+  let n = 0;
+  const msgs = buildGreetingMessages(
+    { name: 'Ashfall', first_message: 'Main', alternate_greetings: ['Alt one', '   ', 'Alt three'] },
+    'c1',
+    'Rowan',
+    1000,
+    () => `m${++n}`
+  );
+  assert.deepEqual(msgs.map((m) => m.content), ['Main', 'Alt one', 'Alt three']);
+  assert.deepEqual(
+    msgs.map((m) => m.greeting_index),
+    [0, 1, 3],
+    'the empty alternate in the middle does not shift the numbers'
+  );
+});
+
+function scenarioPromptCard(): StoryCard {
+  return {
+    id: 'b', type: 'character', name: 'Brian', description: 'A survivor.', personality: '',
+    scenario: 'CARD SCENARIO', first_message: 'Main opening',
+    alternate_greetings: ['Alt one opening', 'Alt two for {{user}}'],
+    alternate_greeting_scenarios: ['', 'ALT TWO SCENARIO'],
+    mes_example: '', system_prompt: '', visual_tags: '', lorebook: [],
+    npcs: [], tags: [], created_at: 0, updated_at: 0,
+  };
+}
+
+function scenarioPromptChat(): ChatSession {
+  return {
+    id: 'c', card_id: 'b', title: 't', persona_id: 'p', active_leaf_id: null, active_children: {},
+    authors_note: '', authors_note_depth: 2, scan_depth: 4, memory_interval: 8, summary_interval: 12,
+    last_memory_msg_count: 0, last_summary_msg_count: 0, rolling_summary: '', auto_visualize_every: 0,
+    spicy_override: 'inherit', created_at: 0, updated_at: 0,
+  } as ChatSession;
+}
+
+function scenarioPromptSys(root: ChatMessage): string {
+  const persona: UserPersona = { id: 'p', name: 'Rowan', bio: '', created_at: 0 };
+  return assemblePromptMessages({
+    card: scenarioPromptCard(),
+    chat: scenarioPromptChat(),
+    branchMessages: [root],
+    memories: [],
+    persona,
+    contextBudget: 8000,
+    maxTokens: 400,
+  }).messages[0].content;
+}
+
+test('assemblePromptMessages uses the opening scenario of the root greeting (greeting_index 2)', () => {
+  const sys = scenarioPromptSys({
+    id: 'm1', chat_id: 'c', parent_id: null, role: 'assistant', content: 'Alt two for Rowan',
+    greeting_index: 2, created_at: 1, updated_at: 1,
+  });
+  assert.ok(sys.includes('ALT TWO SCENARIO'));
+  assert.ok(!sys.includes('CARD SCENARIO'), 'the card scenario is replaced');
+});
+
+test('assemblePromptMessages falls back to the card scenario when the opening scenario is empty', () => {
+  const sys = scenarioPromptSys({
+    id: 'm1', chat_id: 'c', parent_id: null, role: 'assistant', content: 'Alt one opening',
+    greeting_index: 1, created_at: 1, updated_at: 1,
+  });
+  assert.ok(sys.includes('CARD SCENARIO'));
+  assert.ok(!sys.includes('ALT TWO SCENARIO'));
+});
+
+test('assemblePromptMessages matches an old chat without greeting_index by the root content', () => {
+  const sys = scenarioPromptSys({
+    id: 'm1', chat_id: 'c', parent_id: null, role: 'assistant', content: 'Alt two for Rowan',
+    created_at: 1, updated_at: 1,
+  });
+  assert.ok(sys.includes('ALT TWO SCENARIO'), 'matched after {{user}} macro replacement');
+  assert.ok(!sys.includes('CARD SCENARIO'));
 });

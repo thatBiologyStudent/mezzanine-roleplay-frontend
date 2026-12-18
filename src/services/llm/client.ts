@@ -1074,6 +1074,10 @@ export interface WizardCardDraft {
   personality: string;
   scenario: string;
   first_message: string;
+  /** Other ways to open the story; edited by number in the refine plan. */
+  alternate_greetings?: string[];
+  /** Per-opening scenarios, aligned by index with alternate_greetings; '' = card's scenario. */
+  alternate_greeting_scenarios?: string[];
   mes_example: string;
   system_prompt: string;
   visual_tags: string;
@@ -1386,6 +1390,96 @@ function withoutNameLines(text: string, names: string[]): string {
     .join('\n');
 }
 
+/** Shape of an old-style speaker line: a short prefix, a colon, then spaces/tabs and the text. */
+const NAME_LINE_RE = /^([^:\n"*]{1,60}):[ \t]+(.*)$/;
+
+/** Known speakers for prefix matching: the given names plus Narrator. */
+function knownSpeakers(names: string[]): string[] {
+  return [...names.map((n) => n.trim()).filter(Boolean), 'Narrator'];
+}
+
+/**
+ * The canonical speaker behind a "Name: " prefix, or null when it matches no known
+ * speaker. Matches the full name (case-insensitive) or the first word (3+ letters)
+ * of exactly one known name, so "Ilsa:" means Ilsa Harrow when no other known name
+ * starts with Ilsa. {{user}} and unknown names never match.
+ */
+function nameLineSpeaker(prefix: string, names: string[]): string | null {
+  const p = prefix.trim().toLowerCase();
+  if (!p) return null;
+  const known = knownSpeakers(names);
+  const full = known.find((n) => n.toLowerCase() === p);
+  if (full) return full;
+  const firstWord = known.filter((n) => {
+    const w = n.split(/\s+/)[0].toLowerCase();
+    return w.length >= 3 && w === p;
+  });
+  return firstWord.length === 1 ? firstWord[0] : null;
+}
+
+/** True when any line starts with a known speaker's "Name: " prefix. */
+export function hasNameLines(text: string, names: string[]): boolean {
+  return text.split('\n').some((line) => {
+    const m = line.match(NAME_LINE_RE);
+    return m !== null && nameLineSpeaker(m[1], names) !== null;
+  });
+}
+
+/** The speaker of a line that is only a `[Name]` marker, or null. */
+function markerSpeaker(line: string): string | null {
+  const m = line.trim().match(/^\[([^\]]+)\]$/);
+  return m ? m[1].trim() : null;
+}
+
+/**
+ * Turn old-style "Name: " speaker prefixes into `[Name]` marker sections. Known
+ * speakers are the given names plus Narrator; a prefix matches the full name or the
+ * first word (3+ letters) of exactly one known name. Marker lines are kept and set
+ * the current speaker; a prefixed line loses its prefix and gets a marker when its
+ * speaker changes; plain lines are kept, and leading prose before any speaker gets
+ * a [Narrator] marker. {{user}} and unknown names are never touched. Text with no
+ * prefix and no marker at all is returned unchanged.
+ */
+export function nameLinesToSections(text: string, names: string[]): string {
+  const lines = text.split('\n');
+  if (!hasNameLines(text, names) && !lines.some((l) => markerSpeaker(l) !== null)) return text;
+  const out: string[] = [];
+  let current: string | null = null;
+  const pushMarker = (speaker: string) => {
+    if (out.length > 0 && out[out.length - 1].trim() !== '') out.push('');
+    out.push(`[${speaker}]`);
+  };
+  for (const line of lines) {
+    const marker = markerSpeaker(line);
+    if (marker !== null) {
+      out.push(line);
+      current = marker;
+      continue;
+    }
+    const m = line.match(NAME_LINE_RE);
+    if (m) {
+      const speaker = nameLineSpeaker(m[1], names);
+      if (speaker === null) {
+        // {{user}} and unknown names are never touched.
+        out.push(line);
+        continue;
+      }
+      if (current === null || current.toLowerCase() !== speaker.toLowerCase()) {
+        pushMarker(speaker);
+        current = speaker;
+      }
+      out.push(m[2]);
+      continue;
+    }
+    if (current === null && line.trim() !== '') {
+      pushMarker('Narrator');
+      current = 'Narrator';
+    }
+    out.push(line);
+  }
+  return out.join('\n');
+}
+
 function sameProse(original: string, formatted: string): boolean {
   const before = wordsOf(original);
   const after = wordsOf(
@@ -1489,15 +1583,17 @@ export async function ensureSpeakerSections(params: {
   text: string;
   names: string[];
   signal?: AbortSignal;
-  /** Imported chats: lines start with "Name: " for whoever speaks. Use them, drop the prefix. */
+  /** Imported chats: lines start with "Name: " for whoever speaks. Use them, drop the prefix. Default: auto-detected from the text. */
   nameLines?: boolean;
   /** Used instead of the simple-rule guess when the model fails or changes the wording. */
   fallback?: string;
 }): Promise<{ text: string; method: 'already' | 'model' | 'heuristic' }> {
   const source = unfenceInlineCode(params.text).trim();
-  if (!source || hasSpeakerSections(source)) return { text: source, method: 'already' };
   const names = params.names.map((n) => n.trim()).filter(Boolean);
-  const nameLineRule = params.nameLines ? SPEAKER_NAME_LINES_RULE : '';
+  const nameLines = params.nameLines ?? hasNameLines(source, names);
+  if (!source) return { text: source, method: 'already' };
+  if (hasSpeakerSections(source)) return { text: nameLinesToSections(source, names), method: 'already' };
+  const nameLineRule = nameLines ? SPEAKER_NAME_LINES_RULE : '';
   try {
     const raw = await completeText({
       baseUrl: params.baseUrl,
@@ -1519,13 +1615,15 @@ export async function ensureSpeakerSections(params: {
       ],
     });
     const formatted = unfenceInlineCode(cleanFieldText(raw, 'Scene'));
-    const compareTo = params.nameLines ? withoutNameLines(source, names) : source;
-    if (hasSpeakerSections(formatted) && sameProse(compareTo, formatted)) return { text: formatted, method: 'model' };
+    const compareTo = nameLines ? withoutNameLines(source, names) : source;
+    if (hasSpeakerSections(formatted) && sameProse(compareTo, formatted))
+      return { text: nameLinesToSections(formatted, names), method: 'model' };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
     if (params.signal?.aborted) throw err;
   }
-  return { text: params.fallback ?? heuristicSpeakerSections(source, names), method: 'heuristic' };
+  const base = params.fallback ?? (nameLines ? source : heuristicSpeakerSections(source, names));
+  return { text: nameLinesToSections(base, names), method: 'heuristic' };
 }
 
 /** Plain-text field answers sometimes come wrapped in fences, quotes or a "Field:" heading. */

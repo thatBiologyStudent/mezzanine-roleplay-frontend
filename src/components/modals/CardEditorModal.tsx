@@ -150,6 +150,8 @@ export function CardEditorModal({
     personality: draft.personality,
     scenario: draft.scenario,
     first_message: draft.first_message,
+    alternate_greetings: draft.alternate_greetings ?? [],
+    alternate_greeting_scenarios: draft.alternate_greeting_scenarios,
     mes_example: draft.mes_example,
     system_prompt: draft.system_prompt,
     visual_tags: draft.visual_tags,
@@ -249,6 +251,8 @@ export function CardEditorModal({
         personality: generated.personality || prev.personality,
         scenario: generated.scenario || prev.scenario,
         first_message: generated.first_message || prev.first_message,
+        alternate_greetings: generated.alternate_greetings ?? prev.alternate_greetings,
+        alternate_greeting_scenarios: generated.alternate_greeting_scenarios ?? prev.alternate_greeting_scenarios,
         mes_example: generated.mes_example || prev.mes_example,
         system_prompt: generated.system_prompt || prev.system_prompt,
         visual_tags: generated.visual_tags || prev.visual_tags,
@@ -373,6 +377,15 @@ export function CardEditorModal({
           alternate_greetings: (prev.alternate_greetings ?? []).map((g, i) => (i === idx ? output : g)),
         }))
     );
+
+  /** Scenario text of one alternative opening; pads the list so it stays aligned by index. */
+  const setGreetingScenario = (idx: number, value: string) =>
+    setDraft((prev) => {
+      const scenarios = (prev.alternate_greeting_scenarios ?? []).slice();
+      while (scenarios.length < (prev.alternate_greetings ?? []).length) scenarios.push('');
+      scenarios[idx] = value;
+      return { ...prev, alternate_greeting_scenarios: scenarios };
+    });
 
   /** Menu entries for a field; world scenes get Add Speaker Tags. Fix Formatting has its own button. */
   const assistOptions = (key: string): Array<{ id: AssistAction; label: string }> => {
@@ -590,13 +603,23 @@ export function CardEditorModal({
       .split(',')
       .map((t) => t.trim())
       .filter(Boolean);
+    // Empty greetings are dropped on save; their scenarios go with the same indices.
+    const keptGreetings = (draft.alternate_greetings ?? [])
+      .map((g, i) => ({ g, i }))
+      .filter(({ g }) => g.trim());
+    const keptScenarios = keptGreetings.map(({ i }) => (draft.alternate_greeting_scenarios ?? [])[i] ?? '');
     const finalized: StoryCard = {
       ...draft,
       name: draft.name.trim(),
       tags: cleanTags,
-      alternate_greetings: (draft.alternate_greetings ?? []).filter((g) => g.trim()),
+      alternate_greetings: keptGreetings.map(({ g }) => g),
       updated_at: Date.now(),
     };
+    if (keptScenarios.some((s) => s.trim())) {
+      finalized.alternate_greeting_scenarios = keptScenarios;
+    } else {
+      delete finalized.alternate_greeting_scenarios;
+    }
     try {
       await onSave(finalized, effectiveIsNew);
     } catch (err) {
@@ -937,7 +960,12 @@ export function CardEditorModal({
               <button
                 type="button"
                 onClick={() =>
-                  setDraft((prev) => ({ ...prev, alternate_greetings: [...(prev.alternate_greetings ?? []), ''] }))
+                  setDraft((prev) => {
+                    const greetings = [...(prev.alternate_greetings ?? []), ''];
+                    const scenarios = (prev.alternate_greeting_scenarios ?? []).slice();
+                    while (scenarios.length < greetings.length) scenarios.push('');
+                    return { ...prev, alternate_greetings: greetings, alternate_greeting_scenarios: scenarios };
+                  })
                 }
                 className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#2A2A34] bg-[#18181F] px-2.5 py-1.5 text-xs text-[#CFCBC0] hover:text-[#ECEAE4]"
               >
@@ -946,38 +974,49 @@ export function CardEditorModal({
               </button>
             </div>
             {(draft.alternate_greetings ?? []).map((greeting, idx) => (
-              <div key={idx} className="flex items-start gap-2">
-                <textarea
-                  value={greeting}
-                  rows={3}
-                  aria-label={`Alternate opening ${idx + 2}`}
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      alternate_greetings: (prev.alternate_greetings ?? []).map((g, i) =>
-                        i === idx ? e.target.value : g
-                      ),
-                    }))
-                  }
-                  placeholder={`Opening ${idx + 2}…`}
-                  className="min-w-0 flex-1 rounded-lg border border-[#2A2A34] bg-[#0E0E12] p-2.5 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#6B6860] focus:border-[#D99B3E] focus:outline-none"
-                />
-                <div className="flex shrink-0 flex-col items-end gap-1">
-                {renderAssistButton(`alt-${idx}`, (action) => handleAltAssist(idx, action))}
-                <button
-                  type="button"
-                  onClick={() =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      alternate_greetings: (prev.alternate_greetings ?? []).filter((_, i) => i !== idx),
-                    }))
-                  }
-                  aria-label={`Remove alternate opening ${idx + 2}`}
-                  className="rounded p-1.5 text-[#706D64] hover:bg-white/5 hover:text-[#E36574]"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+              <div key={idx} className="space-y-1.5">
+                <div className="flex items-start gap-2">
+                  <textarea
+                    value={greeting}
+                    rows={3}
+                    aria-label={`Alternate opening ${idx + 2}`}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        alternate_greetings: (prev.alternate_greetings ?? []).map((g, i) =>
+                          i === idx ? e.target.value : g
+                        ),
+                      }))
+                    }
+                    placeholder={`Opening ${idx + 2}…`}
+                    className="min-w-0 flex-1 rounded-lg border border-[#2A2A34] bg-[#0E0E12] p-2.5 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#6B6860] focus:border-[#D99B3E] focus:outline-none"
+                  />
+                  <div className="flex shrink-0 flex-col items-end gap-1">
+                  {renderAssistButton(`alt-${idx}`, (action) => handleAltAssist(idx, action))}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        alternate_greetings: (prev.alternate_greetings ?? []).filter((_, i) => i !== idx),
+                        alternate_greeting_scenarios: (prev.alternate_greeting_scenarios ?? []).filter((_, i) => i !== idx),
+                      }))
+                    }
+                    aria-label={`Remove alternate opening ${idx + 2}`}
+                    className="rounded p-1.5 text-[#706D64] hover:bg-white/5 hover:text-[#E36574]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                  </div>
                 </div>
+                <textarea
+                  value={draft.alternate_greeting_scenarios?.[idx] ?? ''}
+                  rows={2}
+                  aria-label={`Scenario for alternate opening ${idx + 2}`}
+                  onChange={(e) => setGreetingScenario(idx, e.target.value)}
+                  placeholder="Optional: replaces the card's scenario when a chat starts with this opening"
+                  className="w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] p-2 text-[11px] leading-relaxed text-[#ECEAE4] placeholder-[#6B6860] focus:border-[#D99B3E] focus:outline-none"
+                />
               </div>
             ))}
           </section>
