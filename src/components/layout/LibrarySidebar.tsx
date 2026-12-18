@@ -28,6 +28,9 @@ export interface SidebarAddon {
   iconUrl?: string;
 }
 
+/** localStorage key for the Addons section collapse state — per device, never synced. */
+const ADDONS_EXPANDED_KEY = 'foliorp.sidebarAddonsExpanded';
+
 interface LibrarySidebarProps {
   cards: StoryCard[];
   chats: ChatSession[];
@@ -88,6 +91,24 @@ export function LibrarySidebar({
   const [filterType, setFilterType] = useState<'all' | CardType>('all');
   const [newCardMenuOpen, setNewCardMenuOpen] = useState(false);
   const hasAddonNewCards = (addonNewCards?.length ?? 0) > 0;
+  // Addons section collapse state, persisted per device like the other small UI
+  // prefs (foliorp.* localStorage keys). Default: expanded.
+  const [addonsExpanded, setAddonsExpanded] = useState(() => {
+    try {
+      return localStorage.getItem(ADDONS_EXPANDED_KEY) !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const toggleAddonsExpanded = () =>
+    setAddonsExpanded((v) => {
+      try {
+        localStorage.setItem(ADDONS_EXPANDED_KEY, v ? '0' : '1');
+      } catch {
+        // Ignore: the choice just won't persist.
+      }
+      return !v;
+    });
 
   const filteredCards = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -485,32 +506,79 @@ export function LibrarySidebar({
       )}
       {addons && addons.length > 0 && (
         <div className="border-t border-[#23232B] px-2.5 py-2">
-          <div className="mb-1 px-2 text-[11px] font-medium uppercase tracking-wide text-[#9C988D]">Addons</div>
-          <ul className="space-y-0.5">
-            {addons.map((addon) => (
-              <li key={addon.id}>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onOpenAddon?.(addon.id);
-                    onCloseMobile?.();
-                  }}
-                  className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
-                    addon.id === activeAddonId
-                      ? 'bg-[#1D1D24] text-[#ECEAE4]'
-                      : 'text-[#CFCBC0] hover:bg-[#15151B] hover:text-[#ECEAE4]'
-                  }`}
-                >
-                  {addon.iconUrl ? (
-                    <img src={addon.iconUrl} alt="" className="h-4 w-4 shrink-0 rounded object-cover" />
-                  ) : (
-                    <Puzzle className="h-4 w-4 shrink-0 text-[#D99B3E]" aria-hidden="true" />
-                  )}
-                  <span className="truncate text-xs font-medium">{addon.name}</span>
-                </button>
-              </li>
-            ))}
-          </ul>
+          <button
+            type="button"
+            onClick={toggleAddonsExpanded}
+            aria-expanded={addonsExpanded}
+            aria-controls="sidebar-addons-panel"
+            className="mb-1 flex w-full items-center gap-1 rounded-md px-2 py-1 text-left text-[11px] font-medium uppercase tracking-wide text-[#9C988D] transition-colors hover:bg-[#15151B] hover:text-[#ECEAE4]"
+          >
+            <span className="truncate">
+              Addons · {addons.length}
+            </span>
+            <ChevronDown
+              className={`ml-auto h-3.5 w-3.5 shrink-0 transition-transform ${addonsExpanded ? '' : '-rotate-90'}`}
+              aria-hidden="true"
+            />
+          </button>
+          <div id="sidebar-addons-panel">
+            {addonsExpanded ? (
+              // Capped at about five rows; a longer list scrolls instead of
+              // pushing the footer down.
+              <ul className="max-h-[9.5rem] space-y-0.5 overflow-y-auto">
+                {addons.map((addon) => (
+                  <li key={addon.id}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onOpenAddon?.(addon.id);
+                        onCloseMobile?.();
+                      }}
+                      className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
+                        addon.id === activeAddonId
+                          ? 'bg-[#1D1D24] text-[#ECEAE4]'
+                          : 'text-[#CFCBC0] hover:bg-[#15151B] hover:text-[#ECEAE4]'
+                      }`}
+                    >
+                      {addon.iconUrl ? (
+                        <img src={addon.iconUrl} alt="" className="h-4 w-4 shrink-0 rounded object-cover" />
+                      ) : (
+                        <Puzzle className="h-4 w-4 shrink-0 text-[#D99B3E]" aria-hidden="true" />
+                      )}
+                      <span className="truncate text-xs font-medium">{addon.name}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              // Collapsed: one compact wrapping row of icon-only buttons.
+              <div className="flex flex-wrap gap-1">
+                {addons.map((addon) => (
+                  <button
+                    key={addon.id}
+                    type="button"
+                    title={addon.name}
+                    aria-label={addon.name}
+                    onClick={() => {
+                      onOpenAddon?.(addon.id);
+                      onCloseMobile?.();
+                    }}
+                    className={`flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+                      addon.id === activeAddonId
+                        ? 'bg-[#1D1D24] text-[#ECEAE4]'
+                        : 'text-[#CFCBC0] hover:bg-[#15151B] hover:text-[#ECEAE4]'
+                    }`}
+                  >
+                    {addon.iconUrl ? (
+                      <img src={addon.iconUrl} alt="" className="h-4 w-4 rounded object-cover" />
+                    ) : (
+                      <Puzzle className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
       <div className="border-t border-[#23232B] px-2.5 py-1.5">

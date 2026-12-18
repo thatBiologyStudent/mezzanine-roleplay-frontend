@@ -3,8 +3,16 @@ import assert from 'node:assert/strict';
 import { BridgeError, type HandlerContext } from '../bridge';
 import { METHOD_PERMISSIONS } from '../protocol';
 import { createApiHandlers, createProgressEmitter, withTimeout } from './index';
-import type { AddonHostDeps } from './deps';
+import type { AddonHostDeps, CardImageEntry } from './deps';
 import type { ImageBackend } from '../../image/backends/types';
+import { normalizeSettings } from '../../../db';
+import type { AppSettings, ImageConnection, SavedImageModel, SavedTextModel, TextConnection } from '../../../types';
+import {
+  imageConnectionModels,
+  savedImageModelConnection,
+  savedTextModelConnection,
+  textConnectionModels,
+} from '../hostDeps';
 
 const PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 const PNG_DATA_URL = `data:image/png;base64,${PNG_B64}`;
@@ -67,7 +75,9 @@ function fakeDepsV2(overrides: Partial<AddonHostDeps> = {}) {
     listCards: async () => [],
     getCard: async () => null,
     saveCard: async () => ({ id: 'x', created: true }),
-    setPortrait: async () => {},
+    setPortrait: async (id, image) => {
+      record('setPortrait', { id, size: image.size });
+    },
     listPersonas: async () => [],
     currentChat: async () => null,
     storageGet: async () => null,
@@ -82,8 +92,15 @@ function fakeDepsV2(overrides: Partial<AddonHostDeps> = {}) {
     listTextConnections: async () => {
       record('listTextConnections', null);
       return [
-        { id: 'c1', name: 'Main', preset: 'openrouter', isDefault: true },
-        { id: 'c2', name: 'Second', preset: 'custom', isDefault: false },
+        {
+          id: 'c1',
+          name: 'Main',
+          preset: 'openrouter',
+          isDefault: true,
+          models: [{ id: 'gpt-1', label: 'GPT 1' }],
+          defaultModel: 'gpt-1',
+        },
+        { id: 'c2', name: 'Second', preset: 'custom', isDefault: false, models: [] },
       ];
     },
     listTextModels: async (connectionId) => {
@@ -101,7 +118,17 @@ function fakeDepsV2(overrides: Partial<AddonHostDeps> = {}) {
     },
     listImageConnections: async () => {
       record('listImageConnections', null);
-      return [{ id: 'ic1', name: 'Local', backend: 'a1111', capabilities: FULL_CAPABILITIES, isDefault: true }];
+      return [
+        {
+          id: 'ic1',
+          name: 'Local',
+          backend: 'a1111',
+          capabilities: FULL_CAPABILITIES,
+          isDefault: true,
+          models: [{ id: 'sdxl', label: 'SDXL' }],
+          defaultModel: 'sdxl',
+        },
+      ];
     },
     imageEngine: async (args) => {
       record('imageEngine', args);
@@ -126,16 +153,50 @@ function fakeDepsV2(overrides: Partial<AddonHostDeps> = {}) {
       record('blobsUsage', addonId);
       return { used: 1024, quota: 2 * 1024 * 1024 * 1024 };
     },
+    cardImages: async (args) => {
+      record('cardImages', args);
+      const cardNpc: CardImageEntry = {
+        id: 'n1',
+        name: 'Kaelen',
+        description: 'Cartographer',
+        visualTags: 'tall, grey cloak',
+        image: pngBlob(),
+        source: 'card',
+      };
+      const entries: CardImageEntry[] = [cardNpc];
+      if (args.includeChat) {
+        entries.push({
+          id: 'n2',
+          name: 'Maren',
+          description: 'Lantern-keeper',
+          source: 'chat',
+          chatId: 'ch1',
+          chatTitle: 'The Long Night',
+        });
+      }
+      return {
+        portrait: pngBlob(),
+        npcs: entries,
+        locations: [{ id: 'loc1', name: 'Lantern Steps', description: 'Stairs.', source: 'card' }],
+      };
+    },
+    setCardImage: async (args) => {
+      record('setCardImage', { ...args, image: `<blob ${args.image.size}B>` });
+    },
     ...overrides,
   };
   return { deps, calls, engine };
 }
 
-function makeCtx(events: { name: string; data: unknown }[] = [], signal?: AbortSignal): HandlerContext {
+function makeCtx(
+  events: { name: string; data: unknown }[] = [],
+  signal?: AbortSignal,
+  permissions?: string[]
+): HandlerContext {
   return {
     addon: {
       id: 'dev.test.addon',
-      permissions: ['llm.chat', 'images.generate', 'cards.read', 'cards.write', 'personas.read', 'chat.read'],
+      permissions: permissions ?? ['llm.chat', 'images.generate', 'cards.read', 'cards.write', 'personas.read', 'chat.read'],
       network: [],
     },
     context: null,
@@ -175,6 +236,8 @@ test('v2 methods map to existing permissions; blobs need none', () => {
   for (const m of ['blobs.put', 'blobs.get', 'blobs.remove', 'blobs.list', 'blobs.usage']) {
     assert.equal(METHOD_PERMISSIONS[m], null, m);
   }
+  assert.equal(METHOD_PERMISSIONS['cards.images'], 'cards.read');
+  assert.equal(METHOD_PERMISSIONS['cards.setImage'], 'cards.write');
 });
 
 // ---- Text ----
@@ -692,4 +755,294 @@ test('withTimeout aborts after the deadline and reports timedOut; external abort
   assert.equal(scope2.signal.aborted, true);
   assert.equal(scope2.timedOut(), false);
   scope2.cancel();
+});
+
+// ---- Saved models on the connection lists ----
+
+function textConn(id: string, baseUrl: string, apiKey = ''): TextConnection {
+  return { id, name: id, preset: 'custom', base_url: baseUrl, api_key: apiKey };
+}
+
+function savedText(overrides: Partial<SavedTextModel> & { id: string; model: string }): SavedTextModel {
+  return { label: '', preset: 'custom', base_url: '', api_key: '', ...overrides };
+}
+
+function imageConn(id: string, backend: ImageConnection['backend'], baseUrl: string): ImageConnection {
+  return { id, name: id, backend, base_url: baseUrl, api_key: '' };
+}
+
+function savedImage(
+  overrides: Partial<SavedImageModel> & { id: string; model: string; backend: SavedImageModel['backend'] }
+): SavedImageModel {
+  return { label: '', ...overrides };
+}
+
+/**
+ * Settings with fields overridden after normalizeSettings, so legacy entries
+ * (no connection_id) stay legacy — settings derivation would link them to a
+ * connection and hide the legacy code paths these tests exercise.
+ */
+function settingsWith(overrides: Partial<AppSettings>): AppSettings {
+  return { ...normalizeSettings({}), ...overrides };
+}
+
+test('connection lists carry the saved models and the task default', async () => {
+  const { deps } = fakeDepsV2();
+  const handlers = createApiHandlers(deps);
+  const text = (await handlers['llm.connections']({}, makeCtx())) as {
+    id: string;
+    models: unknown[];
+    defaultModel?: string;
+  }[];
+  assert.deepEqual(text[0].models, [{ id: 'gpt-1', label: 'GPT 1' }]);
+  assert.equal(text[0].defaultModel, 'gpt-1');
+  assert.deepEqual(text[1].models, []);
+  assert.equal(text[1].defaultModel, undefined);
+  const images = (await handlers['images.connections']({}, makeCtx())) as {
+    id: string;
+    models: unknown[];
+    defaultModel?: string;
+  }[];
+  assert.deepEqual(images[0].models, [{ id: 'sdxl', label: 'SDXL' }]);
+  assert.equal(images[0].defaultModel, 'sdxl');
+});
+
+test('saved text models attach per connection; legacy entries resolve by URL + key', () => {
+  const settings = settingsWith({
+    text_connections: [textConn('c1', 'https://api.openai.com/v1', 'k1'), textConn('c2', 'https://openrouter.ai/api/v1')],
+    saved_text_models: [
+      savedText({ id: 'm1', connection_id: 'c1', model: 'gpt-4o', label: 'GPT 4o' }),
+      // The connection was removed: nothing to attach to.
+      savedText({ id: 'm2', connection_id: 'gone', model: 'gpt-3.5', label: 'Old' }),
+      // Legacy (no connection_id): trailing slash normalized, empty key matches c2.
+      savedText({ id: 'm3', base_url: 'https://openrouter.ai/api/v1/', model: 'mixtral', label: '' }),
+      // Legacy with a key: matches the connection with the same key.
+      savedText({ id: 'm4', base_url: 'https://api.openai.com/v1', api_key: 'k1', model: 'gpt-4o-mini', label: 'Mini' }),
+      // Legacy that matches no listed connection: left out.
+      savedText({ id: 'm5', base_url: 'https://elsewhere.example.com/v1', api_key: 'k9', model: 'local-1', label: 'Local' }),
+    ],
+    task_models: { chat: 'm1' },
+  });
+  const models = textConnectionModels(settings);
+  assert.deepEqual(models.c1.models, [
+    { id: 'gpt-4o', label: 'GPT 4o' },
+    { id: 'gpt-4o-mini', label: 'Mini' },
+  ]);
+  assert.equal(models.c1.defaultModel, 'gpt-4o', 'the chat task default, on this connection');
+  assert.deepEqual(models.c2.models, [{ id: 'mixtral', label: 'mixtral' }], 'empty label falls back to the model');
+  assert.equal(models.c2.defaultModel, undefined);
+  assert.deepEqual(Object.keys(models).sort(), ['c1', 'c2'], 'm2 and m5 are left out');
+});
+
+test('savedTextModelConnection: a legacy key matches only the same or an empty key', () => {
+  const settings = settingsWith({
+    text_connections: [textConn('c1', 'https://a.example.com', 'k1'), textConn('c2', 'https://a.example.com')],
+  });
+  assert.equal(
+    savedTextModelConnection(settings, savedText({ id: 'x', base_url: 'https://a.example.com', api_key: 'k1', model: 'm' })),
+    'c1'
+  );
+  assert.equal(
+    savedTextModelConnection(settings, savedText({ id: 'x', base_url: 'https://a.example.com', api_key: 'nope', model: 'm' })),
+    'c2',
+    'c1 keeps its own key; c2 has none and is matched'
+  );
+  assert.equal(
+    savedTextModelConnection(settings, savedText({ id: 'x', base_url: 'https://b.example.com', model: 'm' })),
+    undefined
+  );
+});
+
+test('saved image models attach per connection; legacy ones follow the default connection', () => {
+  const base = normalizeSettings({});
+  const settings = settingsWith({
+    image_connections: [imageConn('ic1', 'a1111', 'http://127.0.0.1:7860'), imageConn('ic2', 'sogni', 'https://api.sogni.ai/v1')],
+    image_profile: { ...base.image_profile, backend: 'a1111', connection_id: 'ic1' },
+    saved_image_models: [
+      savedImage({ id: 's1', connection_id: 'ic2', backend: 'sogni', model: 'sogni-xl', label: 'Sogni XL' }),
+      // The connection was removed: left out.
+      savedImage({ id: 's2', connection_id: 'gone', backend: 'a1111', model: 'old', label: 'Old' }),
+      // Legacy: belongs to the default image connection when the backend matches.
+      savedImage({ id: 's3', backend: 'a1111', model: 'sdxl', label: 'SDXL' }),
+      // Legacy with a backend the default connection does not have: left out.
+      savedImage({ id: 's4', backend: 'comfyui', model: 'wf', label: '' }),
+    ],
+    // The image task default is the legacy a1111 model, so the default image
+    // connection stays ic1 and defaultModel lands there.
+    task_models: { image: 's3' },
+  });
+  const models = imageConnectionModels(settings);
+  assert.deepEqual(models.ic1.models, [{ id: 'sdxl', label: 'SDXL' }]);
+  assert.equal(models.ic1.defaultModel, 'sdxl', 'the image task default, on this connection');
+  assert.deepEqual(models.ic2.models, [{ id: 'sogni-xl', label: 'Sogni XL' }]);
+  assert.equal(models.ic2.defaultModel, undefined);
+  assert.deepEqual(Object.keys(models).sort(), ['ic1', 'ic2'], 's2 and s4 are left out');
+});
+
+test('the image task default moves defaultModel to the connection it resolves to', () => {
+  const base = normalizeSettings({});
+  const settings = settingsWith({
+    image_connections: [imageConn('ic1', 'a1111', 'http://127.0.0.1:7860'), imageConn('ic2', 'sogni', 'https://api.sogni.ai/v1')],
+    image_profile: { ...base.image_profile, backend: 'a1111', connection_id: 'ic1' },
+    saved_image_models: [
+      savedImage({ id: 's1', connection_id: 'ic2', backend: 'sogni', model: 'sogni-xl', label: 'Sogni XL' }),
+      savedImage({ id: 's3', backend: 'a1111', model: 'sdxl', label: 'SDXL' }),
+    ],
+    // The image task default is on ic2: resolveActiveImageProfile follows it, so
+    // the default image connection becomes ic2 and the legacy a1111 model no
+    // longer matches it.
+    task_models: { image: 's1' },
+  });
+  const models = imageConnectionModels(settings);
+  assert.deepEqual(models.ic2.models, [{ id: 'sogni-xl', label: 'Sogni XL' }]);
+  assert.equal(models.ic2.defaultModel, 'sogni-xl');
+  assert.equal(models.ic1, undefined, 'the default connection moved to ic2 (sogni)');
+});
+
+test('savedImageModelConnection: the synthesized default (id "") is not a listed connection', () => {
+  const base = normalizeSettings({});
+  // No image connections and no linked profile connection: defaultImageConnection
+  // synthesizes one with id '', which no list entry carries and no connectionId
+  // can address — legacy models are left out (they still work via model alone).
+  const settings = settingsWith({
+    image_connections: [],
+    image_profile: {
+      ...base.image_profile,
+      backend: 'a1111',
+      connection_id: undefined,
+      a1111: { ...base.image_profile.a1111, base_url: 'http://127.0.0.1:7860' },
+    },
+    saved_image_models: [savedImage({ id: 's3', backend: 'a1111', model: 'sdxl', label: 'SDXL' })],
+  });
+  assert.equal(savedImageModelConnection(settings, settings.saved_image_models[0]), undefined);
+  assert.deepEqual(imageConnectionModels(settings), {});
+});
+
+test('v2 calls accept saved model ids together with their connectionId', async () => {
+  const { deps, calls } = fakeDepsV2();
+  const handlers = createApiHandlers(deps);
+  const ctx = makeCtx();
+  await handlers['llm.chat'](
+    { messages: [{ role: 'user', content: 'hi' }], connectionId: 'c1', model: 'gpt-1' },
+    ctx
+  );
+  const chatArgs = calls.find((c) => c.method === 'chatV2')?.args as { connectionId?: string; model?: string };
+  assert.equal(chatArgs.connectionId, 'c1');
+  assert.equal(chatArgs.model, 'gpt-1');
+
+  await handlers['images.generate']({ prompt: 'x', connectionId: 'ic1', model: 'sdxl' }, ctx);
+  await handlers['images.edit']({ prompt: 'x', image: PNG_DATA_URL, denoise: 0.5, connectionId: 'ic1', model: 'sdxl' }, ctx);
+  const engineArgs = calls.filter((c) => c.method === 'imageEngine').map((c) => c.args);
+  assert.deepEqual(engineArgs, [
+    { connectionId: 'ic1', model: 'sdxl' },
+    { connectionId: 'ic1', model: 'sdxl' },
+  ]);
+});
+
+// ---- World images: cards.images and cards.setImage ----
+
+test('cards.images: card entries always, chat entries only with chat.read', async () => {
+  const { deps, calls } = fakeDepsV2();
+  const handlers = createApiHandlers(deps);
+  const withChat = (await handlers['cards.images']({ id: 'w1' }, makeCtx())) as {
+    portrait?: string;
+    npcs: Record<string, unknown>[];
+    locations: Record<string, unknown>[];
+  };
+  assert.deepEqual(calls[0].args, { id: 'w1', includeChat: true });
+  assert.ok(withChat.portrait?.startsWith('data:image/png;base64,'));
+  assert.equal(withChat.npcs.length, 2);
+  assert.equal(withChat.npcs[0].source, 'card');
+  assert.equal(withChat.npcs[0].description, 'Cartographer');
+  assert.equal(withChat.npcs[0].visualTags, 'tall, grey cloak');
+  assert.ok((withChat.npcs[0].image as string).startsWith('data:image/png;base64,'));
+  assert.deepEqual(
+    { source: withChat.npcs[1].source, chatId: withChat.npcs[1].chatId, chatTitle: withChat.npcs[1].chatTitle },
+    { source: 'chat', chatId: 'ch1', chatTitle: 'The Long Night' }
+  );
+  assert.equal(withChat.npcs[1].image, undefined, 'no image stored: omitted, entry kept');
+  assert.equal(withChat.locations[0].source, 'card');
+  assert.equal(withChat.locations[0].image, undefined);
+
+  // Without chat.read the chat entries are omitted silently.
+  const noChat = (await handlers['cards.images']({ id: 'w1' }, makeCtx([], undefined, ['cards.read']))) as {
+    npcs: Record<string, unknown>[];
+  };
+  assert.deepEqual(calls[1].args, { id: 'w1', includeChat: false });
+  assert.equal(noChat.npcs.length, 1);
+  assert.equal(noChat.npcs[0].source, 'card');
+});
+
+test('cards.images: unknown card fails; params are validated', async () => {
+  const { deps } = fakeDepsV2({ cardImages: async () => null });
+  const handlers = createApiHandlers(deps);
+  await expectBridgeError(handlers['cards.images']({ id: 'nope' }, makeCtx()), 'failed', 'Card not found');
+  await expectBridgeError(handlers['cards.images']({}, makeCtx()), 'bad_request');
+  await expectBridgeError(handlers['cards.images']({ id: '' }, makeCtx()), 'bad_request');
+});
+
+test('cards.setImage: portrait reuses setPortrait; npc/location go to setCardImage', async () => {
+  const { deps, calls } = fakeDepsV2();
+  const handlers = createApiHandlers(deps);
+  const ctx = makeCtx();
+  assert.deepEqual(await handlers['cards.setImage']({ id: 'w1', target: 'portrait', image: PNG_DATA_URL }, ctx), {
+    ok: true,
+  });
+  assert.equal(calls[0].method, 'setPortrait');
+  assert.deepEqual(calls[0].args, { id: 'w1', size: PNG_SIZE });
+
+  assert.deepEqual(
+    await handlers['cards.setImage']({ id: 'w1', target: 'npc', targetId: 'n1', image: PNG_DATA_URL }, ctx),
+    { ok: true }
+  );
+  assert.deepEqual(calls[1].args, { id: 'w1', target: 'npc', targetId: 'n1', image: `<blob ${PNG_SIZE}B>` });
+
+  assert.deepEqual(
+    await handlers['cards.setImage']({ id: 'w1', target: 'location', targetId: 'loc1', image: PNG_DATA_URL }, ctx),
+    { ok: true }
+  );
+  assert.deepEqual(calls[2].args, { id: 'w1', target: 'location', targetId: 'loc1', image: `<blob ${PNG_SIZE}B>` });
+
+  // A chat target passes chatId through (this ctx holds chat.read).
+  await handlers['cards.setImage']({ id: 'w1', target: 'npc', targetId: 'n2', chatId: 'ch1', image: PNG_DATA_URL }, ctx);
+  assert.deepEqual(calls[3].args, {
+    id: 'w1',
+    target: 'npc',
+    targetId: 'n2',
+    chatId: 'ch1',
+    image: `<blob ${PNG_SIZE}B>`,
+  });
+});
+
+test('cards.setImage: validation and the chat.read rule', async () => {
+  const { deps, calls } = fakeDepsV2();
+  const h = createApiHandlers(deps)['cards.setImage'];
+  const ctx = makeCtx();
+  await expectBridgeError(h({ id: 'w1', target: 'banner', image: PNG_DATA_URL }, ctx), 'bad_request', 'target');
+  await expectBridgeError(h({ id: 'w1', target: 'npc', image: PNG_DATA_URL }, ctx), 'bad_request', 'targetId');
+  await expectBridgeError(h({ id: 'w1', target: 'npc', targetId: 'n1', image: 'nope' }, ctx), 'bad_request', 'png, jpeg or webp');
+  await expectBridgeError(h({ id: 'w1', target: 'location', targetId: 'l1', image: GIF_DATA_URL }, ctx), 'bad_request');
+  // A chat target needs chat.read on top of cards.write.
+  await expectBridgeError(
+    h(
+      { id: 'w1', target: 'npc', targetId: 'n1', chatId: 'ch1', image: PNG_DATA_URL },
+      makeCtx([], undefined, ['cards.write'])
+    ),
+    'permission_denied',
+    'chat.read'
+  );
+  assert.equal(calls.length, 0, 'no dep call ran for invalid params');
+});
+
+test('cards.setImage: dep errors (unknown card, chat or target, wrong chat) propagate', async () => {
+  const { deps } = fakeDepsV2({
+    setCardImage: async () => {
+      throw new Error('Chat "Other" does not belong to card "World".');
+    },
+  });
+  const h = createApiHandlers(deps)['cards.setImage'];
+  await assert.rejects(
+    Promise.resolve(h({ id: 'w1', target: 'npc', targetId: 'n1', chatId: 'ch9', image: PNG_DATA_URL }, makeCtx())),
+    /does not belong to card/
+  );
 });

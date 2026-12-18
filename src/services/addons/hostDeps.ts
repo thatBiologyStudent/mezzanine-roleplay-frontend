@@ -11,9 +11,13 @@ import type {
   ChatMessage as DbChatMessage,
   ChatSession,
   SamplingParams,
+  SavedImageModel,
+  SavedTextModel,
   StoryCard,
   ToastItem,
   UserPersona,
+  WorldLocation,
+  WorldNpc,
 } from '../../types';
 import { importCardFromJsonObject } from '../backup';
 import {
@@ -36,8 +40,10 @@ import {
 import {
   findConnection,
   findImageConnection,
+  findSavedImageModel,
   findSavedTextModel,
   isEffectiveSpicyMode,
+  normalizeBase,
   resolveActiveImageProfile,
   resolveActiveSampling,
   resolveActiveTextProvider,
@@ -58,7 +64,7 @@ import {
   addonStorageRemove,
   addonStorageSet,
 } from './api';
-import type { AddonHostDeps, CardSummary, CurrentChatMessage } from './handlers/deps';
+import type { AddonHostDeps, CardImageEntry, CardSummary, ConnectionModelRef, CurrentChatMessage } from './handlers/deps';
 import { bytesToBase64, MAX_FILE_BYTES } from './handlers/dataUrl';
 
 export interface HostDepsOpts {
@@ -91,6 +97,99 @@ export function responseHeadersForAddon(headers: Headers): Record<string, string
     if (key.toLowerCase() === 'set-cookie') return;
     out[key] = value;
   });
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Saved models on the connection lists (pure; exported for tests)
+// ---------------------------------------------------------------------------
+
+export interface ConnectionModels {
+  models: ConnectionModelRef[];
+  defaultModel?: string;
+}
+
+/**
+ * The listed text connection a saved model runs on, or undefined when none does.
+ * - With `connection_id`: that connection, when it still exists (a removed
+ *   connection leaves the model with nothing to attach to).
+ * - Legacy entries without `connection_id` carry their own base_url/key; they
+ *   resolve to a listed connection by URL + key, the same matching
+ *   deriveTextConnections uses to link old settings. When no listed connection
+ *   matches, the model still works (resolveTextTarget synthesizes an unlisted
+ *   connection for model-only calls), but there is no listed connection to
+ *   attach it to, so it is left out of the lists.
+ */
+export function savedTextModelConnection(settings: AppSettings, saved: SavedTextModel): string | undefined {
+  if (saved.connection_id) {
+    return findConnection(settings, saved.connection_id) ? saved.connection_id : undefined;
+  }
+  const norm = normalizeBase(saved.base_url);
+  const key = saved.api_key.trim();
+  const match = (settings.text_connections ?? []).find(
+    (c) => normalizeBase(c.base_url) === norm && (!key || !c.api_key || c.api_key === key)
+  );
+  return match?.id;
+}
+
+/**
+ * The listed image connection a saved image model runs on, or undefined.
+ * - With `connection_id`: that connection, when it still exists.
+ * - Without: the default image connection (defaultImageConnection) when the
+ *   backend matches — a legacy entry runs on the image profile's own URL/key,
+ *   which is what that connection resolves to. When the default is the
+ *   synthesized connection (id '', old settings with no linked connection) it
+ *   is not one of the listed connections and cannot be passed as a connectionId
+ *   (the bridge rejects an empty id), so the entry is left out; it still works
+ *   by passing just `model`, since omitting connectionId uses the default.
+ */
+export function savedImageModelConnection(settings: AppSettings, saved: SavedImageModel): string | undefined {
+  if (saved.connection_id) {
+    return findImageConnection(settings, saved.connection_id) ? saved.connection_id : undefined;
+  }
+  const def = defaultImageConnection(settings);
+  if (!def || def.backend !== saved.backend || def.id === '') return undefined;
+  return def.id;
+}
+
+/** Saved text models per listed connection, plus the chat task's Default Models pick. */
+export function textConnectionModels(settings: AppSettings): Record<string, ConnectionModels> {
+  const out: Record<string, ConnectionModels> = {};
+  const attach = (connId: string | undefined, model: string, label: string): void => {
+    if (!connId) return; // resolves to no listed connection: left out (see above)
+    const entry = (out[connId] ??= { models: [] });
+    entry.models.push({ id: model, label: label.trim() ? label : model });
+  };
+  for (const saved of settings.saved_text_models ?? []) {
+    attach(savedTextModelConnection(settings, saved), saved.model, saved.label);
+  }
+  // The chat task's Default Models pick, when it resolves to a listed connection
+  // (it is one of the saved models above, so its entry already exists).
+  const chatDefault = findSavedTextModel(settings, settings.task_models?.chat);
+  if (chatDefault) {
+    const connId = savedTextModelConnection(settings, chatDefault);
+    if (connId && out[connId]) out[connId].defaultModel = chatDefault.model;
+  }
+  return out;
+}
+
+/** Saved image models per listed connection, plus the image task's Default Models pick. */
+export function imageConnectionModels(settings: AppSettings): Record<string, ConnectionModels> {
+  const out: Record<string, ConnectionModels> = {};
+  const attach = (connId: string | undefined, model: string, label: string): void => {
+    if (!connId) return;
+    const entry = (out[connId] ??= { models: [] });
+    entry.models.push({ id: model, label: label.trim() ? label : model });
+  };
+  for (const saved of settings.saved_image_models ?? []) {
+    attach(savedImageModelConnection(settings, saved), saved.model, saved.label);
+  }
+  // The image task's Default Models pick, when it resolves to a listed connection.
+  const imageDefault = findSavedImageModel(settings, settings.task_models?.image);
+  if (imageDefault) {
+    const connId = savedImageModelConnection(settings, imageDefault);
+    if (connId && out[connId]) out[connId].defaultModel = imageDefault.model;
+  }
   return out;
 }
 
@@ -337,6 +436,186 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
       });
     },
 
+    cardImages: async ({ id, includeChat }) => {
+      const card = await db.cards.get(id);
+      if (!card) return null;
+      // One unreadable image omits its own image, never the whole answer.
+      const loadBlob = async (blobId: string | undefined): Promise<Blob | undefined> => {
+        if (!blobId) return undefined;
+        try {
+          return (await db.mediaBlobs.get(blobId))?.blob ?? undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      const portrait = await loadBlob(card.avatar_blob_id);
+      const npcs: CardImageEntry[] = [];
+      const locations: CardImageEntry[] = [];
+      if (card.type === 'world') {
+        const npcEntry = async (npc: WorldNpc, source: 'card' | 'chat', chat?: ChatSession): Promise<CardImageEntry> => {
+          const image = await loadBlob(npc.avatar_blob_id);
+          return {
+            id: npc.id,
+            name: npc.name,
+            description: npc.short_description,
+            ...(npc.visual_tags?.trim() ? { visualTags: npc.visual_tags } : {}),
+            ...(image ? { image } : {}),
+            source,
+            ...(source === 'chat' && chat ? { chatId: chat.id, chatTitle: chat.title } : {}),
+          };
+        };
+        const locEntry = async (
+          loc: WorldLocation,
+          source: 'card' | 'chat',
+          chat?: ChatSession
+        ): Promise<CardImageEntry> => {
+          const image = await loadBlob(loc.background_blob_id);
+          return {
+            id: loc.id,
+            name: loc.name,
+            description: loc.description,
+            ...(loc.visual_tags?.trim() ? { visualTags: loc.visual_tags } : {}),
+            ...(image ? { image } : {}),
+            source,
+            ...(source === 'chat' && chat ? { chatId: chat.id, chatTitle: chat.title } : {}),
+          };
+        };
+        for (const npc of card.npcs ?? []) npcs.push(await npcEntry(npc, 'card'));
+        for (const loc of card.locations ?? []) locations.push(await locEntry(loc, 'card'));
+        if (includeChat) {
+          // Chats reference their card directly (card_id) or as a group-chat member
+          // (member_card_ids; a chat holds at most one world card in total).
+          const chats = (await db.chats.toArray()).filter(
+            (c) => c.card_id === id || (c.member_card_ids ?? []).includes(id)
+          );
+          for (const chat of chats) {
+            for (const npc of chat.chat_npcs ?? []) npcs.push(await npcEntry(npc, 'chat', chat));
+            for (const loc of chat.chat_locations ?? []) locations.push(await locEntry(loc, 'chat', chat));
+          }
+        }
+      }
+      return { portrait: portrait ?? null, npcs, locations };
+    },
+
+    setCardImage: async ({ id, target, targetId, chatId, image }) => {
+      const card = await db.cards.get(id);
+      if (!card) throw new Error('Card not found.');
+      let chat: ChatSession | null = null;
+      if (chatId) {
+        chat = (await db.chats.get(chatId)) ?? null;
+        if (!chat) throw new Error('Chat not found.');
+        // Group chats can hold the world as a member card.
+        if (chat.card_id !== id && !(chat.member_card_ids ?? []).includes(id)) {
+          throw new Error(`Chat "${chat.title || chat.id}" does not belong to card "${card.name}".`);
+        }
+      }
+      // A const alias, so the undo closures below keep the narrowed type.
+      const targetChat = chat;
+      if (targetChat) {
+        if (target === 'npc') {
+          const list = targetChat.chat_npcs ?? [];
+          const npc = list.find((n) => n.id === targetId);
+          if (!npc) throw new Error(`NPC "${targetId}" not found in chat "${targetChat.title || targetChat.id}".`);
+          const previous = { avatar_blob_id: npc.avatar_blob_id, fallback_avatar_url: npc.fallback_avatar_url };
+          const newBlobId = await saveMediaBlob(image);
+          // Mirrors the app's storeNpcPortrait: patch the chat's NPC and clear the fallback URL.
+          await db.chats.update(targetChat.id, {
+            chat_npcs: list.map((n) =>
+              n.id === targetId ? { ...n, avatar_blob_id: newBlobId, fallback_avatar_url: undefined } : n
+            ),
+          });
+          const undo = async () => {
+            const current = await db.chats.get(targetChat.id);
+            if (!current) return;
+            await db.chats.update(targetChat.id, {
+              chat_npcs: (current.chat_npcs ?? []).map((n) =>
+                n.id === targetId ? { ...n, ...previous } : n
+              ),
+            });
+          };
+          opts.notify({
+            type: 'success',
+            title: `${opts.addonName} set the portrait of "${npc.name}"`,
+            action: { label: 'Undo', onClick: undo },
+          });
+          return;
+        }
+        const list = targetChat.chat_locations ?? [];
+        const loc = list.find((l) => l.id === targetId);
+        if (!loc) throw new Error(`Location "${targetId}" not found in chat "${targetChat.title || targetChat.id}".`);
+        const previousBlobId = loc.background_blob_id;
+        const newBlobId = await saveMediaBlob(image);
+        await db.chats.update(targetChat.id, {
+          chat_locations: list.map((l) => (l.id === targetId ? { ...l, background_blob_id: newBlobId } : l)),
+        });
+        const undo = async () => {
+          const current = await db.chats.get(targetChat.id);
+          if (!current) return;
+          await db.chats.update(targetChat.id, {
+            chat_locations: (current.chat_locations ?? []).map((l) =>
+              l.id === targetId ? { ...l, background_blob_id: previousBlobId } : l
+            ),
+          });
+        };
+        opts.notify({
+          type: 'success',
+          title: `${opts.addonName} set the backdrop of "${loc.name}"`,
+          action: { label: 'Undo', onClick: undo },
+        });
+        return;
+      }
+      // Card-level: patch the card and bump updated_at, like the app's own save paths.
+      if (target === 'npc') {
+        const list = card.npcs ?? [];
+        const npc = list.find((n) => n.id === targetId);
+        if (!npc) throw new Error(`NPC "${targetId}" not found on card "${card.name}".`);
+        const previous = { avatar_blob_id: npc.avatar_blob_id, fallback_avatar_url: npc.fallback_avatar_url };
+        const newBlobId = await saveMediaBlob(image);
+        await db.cards.update(id, {
+          npcs: list.map((n) =>
+            n.id === targetId ? { ...n, avatar_blob_id: newBlobId, fallback_avatar_url: undefined } : n
+          ),
+          updated_at: Date.now(),
+        });
+        const undo = async () => {
+          const current = await db.cards.get(id);
+          if (!current) return;
+          await db.cards.update(id, {
+            npcs: (current.npcs ?? []).map((n) => (n.id === targetId ? { ...n, ...previous } : n)),
+          });
+        };
+        opts.notify({
+          type: 'success',
+          title: `${opts.addonName} set the portrait of "${npc.name}"`,
+          action: { label: 'Undo', onClick: undo },
+        });
+        return;
+      }
+      const list = card.locations ?? [];
+      const loc = list.find((l) => l.id === targetId);
+      if (!loc) throw new Error(`Location "${targetId}" not found on card "${card.name}".`);
+      const previousBlobId = loc.background_blob_id;
+      const newBlobId = await saveMediaBlob(image);
+      await db.cards.update(id, {
+        locations: list.map((l) => (l.id === targetId ? { ...l, background_blob_id: newBlobId } : l)),
+        updated_at: Date.now(),
+      });
+      const undo = async () => {
+        const current = await db.cards.get(id);
+        if (!current) return;
+        await db.cards.update(id, {
+          locations: (current.locations ?? []).map((l) =>
+            l.id === targetId ? { ...l, background_blob_id: previousBlobId } : l
+          ),
+        });
+      };
+      opts.notify({
+        type: 'success',
+        title: `${opts.addonName} set the backdrop of "${loc.name}"`,
+        action: { label: 'Undo', onClick: undo },
+      });
+    },
+
     listPersonas: async () =>
       (await loadPersonas()).map((p) => ({ id: p.id, name: p.name, description: p.bio })),
 
@@ -374,7 +653,13 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
       } catch {
         // No text model configured: nothing is the default.
       }
-      return listTextConnectionsForAddons(settings).map((c) => ({ ...c, isDefault: c.id === defaultId }));
+      const models = textConnectionModels(settings);
+      return listTextConnectionsForAddons(settings).map((c) => ({
+        ...c,
+        isDefault: c.id === defaultId,
+        models: models[c.id]?.models ?? [],
+        ...(models[c.id]?.defaultModel ? { defaultModel: models[c.id].defaultModel } : {}),
+      }));
     },
 
     listTextModels: async (connectionId) => {
@@ -414,9 +699,12 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
     listImageConnections: async () => {
       const settings = await loadSettings();
       const defaultConn = defaultImageConnection(settings);
+      const models = imageConnectionModels(settings);
       return listImageConnectionsForEngine(settings).map((c) => ({
         ...c,
         isDefault: !!defaultConn && c.id === defaultConn.id,
+        models: models[c.id]?.models ?? [],
+        ...(models[c.id]?.defaultModel ? { defaultModel: models[c.id].defaultModel } : {}),
       }));
     },
 

@@ -80,7 +80,9 @@ export type HostToAddonMessage =
  * Methods without an entry are unknown and get `unknown_method`.
  * API v2 (Phase 7c) added no new permission names: llm.connections/llm.models and the
  * v2 llm.chat shapes ride on `llm.chat`, every images.* method on `images.generate`,
- * and blobs.* needs none, like storage.*.
+ * and blobs.* needs none, like storage.*. cards.images rides on `cards.read` (chat
+ * entries inside it need `chat.read` too — the handler checks), and cards.setImage
+ * on `cards.write` (a chatId target needs `chat.read` as well — again the handler).
  */
 export const METHOD_PERMISSIONS: Record<string, string | null> = {
   'llm.chat': 'llm.chat',
@@ -97,8 +99,10 @@ export const METHOD_PERMISSIONS: Record<string, string | null> = {
   'images.interrogate': 'images.generate',
   'cards.list': 'cards.read',
   'cards.get': 'cards.read',
+  'cards.images': 'cards.read',
   'cards.save': 'cards.write',
   'cards.setPortrait': 'cards.write',
+  'cards.setImage': 'cards.write',
   'personas.list': 'personas.read',
   'chat.current': 'chat.read',
   'storage.get': null,

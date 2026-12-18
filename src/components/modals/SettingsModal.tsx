@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Cpu,
   Database,
@@ -91,6 +91,18 @@ export function SettingsModal({
     null | 'main' | 'utility' | 'spicy'
   >(null);
   const [newProfileName, setNewProfileName] = useState('');
+
+  const tabListRef = useRef<HTMLDivElement>(null);
+  // Single-row (phone) tab strip: scroll the active tab into view when the tab
+  // changes, including programmatic opens (initialTab, panel links). Skipped
+  // when the row is not overflowing — from sm up the tabs wrap instead.
+  useEffect(() => {
+    const list = tabListRef.current;
+    if (!list || list.scrollWidth <= list.clientWidth) return;
+    list
+      .querySelector<HTMLElement>('[aria-selected="true"]')
+      ?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }, [tab]);
 
   const activeSamplingProfile =
     draft.sampling_profiles.find((p) => p.id === draft.active_sampling_profile_id) ??
@@ -577,9 +589,10 @@ export function SettingsModal({
         </div>
 
         <div
+          ref={tabListRef}
           role="tablist"
           aria-label="Settings categories"
-          className="flex flex-nowrap items-center gap-1 overflow-x-auto border-b border-[#23232B] bg-[#0F0F13] px-4 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          className="flex flex-nowrap items-center gap-1 overflow-x-auto border-b border-[#23232B] bg-[#0F0F13] px-4 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:flex-wrap sm:overflow-visible"
         >
           {[
             { id: 'text', label: 'Providers', icon: Cpu },

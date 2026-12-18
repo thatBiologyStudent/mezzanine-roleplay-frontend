@@ -13,6 +13,12 @@ import type { BackendCapabilities, ImageBackend } from '../../image/backends/typ
 
 export type CardKind = 'character' | 'world';
 
+/** A saved model offered on a connection list (id = the model name the provider expects). */
+export interface ConnectionModelRef {
+  id: string;
+  label: string;
+}
+
 export interface CardSummary {
   id: string;
   name: string;
@@ -38,6 +44,22 @@ export interface CurrentChat {
   cardId: string;
   cardName: string;
   messages: CurrentChatMessage[];
+}
+
+/** One NPC or location of a world card, with its image when it has one (cards.images). */
+export interface CardImageEntry {
+  id: string;
+  name: string;
+  /** The NPC's short_description, or the location's description. */
+  description: string;
+  /** visual_tags, when non-empty. */
+  visualTags?: string;
+  /** The stored image; the handler turns it into a data URL. Absent when none or unreadable. */
+  image?: Blob | null;
+  source: 'card' | 'chat';
+  /** Chat-discovered entries only: the chat they were discovered in. */
+  chatId?: string;
+  chatTitle?: string;
 }
 
 export interface AddonHostDeps {
@@ -104,8 +126,22 @@ export interface AddonHostDeps {
 
   // --- API v2 (Phase 7c) ---
 
-  /** The user's text connections for addon pickers, default flagged. No URL, no key. */
-  listTextConnections?(): Promise<{ id: string; name: string; preset: string; isDefault: boolean }[]>;
+  /**
+   * The user's text connections for addon pickers, default flagged. No URL, no key.
+   * `models` are the user's saved models on that connection; `defaultModel` is the
+   * model Settings → Default Models assigns to the chat task, when it is on this
+   * connection.
+   */
+  listTextConnections?(): Promise<
+    {
+      id: string;
+      name: string;
+      preset: string;
+      isDefault: boolean;
+      models: ConnectionModelRef[];
+      defaultModel?: string;
+    }[]
+  >;
 
   /** The model catalog of one text connection (context length when the provider reports it). */
   listTextModels?(connectionId: string): Promise<{ id: string; name?: string; contextLength?: number }[]>;
@@ -128,9 +164,21 @@ export interface AddonHostDeps {
     onDelta?: (delta: string) => void;
   }): Promise<{ text: string; finishReason?: string; toolCalls: ToolCall[]; usage?: TokenUsage }>;
 
-  /** The user's image connections with what each engine can do. No URL, no key. */
+  /**
+   * The user's image connections with what each engine can do. No URL, no key.
+   * `models` are the user's saved image models on that connection; `defaultModel`
+   * is the image task's Default Models pick, when it is on this connection.
+   */
   listImageConnections?(): Promise<
-    { id: string; name: string; backend: string; capabilities: BackendCapabilities; isDefault: boolean }[]
+    {
+      id: string;
+      name: string;
+      backend: string;
+      capabilities: BackendCapabilities;
+      isDefault: boolean;
+      models: ConnectionModelRef[];
+      defaultModel?: string;
+    }[]
   >;
 
   /**
@@ -148,4 +196,32 @@ export interface AddonHostDeps {
   blobsRemove?(addonId: string, key: string): Promise<void>;
   blobsList?(addonId: string, prefix?: string): Promise<{ key: string; size: number; mime: string; updatedAt: number }[]>;
   blobsUsage?(addonId: string): Promise<{ used: number; quota: number }>;
+
+  // --- API v2 (world images: NPC portraits and location backdrops) ---
+
+  /**
+   * A card's portrait plus its NPC and location entries (world cards; character
+   * cards answer empty arrays). `includeChat` adds the entries discovered in the
+   * card's chats (source 'chat'); the handler passes it only when the addon also
+   * holds chat.read. Null when the card id is unknown. Images are Blobs; one
+   * unreadable image must not fail the whole call — omit it instead.
+   */
+  cardImages?(args: {
+    id: string;
+    includeChat: boolean;
+  }): Promise<{ portrait?: Blob | null; npcs: CardImageEntry[]; locations: CardImageEntry[] } | null>;
+
+  /**
+   * Set an NPC portrait or a location backdrop on a card, or on one of its chats
+   * when chatId is given (the chat must belong to the card). Mirrors the app's own
+   * save paths and shows the undo toast. Throws a clear Error for an unknown card,
+   * chat or target. Portraits go through setPortrait instead.
+   */
+  setCardImage?(args: {
+    id: string;
+    target: 'npc' | 'location';
+    targetId: string;
+    chatId?: string;
+    image: Blob;
+  }): Promise<void>;
 }

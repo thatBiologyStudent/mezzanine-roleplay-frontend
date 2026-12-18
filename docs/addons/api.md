@@ -182,15 +182,23 @@ Permission: `llm.chat`.
 
 ```ts
 const connections = await mz.llm.connections();
-// [{ id, name, preset, isDefault }] — names only, never URLs or keys.
+// [{ id, name, preset, isDefault, models, defaultModel? }] — names only, never URLs or keys.
 // isDefault marks the connection the app picks for task 'creation'.
+// models: the user's saved models on this connection (Settings → Models),
+//   as { id, label } — id is the model name to pass as `model`.
+// defaultModel?: the model Settings → Default Models assigns to the chat task,
+//   when that saved model is on this connection.
 
 const models = await mz.llm.models(connections[0].id);
 // [{ id, name?, contextLength? }]
 ```
 
 Pass a `connectionId` (and optionally `model`) to `mz.llm.chat` to run on a
-specific connection. Unknown ids fail with `failed` and a clear message.
+specific connection — `model` accepts the ids from `models` above (and raw
+provider model names). Unknown ids fail with `failed` and a clear message.
+Saved models whose connection was removed, and legacy saved models (no linked
+connection) whose own URL/key matches no listed connection, are left out of
+`models`; a legacy model still runs when you pass just its `model` id.
 
 ## `mz.images.generate` — generate an image
 
@@ -226,13 +234,20 @@ fails with `failed`.
 Permission: `images.generate`. These methods talk to the user's image
 connections directly. Omitting `connectionId` uses the connection behind the
 app's normal image profile; if none is configured the call fails with
-`failed`.
+`failed`. `model` accepts the saved-model ids from `images.connections()`
+entries' `models` (pass them together with that entry's `connectionId`, or
+alone to run on the default connection).
 
 ```ts
 const connections = await mz.images.connections();
-// [{ id, name, backend, capabilities, isDefault }] — names only, never URLs or keys.
+// [{ id, name, backend, capabilities, isDefault, models, defaultModel? }] — names only, never URLs or keys.
 // capabilities: { img2img, inpaint, upscale, interrogate, negative, steps,
 //                 samplers, seed, denoise, promptStyle, pose? }
+// models: the user's saved image models on this connection, as { id, label }.
+// defaultModel?: the image task's Default Models pick, when it is on this
+//   connection. Saved models without a linked connection belong to the default
+//   image connection when their backend matches it; ones that match no listed
+//   connection are left out (they still run when you pass just `model`).
 
 const models = await mz.images.models({ connectionId: id, detailed: true });
 // string[] normally; ImageModelInfo[] when detailed and the backend supports
@@ -353,6 +368,63 @@ await mz.cards.setPortrait(cardId, pngDataUrl); // -> { ok: true }
 
 The image must be a png, jpeg or webp data URL, max 10 MB decoded. The app
 shows an undo toast.
+
+### `mz.cards.images` — a world card's portraits and backdrops (API v2)
+
+Permission: `cards.read`. Chat-discovered entries additionally need
+`chat.read` (see below).
+
+```ts
+const { portrait, npcs, locations } = await mz.cards.images(worldCardId);
+// portrait?: data URL — the card's own portrait, when it has one.
+// npcs / locations: [{
+//   id, name, description, visualTags?, image?, source: 'card' | 'chat',
+//   chatId?, chatTitle?   // chat entries only
+// }]
+```
+
+For world cards this lists the prewritten NPCs (`npcs`) and locations
+(`locations`) plus the NPCs and locations discovered in every chat on that
+card — including group chats that hold the world as a member card. NPC
+`description` is its short description, location `description` its
+description; `visualTags` carries the entry's visual tags when it has any.
+`image` is a data URL when the entry has a readable image; one unreadable
+image omits only its own `image` field, never the whole answer. Character
+cards answer `npcs: []`, `locations: []` plus the portrait.
+
+Entries with `source: 'chat'` (with `chatId`/`chatTitle`) are included only
+when the addon also holds `chat.read`; without it they are omitted silently.
+Card-level entries are always included. Fails with `failed` "Card not
+found." for an unknown id. Bridge responses are not size-capped, so a world
+with many images answers with all of them.
+
+### `mz.cards.setImage` — set a portrait, NPC portrait or backdrop (API v2)
+
+Permission: `cards.write`. Passing `chatId` also requires `chat.read` —
+without it the call fails with `permission_denied`.
+
+```ts
+// Card portrait — exactly cards.setPortrait:
+await mz.cards.setImage({ id: cardId, target: 'portrait', image: pngDataUrl });
+
+// An NPC's portrait or a location's backdrop, on the card:
+await mz.cards.setImage({ id: worldId, target: 'npc', targetId: npcId, image: pngDataUrl });
+await mz.cards.setImage({ id: worldId, target: 'location', targetId: locId, image: pngDataUrl });
+
+// …or on one of the card's chats (the chat must belong to the card):
+await mz.cards.setImage({ id: worldId, target: 'npc', targetId: npcId, chatId, image: pngDataUrl });
+// -> { ok: true }
+```
+
+`image` must be a png, jpeg or webp data URL, max 10 MB decoded;
+`targetId` is required for `npc` and `location` (the entry ids from
+`cards.images`). Card-level changes patch the card's `npcs`/`locations` and
+bump its updated date; chat-level changes patch that chat's discovered
+`chat_npcs`/`chat_locations` (an NPC portrait also clears its fallback
+avatar URL, like the app's own save path). Unknown card, chat or target
+fail with `failed` and a clear message. The app shows an undo toast —
+"`<Addon>` set the portrait of `<name>`" / "set the backdrop of `<name>`" —
+whose Undo button restores the previous image (and fallback URL).
 
 ## `mz.personas.list` — list personas
 

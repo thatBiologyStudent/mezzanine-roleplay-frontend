@@ -6,10 +6,11 @@
  *
  * API v2 (Phase 7c): llm.connections/llm.models, tool-calling llm.chat shapes,
  * the full image engine (images.*) and the blob store (blobs.*). Calls without
- * any v2 field or shape keep the exact v1 code path.
+ * any v2 field or shape keep the exact v1 code path. Later v2 additions: saved
+ * models on the connection lists, and world images (cards.images / cards.setImage).
  */
 import { BridgeError, type AddonHandler, type HandlerContext } from '../bridge';
-import type { AddonHostDeps, CardKind, CardSummary, ChatMessage } from './deps';
+import type { AddonHostDeps, CardImageEntry, CardKind, CardSummary, ChatMessage } from './deps';
 import type { LLMMessage, ToolCall, ToolDef } from '../../llm/toolChat';
 import type { GenImage } from '../../image/backends/types';
 import {
@@ -724,6 +725,70 @@ export function createApiHandlers(deps: AddonHostDeps): Record<string, AddonHand
       const parsed = parseImageDataUrl(p.image, MAX_PORTRAIT_BYTES);
       if (!parsed) bad('image must be a png, jpeg or webp image data URL (max 10 MB).');
       await deps.setPortrait(id, new Blob([parsed.bytes], { type: parsed.mime }));
+      return { ok: true };
+    },
+
+    'cards.images': async (params, ctx) => {
+      const p = asRecord(params);
+      const id = str(p.id, 'id', 1, 200);
+      if (!deps.cardImages) notAvailable();
+      // Chat-discovered NPCs and locations cross only when the addon also holds
+      // chat.read; without it they are omitted silently.
+      const includeChat = ctx.addon.permissions.includes('chat.read');
+      const found = await deps.cardImages({ id, includeChat });
+      if (!found) throw new BridgeError('failed', 'Card not found.');
+      // One unreadable image omits its own image field, never the whole answer.
+      // (Bridge results are not size-capped — see bridge.ts — so a world with many
+      // images answers with all of them, like images.generate does.)
+      const toApi = async (e: CardImageEntry) => {
+        let image: string | undefined;
+        if (e.image) {
+          try {
+            image = await blobToDataUrl(e.image);
+          } catch {
+            image = undefined;
+          }
+        }
+        return {
+          id: e.id,
+          name: e.name,
+          description: e.description,
+          ...(e.visualTags ? { visualTags: e.visualTags } : {}),
+          ...(image ? { image } : {}),
+          source: e.source,
+          ...(e.source === 'chat' ? { chatId: e.chatId, chatTitle: e.chatTitle } : {}),
+        };
+      };
+      const [npcs, locations, portrait] = await Promise.all([
+        Promise.all(found.npcs.map(toApi)),
+        Promise.all(found.locations.map(toApi)),
+        found.portrait ? blobToDataUrl(found.portrait).catch(() => undefined) : Promise.resolve(undefined),
+      ]);
+      return { ...(portrait ? { portrait } : {}), npcs, locations };
+    },
+
+    'cards.setImage': async (params, ctx) => {
+      const p = asRecord(params);
+      const id = str(p.id, 'id', 1, 200);
+      const target = str(p.target, 'target', 1, 20);
+      if (target !== 'portrait' && target !== 'npc' && target !== 'location') {
+        bad('target must be "portrait", "npc" or "location".');
+      }
+      const chatId = present(p.chatId) ? str(p.chatId, 'chatId', 1, 200) : undefined;
+      if (chatId && !ctx.addon.permissions.includes('chat.read')) {
+        throw new BridgeError('permission_denied', 'The user did not grant "chat.read".');
+      }
+      const parsed = parseImageDataUrl(p.image, MAX_PORTRAIT_BYTES);
+      if (!parsed) bad('image must be a png, jpeg or webp image data URL (max 10 MB).');
+      const image = new Blob([parsed.bytes], { type: parsed.mime });
+      if (target === 'portrait') {
+        // Exactly cards.setPortrait, toast and undo included.
+        await deps.setPortrait(id, image);
+        return { ok: true };
+      }
+      const targetId = str(p.targetId, 'targetId', 1, 200);
+      if (!deps.setCardImage) notAvailable();
+      await deps.setCardImage({ id, target, targetId, ...(chatId ? { chatId } : {}), image });
       return { ok: true };
     },
 

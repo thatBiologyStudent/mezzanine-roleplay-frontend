@@ -1,9 +1,18 @@
 import 'fake-indexeddb/auto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { ChatMessage as DbChatMessage, ImageProfileConfig } from '../../types';
+import { db } from '../../db';
+import type {
+  ChatMessage as DbChatMessage,
+  ChatSession,
+  ImageProfileConfig,
+  StoryCard,
+  ToastItem,
+  WorldLocation,
+  WorldNpc,
+} from '../../types';
 import { defaultPortedConfig, withImageSize } from '../llm/presets';
-import { mapChatMessagesForAddon, responseHeadersForAddon } from './hostDeps';
+import { createHostDeps, mapChatMessagesForAddon, responseHeadersForAddon } from './hostDeps';
 
 function makeProfile(backend: ImageProfileConfig['backend']): ImageProfileConfig {
   return {
@@ -123,4 +132,285 @@ test('responseHeadersForAddon: plain object, set-cookie dropped', () => {
   assert.equal(out['content-type'], 'text/plain');
   assert.equal(out['x-custom'], 'yes');
   assert.equal('set-cookie' in out, false);
+});
+
+// ---------------------------------------------------------------------------
+// World images: cardImages and setCardImage against the real (fake-indexeddb) db
+// ---------------------------------------------------------------------------
+
+let uid = 0;
+const nextId = (prefix: string) => `${prefix}-${++uid}`;
+
+function worldCard(overrides: Partial<StoryCard> = {}): StoryCard {
+  const now = Date.now();
+  return {
+    id: nextId('card'),
+    type: 'world',
+    name: 'Ashfall',
+    description: '',
+    personality: '',
+    scenario: '',
+    first_message: '',
+    mes_example: '',
+    system_prompt: '',
+    visual_tags: '',
+    lorebook: [],
+    npcs: [],
+    tags: [],
+    created_at: now,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
+function chatSession(overrides: Partial<ChatSession> = {}): ChatSession {
+  return {
+    id: nextId('chat'),
+    card_id: 'none',
+    title: 'A chat',
+    persona_id: 'p',
+    active_leaf_id: null,
+    active_children: {},
+    authors_note: '',
+    authors_note_depth: 2,
+    scan_depth: 4,
+    memory_interval: 8,
+    summary_interval: 12,
+    last_memory_msg_count: 0,
+    last_summary_msg_count: 0,
+    rolling_summary: '',
+    auto_visualize_every: 0,
+    spicy_override: 'inherit',
+    created_at: 0,
+    updated_at: 0,
+    ...overrides,
+  } as ChatSession;
+}
+
+function npc(overrides: Partial<WorldNpc> & { id: string; name: string }): WorldNpc {
+  return { short_description: '', visual_tags: '', active_in_scene: true, created_at: 0, ...overrides };
+}
+
+function loc(overrides: Partial<WorldLocation> & { id: string; name: string }): WorldLocation {
+  return { description: '', created_at: 0, ...overrides };
+}
+
+function pngBlob(): Blob {
+  return new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' });
+}
+
+function hostDepsWith(toasts: Omit<ToastItem, 'id'>[]) {
+  return createHostDeps({
+    notify: (t) => toasts.push(t),
+    getOpenChat: () => null,
+    setTitle: () => {},
+    addonName: 'TestAddon',
+  });
+}
+
+test('setCardImage patches a card NPC, toasts, and Undo restores blob id and fallback URL', async () => {
+  const toasts: Omit<ToastItem, 'id'>[] = [];
+  const deps = hostDepsWith(toasts);
+  const card = worldCard({
+    npcs: [npc({ id: 'n1', name: 'Kaelen', avatar_blob_id: 'old-blob', fallback_avatar_url: 'https://x/y.png' })],
+  });
+  await db.cards.put(card);
+
+  await deps.setCardImage!({ id: card.id, target: 'npc', targetId: 'n1', image: pngBlob() });
+
+  const after = await db.cards.get(card.id);
+  const patched = after!.npcs[0];
+  assert.ok(patched.avatar_blob_id && patched.avatar_blob_id !== 'old-blob', 'new blob id stored');
+  assert.equal(patched.fallback_avatar_url, undefined, 'fallback URL cleared, like storeNpcPortrait');
+  assert.ok(after!.updated_at > 1, 'updated_at bumped');
+  assert.equal(toasts.length, 1);
+  assert.equal(toasts[0].title, 'TestAddon set the portrait of "Kaelen"');
+  assert.equal(toasts[0].action?.label, 'Undo');
+
+  await toasts[0].action!.onClick();
+  const undone = await db.cards.get(card.id);
+  assert.equal(undone!.npcs[0].avatar_blob_id, 'old-blob', 'Undo restores the previous blob id');
+  assert.equal(undone!.npcs[0].fallback_avatar_url, 'https://x/y.png', 'Undo restores the fallback URL');
+});
+
+test('setCardImage patches a card location and Undo restores the previous backdrop', async () => {
+  const toasts: Omit<ToastItem, 'id'>[] = [];
+  const deps = hostDepsWith(toasts);
+  const card = worldCard({
+    locations: [loc({ id: 'l1', name: 'Lantern Steps', background_blob_id: 'old-bg' })],
+  });
+  await db.cards.put(card);
+
+  await deps.setCardImage!({ id: card.id, target: 'location', targetId: 'l1', image: pngBlob() });
+
+  const after = await db.cards.get(card.id);
+  assert.ok(after!.locations![0].background_blob_id !== 'old-bg');
+  assert.ok(after!.updated_at > 1);
+  assert.equal(toasts[0].title, 'TestAddon set the backdrop of "Lantern Steps"');
+
+  await toasts[0].action!.onClick();
+  const undone = await db.cards.get(card.id);
+  assert.equal(undone!.locations![0].background_blob_id, 'old-bg');
+});
+
+test('setCardImage patches a chat NPC (also via group-chat membership), not the card', async () => {
+  const toasts: Omit<ToastItem, 'id'>[] = [];
+  const deps = hostDepsWith(toasts);
+  const card = worldCard({ npcs: [npc({ id: 'n1', name: 'Kaelen' })] });
+  await db.cards.put(card);
+  const own = chatSession({
+    card_id: card.id,
+    title: 'The Long Night',
+    chat_npcs: [npc({ id: 'n2', name: 'Maren', avatar_blob_id: 'old-chat-blob', fallback_avatar_url: 'https://f' })],
+  });
+  await db.chats.put(own);
+  // A group chat that holds the world as a member card.
+  const group = chatSession({
+    card_id: 'another-card',
+    member_card_ids: [card.id],
+    title: 'Group chat',
+    chat_locations: [loc({ id: 'l9', name: 'Salt Wharf', background_blob_id: 'old-group-bg' })],
+  });
+  await db.chats.put(group);
+
+  await deps.setCardImage!({ id: card.id, target: 'npc', targetId: 'n2', chatId: own.id, image: pngBlob() });
+  const afterChat = await db.chats.get(own.id);
+  assert.ok(afterChat!.chat_npcs![0].avatar_blob_id !== 'old-chat-blob');
+  assert.equal(afterChat!.chat_npcs![0].fallback_avatar_url, undefined);
+  const afterCard = await db.cards.get(card.id);
+  assert.equal(afterCard!.npcs[0].avatar_blob_id, undefined, 'the card itself is untouched');
+  assert.equal(toasts[0].title, 'TestAddon set the portrait of "Maren"');
+
+  await toasts[0].action!.onClick();
+  const undone = await db.chats.get(own.id);
+  assert.equal(undone!.chat_npcs![0].avatar_blob_id, 'old-chat-blob');
+  assert.equal(undone!.chat_npcs![0].fallback_avatar_url, 'https://f');
+
+  // Group-chat member: the world may be a member card, so this chat is valid too.
+  await deps.setCardImage!({ id: card.id, target: 'location', targetId: 'l9', chatId: group.id, image: pngBlob() });
+  const afterGroup = await db.chats.get(group.id);
+  assert.ok(afterGroup!.chat_locations![0].background_blob_id !== 'old-group-bg');
+  assert.equal(toasts[1].title, 'TestAddon set the backdrop of "Salt Wharf"');
+});
+
+test('setCardImage rejects an unknown card, chat or target, and a chat of another card', async () => {
+  const toasts: Omit<ToastItem, 'id'>[] = [];
+  const deps = hostDepsWith(toasts);
+  const card = worldCard({ npcs: [npc({ id: 'n1', name: 'Kaelen' })] });
+  await db.cards.put(card);
+  const other = chatSession({ card_id: 'someone-else', title: 'Other' });
+  await db.chats.put(other);
+
+  await assert.rejects(
+    deps.setCardImage!({ id: 'missing-card', target: 'npc', targetId: 'n1', image: pngBlob() }),
+    /Card not found/
+  );
+  await assert.rejects(
+    deps.setCardImage!({ id: card.id, target: 'npc', targetId: 'n1', chatId: 'missing-chat', image: pngBlob() }),
+    /Chat not found/
+  );
+  await assert.rejects(
+    deps.setCardImage!({ id: card.id, target: 'npc', targetId: 'n1', chatId: other.id, image: pngBlob() }),
+    /does not belong to card/
+  );
+  await assert.rejects(
+    deps.setCardImage!({ id: card.id, target: 'npc', targetId: 'nope', image: pngBlob() }),
+    /NPC "nope" not found on card/
+  );
+  await assert.rejects(
+    deps.setCardImage!({ id: card.id, target: 'location', targetId: 'nope', image: pngBlob() }),
+    /Location "nope" not found on card/
+  );
+  await assert.rejects(
+    deps.setCardImage!({ id: card.id, target: 'npc', targetId: 'nope', chatId: other.id, image: pngBlob() }),
+    /does not belong to card/,
+    'the belongs-to check runs before the target lookup'
+  );
+  assert.equal(toasts.length, 0, 'no toast on failure');
+});
+
+test('cardImages: card entries always, chat entries only when includeChat, bad images omitted', async () => {
+  const toasts: Omit<ToastItem, 'id'>[] = [];
+  const deps = hostDepsWith(toasts);
+  await db.mediaBlobs.put({ id: 'blob-portrait', blob: pngBlob(), mime_type: 'image/png', created_at: 0 });
+  await db.mediaBlobs.put({ id: 'blob-n1', blob: pngBlob(), mime_type: 'image/png', created_at: 0 });
+  await db.mediaBlobs.put({ id: 'blob-l1', blob: pngBlob(), mime_type: 'image/png', created_at: 0 });
+
+  const card = worldCard({
+    avatar_blob_id: 'blob-portrait',
+    npcs: [
+      npc({ id: 'n1', name: 'Kaelen', short_description: 'Cartographer', visual_tags: 'tall, grey cloak', avatar_blob_id: 'blob-n1' }),
+      npc({ id: 'n2', name: 'Maren', short_description: 'Lantern-keeper', visual_tags: '' }),
+    ],
+    locations: [
+      loc({ id: 'l1', name: 'Lantern Steps', description: 'Stairs.', visual_tags: 'wet stone', background_blob_id: 'blob-l1' }),
+      // The blob row is missing: the entry stays, its image is omitted.
+      loc({ id: 'l2', name: 'Salt Wharf', description: 'Docks.', background_blob_id: 'missing-blob' }),
+    ],
+  });
+  await db.cards.put(card);
+  const own = chatSession({
+    card_id: card.id,
+    title: 'Chat One',
+    chat_npcs: [npc({ id: 'n3', name: 'Innkeep', short_description: 'Host' })],
+    chat_locations: [loc({ id: 'l3', name: 'Cellar', description: 'Below.' })],
+  });
+  await db.chats.put(own);
+  const group = chatSession({
+    card_id: 'another-card',
+    member_card_ids: [card.id],
+    title: 'Group chat',
+    chat_npcs: [npc({ id: 'n4', name: 'Guard', short_description: 'Watch' })],
+  });
+  await db.chats.put(group);
+  await db.chats.put(chatSession({ card_id: 'unrelated', title: 'Unrelated' }));
+
+  const withChat = await deps.cardImages!({ id: card.id, includeChat: true });
+  assert.ok(withChat);
+  assert.ok(withChat.portrait instanceof Blob);
+  const npcIds = withChat.npcs.map((e) => e.id).sort();
+  assert.deepEqual(npcIds, ['n1', 'n2', 'n3', 'n4'], 'card NPCs plus both chats’ NPCs (direct + member)');
+  const n1 = withChat.npcs.find((e) => e.id === 'n1')!;
+  assert.equal(n1.source, 'card');
+  assert.equal(n1.description, 'Cartographer', 'NPC description is short_description');
+  assert.equal(n1.visualTags, 'tall, grey cloak');
+  assert.ok(n1.image instanceof Blob);
+  const n2 = withChat.npcs.find((e) => e.id === 'n2')!;
+  assert.equal(n2.image, undefined);
+  assert.equal(n2.visualTags, undefined, 'empty visual_tags omitted');
+  const n3 = withChat.npcs.find((e) => e.id === 'n3')!;
+  assert.deepEqual(
+    { source: n3.source, chatId: n3.chatId, chatTitle: n3.chatTitle },
+    { source: 'chat', chatId: own.id, chatTitle: 'Chat One' }
+  );
+  const n4 = withChat.npcs.find((e) => e.id === 'n4')!;
+  assert.equal(n4.chatId, group.id, 'group-chat member chats are included');
+
+  const l1 = withChat.locations.find((e) => e.id === 'l1')!;
+  assert.equal(l1.description, 'Stairs.', 'location description is description');
+  assert.equal(l1.visualTags, 'wet stone');
+  assert.ok(l1.image instanceof Blob);
+  const l2 = withChat.locations.find((e) => e.id === 'l2')!;
+  assert.equal(l2.image, undefined, 'unreadable image omitted, entry kept');
+  assert.ok(withChat.locations.some((e) => e.id === 'l3' && e.source === 'chat'));
+
+  const withoutChat = await deps.cardImages!({ id: card.id, includeChat: false });
+  assert.ok(withoutChat);
+  assert.deepEqual(
+    withoutChat.npcs.map((e) => e.id).sort(),
+    ['n1', 'n2'],
+    'no chat entries without includeChat'
+  );
+  assert.ok(withoutChat.npcs.every((e) => e.source === 'card'));
+
+  // Character cards answer empty arrays plus the portrait.
+  const character = worldCard({ type: 'character', avatar_blob_id: 'blob-portrait' });
+  await db.cards.put(character);
+  const charResult = await deps.cardImages!({ id: character.id, includeChat: true });
+  assert.ok(charResult);
+  assert.deepEqual(charResult.npcs, []);
+  assert.deepEqual(charResult.locations, []);
+  assert.ok(charResult.portrait instanceof Blob);
+
+  assert.equal(await deps.cardImages!({ id: 'missing-card', includeChat: true }), null);
 });

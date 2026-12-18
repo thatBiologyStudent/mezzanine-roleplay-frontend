@@ -10,12 +10,12 @@ new permission names). Anything else in the manifest is rejected at install.
 
 | Permission | What the user sees on the consent panel | What it allows |
 |---|---|---|
-| `llm.chat` | "Use your text AI connection" | `llm.chat` — generate text with the user's configured text model, including tool calling and image inputs (API v2). Also `llm.connections` and `llm.models` (API v2): list the user's text connections and models and pick one. Names and ids only — never keys or URLs. |
-| `images.generate` | "Use your image connection" | `images.generate` — generate images with the user's configured image backend. API v2 adds the whole image engine under the same permission: `images.connections/models/samplers/upscalers/modelDefaults`, `images.edit` (img2img, inpaint, reference mode), `images.upscale`, `images.interrogate`. Connection names and capabilities only — never keys or URLs. |
-| `cards.read` | "Read your character and world cards" | `cards.list`, `cards.get` — read card summaries and full card objects (V3) with portraits. No chats, memories or persona progress. |
-| `cards.write` | "Create and change cards" | `cards.save`, `cards.setPortrait` — create cards and update existing ones. The app shows an undo toast after each change. |
+| `llm.chat` | "Use your text AI connection" | `llm.chat` — generate text with the user's configured text model, including tool calling and image inputs (API v2). Also `llm.connections` and `llm.models` (API v2): list the user's text connections — each with the user's saved models on it and the chat task's default model — and pick one. Names and ids only — never keys or URLs. |
+| `images.generate` | "Use your image connection" | `images.generate` — generate images with the user's configured image backend. API v2 adds the whole image engine under the same permission: `images.connections/models/samplers/upscalers/modelDefaults`, `images.edit` (img2img, inpaint, reference mode), `images.upscale`, `images.interrogate`. `images.connections` entries carry the user's saved image models and the image task's default. Connection names and capabilities only — never keys or URLs. |
+| `cards.read` | "Read your character and world cards" | `cards.list`, `cards.get` — read card summaries and full card objects (V3) with portraits. No chats, memories or persona progress. API v2 adds `cards.images`: a world card's portrait plus its NPC and location entries with their images. Entries discovered in the card's chats (`source: 'chat'`) are included only when the addon also holds `chat.read`; without it they are omitted silently. |
+| `cards.write` | "Create and change cards" | `cards.save`, `cards.setPortrait` — create cards and update existing ones. The app shows an undo toast after each change. API v2 adds `cards.setImage`: set a card portrait, an NPC portrait or a location backdrop, on the card or — when `chatId` is passed, which also requires `chat.read` — on one of its chats. |
 | `personas.read` | "Read your personas" | `personas.list` — names and descriptions of the user's personas. |
-| `chat.read` | "Read the chat you have open" | `chat.current` — the currently open chat: card, and the last 200 messages. |
+| `chat.read` | "Read the chat you have open" | `chat.current` — the currently open chat: card, and the last 200 messages. Also gates the chat-discovered entries in `cards.images` (API v2) and chat targets (`chatId`) in `cards.setImage` (API v2). |
 
 Always allowed (no permission needed): `storage.get/set/remove/keys`,
 `blobs.put/get/remove/list/usage` (API v2), `ui.toast`, `ui.theme`,

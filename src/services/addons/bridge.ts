@@ -24,6 +24,8 @@ const LARGE_PARAMS_METHODS = new Set([
   'images.upscale',
   'images.interrogate',
   'blobs.put',
+  // cards.setImage validates images up to 10 MB decoded (~13 MB as base64).
+  'cards.setImage',
 ]);
 
 /** A handler throws this to answer with a specific error code (default: 'failed'). */
