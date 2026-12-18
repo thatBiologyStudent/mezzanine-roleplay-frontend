@@ -10,6 +10,7 @@
 //! The Tauri commands at the bottom are thin wrappers; the real work lives in plain
 //! functions (`stage_package`, `commit_staged`, …) so it is testable without a runtime.
 
+pub mod github;
 pub mod install;
 pub mod manifest;
 pub mod protocol;
@@ -25,7 +26,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime, State};
 
 use manifest::{Manifest, PermissionDiff};
-use registry::{AddonRecord, AddonSource};
+use registry::{AddonRecord, AddonSource, PendingUpdate};
 
 /// Managed state: the addons directory and the registry behind a mutex.
 pub struct AddonsState {
@@ -81,8 +82,28 @@ pub struct AddonInfo {
     pub installed_at: u64,
     pub updated_at: u64,
     pub auto_update: bool,
+    pub beta: bool,
+    /// An update waiting for the user's consent (fields are camelCase inside).
+    pub pending_update: Option<PendingUpdate>,
     /// None when the active version's manifest cannot be read.
     pub manifest: Option<Manifest>,
+}
+
+/// Where a staged package came from, for the consent dialog.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum InspectSource {
+    File,
+    Github { owner: String, repo: String, tag: String },
+}
+
+/// The installed version's grants, when the addon is already installed.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstalledGrant {
+    pub version: String,
+    pub granted_permissions: Vec<String>,
+    pub granted_network: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,6 +113,29 @@ pub struct InspectResult {
     pub manifest: Manifest,
     pub existing: Option<AddonInfo>,
     pub diff: Option<PermissionDiff>,
+    pub source: InspectSource,
+    pub installed: Option<InstalledGrant>,
+    /// Requested permissions minus the installed grants (all of them when new).
+    pub new_permissions: Vec<String>,
+    pub new_network: Vec<String>,
+}
+
+/// The outcome of an update check for one addon.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum UpdateOutcome {
+    UpToDate { id: String, name: String },
+    Updated { id: String, name: String, from: String, to: String },
+    NeedsConsent {
+        id: String,
+        name: String,
+        version: String,
+        new_permissions: Vec<String>,
+        new_network: Vec<String>,
+        token: String,
+    },
+    Incompatible { id: String, name: String, message: String },
+    Error { id: String, name: String, message: String },
 }
 
 /// What staging produced: the token to commit with and the parsed manifest.
@@ -122,6 +166,8 @@ fn record_to_info(dir: &Path, record: &AddonRecord) -> AddonInfo {
         installed_at: record.installed_at,
         updated_at: record.updated_at,
         auto_update: record.auto_update,
+        beta: record.beta,
+        pending_update: record.pending_update.clone(),
         manifest,
     }
 }
@@ -159,11 +205,21 @@ fn new_token() -> String {
 /// Validate a package and stage it under `.staging/<token>/` together with a
 /// `source.json` recording where it came from. Only Rust code writes that file,
 /// so a file install can never claim a GitHub source (and its auto-updates).
-/// A future GitHub staging command writes `Github { repo }` there instead.
 pub fn stage_package(
     addons_dir: &Path,
     bytes: &[u8],
     app_version: &str,
+) -> Result<StagedInspect, String> {
+    stage_package_with_source(addons_dir, bytes, app_version, &AddonSource::File)
+}
+
+/// Like [`stage_package`], but records the given source (a GitHub install writes
+/// `Github { owner, repo, tag }` there).
+pub fn stage_package_with_source(
+    addons_dir: &Path,
+    bytes: &[u8],
+    app_version: &str,
+    source: &AddonSource,
 ) -> Result<StagedInspect, String> {
     let manifest = install::inspect(bytes)?;
     manifest.validate(app_version)?;
@@ -173,10 +229,50 @@ pub fn stage_package(
     fs::create_dir_all(&staging).map_err(|e| format!("Could not stage the addon: {e}"))?;
     fs::write(staging.join("addon.mzaddon"), bytes)
         .map_err(|e| format!("Could not stage the addon: {e}"))?;
-    let source = serde_json::to_string(&AddonSource::File).map_err(|e| e.to_string())?;
-    fs::write(staging.join("source.json"), source)
+    let source_json = serde_json::to_string(source).map_err(|e| e.to_string())?;
+    fs::write(staging.join("source.json"), source_json)
         .map_err(|e| format!("Could not stage the addon: {e}"))?;
     Ok(StagedInspect { token, manifest })
+}
+
+/// The installed-version extras every inspect result carries: the existing addon,
+/// the manifest diff, its grants, and what the staged manifest requests beyond
+/// those grants (all of it when the addon is new).
+#[allow(clippy::type_complexity)]
+fn inspect_extras(
+    dir: &Path,
+    records: &[AddonRecord],
+    manifest: &Manifest,
+) -> (
+    Option<AddonInfo>,
+    Option<PermissionDiff>,
+    Option<InstalledGrant>,
+    Vec<String>,
+    Vec<String>,
+) {
+    let existing_record = records.iter().find(|r| r.id == manifest.id);
+    let existing = existing_record.map(|r| record_to_info(dir, r));
+    let diff = existing_record
+        .and_then(|r| read_manifest(&registry::version_dir(dir, &r.id, &r.active_version)))
+        .map(|old| manifest::permission_diff(&old, manifest));
+    let installed = existing_record.map(|r| InstalledGrant {
+        version: r.active_version.clone(),
+        granted_permissions: r.granted_permissions.clone(),
+        granted_network: r.granted_network.clone(),
+    });
+    let new_permissions: Vec<String> = manifest
+        .permissions
+        .iter()
+        .filter(|p| !existing_record.map(|r| r.granted_permissions.contains(p)).unwrap_or(false))
+        .cloned()
+        .collect();
+    let new_network: Vec<String> = manifest
+        .network
+        .iter()
+        .filter(|h| !existing_record.map(|r| r.granted_network.contains(h)).unwrap_or(false))
+        .cloned()
+        .collect();
+    (existing, diff, installed, new_permissions, new_network)
 }
 
 /// Commit a staged package: read it back, validate again, check the granted
@@ -255,6 +351,9 @@ pub fn commit_staged(
         installed_at: now,
         updated_at: now,
         auto_update,
+        beta: false,
+        last_checked: 0,
+        pending_update: None,
     };
     // upsert preserves enabled/installed_at/auto_update and rotates
     // previous_version on updates (keeping it on same-version reinstalls).
@@ -346,6 +445,323 @@ pub fn rollback_addon(
     Ok(record)
 }
 
+/// Turn automatic updates on or off. Only GitHub installs can have them on.
+/// Saves the registry.
+pub fn set_auto_update_addon(
+    addons_dir: &Path,
+    records: &mut Vec<AddonRecord>,
+    id: &str,
+    on: bool,
+) -> Result<(), String> {
+    if !valid_id(id) {
+        return Err("Unknown addon.".to_string());
+    }
+    let record = records
+        .iter_mut()
+        .find(|r| r.id == id)
+        .ok_or_else(|| "That addon is not installed.".to_string())?;
+    if on && !matches!(record.source, AddonSource::Github { .. }) {
+        return Err(
+            "Automatic updates are only available for addons installed from GitHub.".to_string(),
+        );
+    }
+    record.auto_update = on;
+    record.updated_at = registry::now_ms();
+    registry::save(addons_dir, records)
+}
+
+/// Turn beta (pre-release) updates on or off. Saves the registry.
+pub fn set_beta_addon(
+    addons_dir: &Path,
+    records: &mut Vec<AddonRecord>,
+    id: &str,
+    on: bool,
+) -> Result<(), String> {
+    if !valid_id(id) {
+        return Err("Unknown addon.".to_string());
+    }
+    let record = records
+        .iter_mut()
+        .find(|r| r.id == id)
+        .ok_or_else(|| "That addon is not installed.".to_string())?;
+    record.beta = on;
+    record.updated_at = registry::now_ms();
+    registry::save(addons_dir, records)
+}
+
+// ---------------------------------------------------------------------------
+// Update checks.
+// ---------------------------------------------------------------------------
+
+/// The update decision for one addon, as a pure function of the record and the
+/// downloaded manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    UpToDate,
+    /// Newer version, no new permissions or sites: installs silently.
+    Silent,
+    NeedsConsent {
+        new_permissions: Vec<String>,
+        new_network: Vec<String>,
+    },
+    Incompatible(String),
+    WrongId,
+}
+
+pub fn decide_update(record: &AddonRecord, new_manifest: &Manifest, app_version: &str) -> Decision {
+    if new_manifest.id != record.id {
+        return Decision::WrongId;
+    }
+    if let Err(msg) = new_manifest.validate(app_version) {
+        return Decision::Incompatible(msg);
+    }
+    let greater = match (
+        manifest::parse_semver(&new_manifest.version),
+        manifest::parse_semver(&record.active_version),
+    ) {
+        (Some(new), Some(current)) => {
+            manifest::semver_cmp(&new, &current) == std::cmp::Ordering::Greater
+        }
+        // Unparseable versions: fall back to a plain string comparison.
+        _ => new_manifest.version != record.active_version,
+    };
+    if !greater {
+        return Decision::UpToDate;
+    }
+    let new_permissions: Vec<String> = new_manifest
+        .permissions
+        .iter()
+        .filter(|p| !record.granted_permissions.contains(p))
+        .cloned()
+        .collect();
+    let new_network: Vec<String> = new_manifest
+        .network
+        .iter()
+        .filter(|h| !record.granted_network.contains(h))
+        .cloned()
+        .collect();
+    if new_permissions.is_empty() && new_network.is_empty() {
+        Decision::Silent
+    } else {
+        Decision::NeedsConsent {
+            new_permissions,
+            new_network,
+        }
+    }
+}
+
+/// The 6-hour skip: a check is due when forced, never checked, or last checked
+/// 6 hours ago or more. Pure: unit-tested.
+pub fn check_due(record: &AddonRecord, now_ms: u64, force: bool) -> bool {
+    const SIX_HOURS_MS: u64 = 6 * 60 * 60 * 1000;
+    force || now_ms.saturating_sub(record.last_checked) >= SIX_HOURS_MS
+}
+
+/// Run the update check for one addon. Network errors become an `Error` outcome;
+/// one addon's failure never fails the whole call.
+async fn check_one_addon(
+    state: &AddonsState,
+    record: &AddonRecord,
+    app_version: &str,
+) -> UpdateOutcome {
+    let (owner, repo) = match &record.source {
+        AddonSource::Github { owner, repo, .. } => (owner.clone(), repo.clone()),
+        _ => {
+            return UpdateOutcome::Error {
+                id: record.id.clone(),
+                name: record.id.clone(),
+                message: "Not a GitHub install.".to_string(),
+            }
+        }
+    };
+    let name = read_manifest(&registry::version_dir(&state.dir, &record.id, &record.active_version))
+        .map(|m| m.name)
+        .unwrap_or_else(|| record.id.clone());
+    let err = |message: String| UpdateOutcome::Error {
+        id: record.id.clone(),
+        name: name.clone(),
+        message,
+    };
+
+    let release = match github::latest_release(&owner, &repo, record.beta).await {
+        Ok(r) => r,
+        Err(e) => return err(e),
+    };
+    // The tag is only a hint; the downloaded manifest's version decides.
+    if github::tag_says_up_to_date(&release.tag, &record.active_version) {
+        return UpdateOutcome::UpToDate {
+            id: record.id.clone(),
+            name,
+        };
+    }
+    let bytes = match github::download_asset(&release.asset).await {
+        Ok(b) => b,
+        Err(e) => return err(e),
+    };
+    let new_manifest = match install::inspect(&bytes) {
+        Ok(m) => m,
+        Err(e) => return err(e),
+    };
+    let source = AddonSource::Github {
+        owner,
+        repo,
+        tag: release.tag.clone(),
+    };
+    match decide_update(record, &new_manifest, app_version) {
+        Decision::UpToDate => UpdateOutcome::UpToDate {
+            id: record.id.clone(),
+            name,
+        },
+        Decision::WrongId => err("This update has a different id.".to_string()),
+        Decision::Incompatible(message) => UpdateOutcome::Incompatible {
+            id: record.id.clone(),
+            name,
+            message,
+        },
+        Decision::Silent => {
+            // No new permissions or sites: install now, keeping the old version as
+            // previous (the same rotation a manual update does). Grants stay as they
+            // were, minus anything the new manifest dropped.
+            let staged = match stage_package_with_source(&state.dir, &bytes, app_version, &source) {
+                Ok(s) => s,
+                Err(e) => return err(e),
+            };
+            let granted_p: Vec<String> = record
+                .granted_permissions
+                .iter()
+                .filter(|p| new_manifest.permissions.contains(p))
+                .cloned()
+                .collect();
+            let granted_n: Vec<String> = record
+                .granted_network
+                .iter()
+                .filter(|h| new_manifest.network.contains(h))
+                .cloned()
+                .collect();
+            let committed = {
+                let mut records = lock_records(state);
+                commit_staged(
+                    &state.dir,
+                    &mut records,
+                    &staged.token,
+                    &granted_p,
+                    &granted_n,
+                    app_version,
+                )
+            };
+            match committed {
+                Ok(_) => UpdateOutcome::Updated {
+                    id: record.id.clone(),
+                    name,
+                    from: record.active_version.clone(),
+                    to: new_manifest.version.clone(),
+                },
+                Err(e) => err(e),
+            }
+        }
+        Decision::NeedsConsent {
+            new_permissions,
+            new_network,
+        } => {
+            // Stage it and remember the pending update so the UI can show the
+            // consent card after a restart. Committing the token is the consent.
+            let staged = match stage_package_with_source(&state.dir, &bytes, app_version, &source) {
+                Ok(s) => s,
+                Err(e) => return err(e),
+            };
+            {
+                let mut records = lock_records(state);
+                if let Some(r) = records.iter_mut().find(|r| r.id == record.id) {
+                    r.pending_update = Some(PendingUpdate {
+                        version: new_manifest.version.clone(),
+                        new_permissions: new_permissions.clone(),
+                        new_network: new_network.clone(),
+                    });
+                    r.updated_at = registry::now_ms();
+                }
+                let _ = registry::save(&state.dir, &records);
+            }
+            UpdateOutcome::NeedsConsent {
+                id: record.id.clone(),
+                name,
+                version: new_manifest.version.clone(),
+                new_permissions,
+                new_network,
+                token: staged.token,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Developer-mode records.
+// ---------------------------------------------------------------------------
+
+/// Normalise and validate a developer-mode URL: `http://localhost:<port>` or
+/// `http://127.0.0.1:<port>`, no path; a trailing slash is dropped. Pure: unit-tested.
+pub fn valid_dev_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://localhost:")
+        .or_else(|| trimmed.strip_prefix("http://127.0.0.1:"))
+        .ok_or_else(|| "Use a local dev server URL like http://localhost:5173.".to_string())?;
+    if rest.is_empty() || rest.contains('/') || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return Err("The dev URL must be just http://localhost:<port>, no path.".to_string());
+    }
+    match rest.parse::<u32>() {
+        Ok(port) if port > 0 && port <= 65535 => Ok(trimmed.to_string()),
+        _ => Err("That port is not valid.".to_string()),
+    }
+}
+
+/// Add or update a developer-mode record. The manifest is validated exactly like a
+/// package's (file existence is a package-only check); everything it requests is
+/// granted — the dev confirmation happens in the UI. A dev record may not replace a
+/// package install with the same id, but re-adding the same dev id updates it.
+/// Saves the registry.
+pub fn add_dev_record(
+    addons_dir: &Path,
+    records: &mut Vec<AddonRecord>,
+    url: &str,
+    manifest_json: &str,
+    app_version: &str,
+) -> Result<AddonRecord, String> {
+    let url = valid_dev_url(url)?;
+    let manifest: Manifest = serde_json::from_str(manifest_json)
+        .map_err(|_| "That manifest is not valid JSON.".to_string())?;
+    manifest.validate(app_version)?;
+    if let Some(existing) = records.iter().find(|r| r.id == manifest.id) {
+        if !matches!(existing.source, AddonSource::Dev { .. }) {
+            return Err("That id is already installed from a package. Remove it first.".to_string());
+        }
+    }
+    let now = registry::now_ms();
+    let installed_at = records
+        .iter()
+        .find(|r| r.id == manifest.id)
+        .map(|r| r.installed_at)
+        .unwrap_or(now);
+    let record = AddonRecord {
+        id: manifest.id.clone(),
+        active_version: manifest.version.clone(),
+        previous_version: None,
+        source: AddonSource::Dev { url },
+        enabled: true,
+        granted_permissions: manifest.permissions.clone(),
+        granted_network: manifest.network.clone(),
+        installed_at,
+        updated_at: now,
+        auto_update: false,
+        beta: false,
+        last_checked: 0,
+        pending_update: None,
+    };
+    records.retain(|r| r.id != manifest.id);
+    records.push(record.clone());
+    registry::save(addons_dir, records)?;
+    Ok(record)
+}
+
 // ---------------------------------------------------------------------------
 // Tauri commands: thin wrappers around the plain functions above.
 // ---------------------------------------------------------------------------
@@ -377,25 +793,58 @@ pub fn addons_inspect_file(
     let app_version = app.package_info().version.to_string();
     let staged = stage_package(&state.dir, &bytes, &app_version)?;
 
-    let records = lock_records(&state);
-    let existing_record = records
-        .iter()
-        .find(|r| r.id == staged.manifest.id)
-        .cloned();
-    let existing = existing_record
-        .as_ref()
-        .map(|r| record_to_info(&state.dir, r));
-    let diff = existing_record
-        .as_ref()
-        .and_then(|r| {
-            read_manifest(&registry::version_dir(&state.dir, &r.id, &r.active_version))
-        })
-        .map(|old| manifest::permission_diff(&old, &staged.manifest));
+    let (existing, diff, installed, new_permissions, new_network) = {
+        let records = lock_records(&state);
+        inspect_extras(&state.dir, &records, &staged.manifest)
+    };
     Ok(InspectResult {
         token: staged.token,
         manifest: staged.manifest,
         existing,
         diff,
+        source: InspectSource::File,
+        installed,
+        new_permissions,
+        new_network,
+    })
+}
+
+/// Fetch the latest GitHub release of `repo`, download its .mzaddon asset and stage
+/// it like a file install. `beta` includes pre-releases.
+#[tauri::command]
+pub async fn addons_inspect_github(
+    app: AppHandle,
+    repo: String,
+    beta: bool,
+    state: State<'_, AddonsState>,
+) -> Result<InspectResult, String> {
+    let (owner, repo) = github::parse_repo(&repo)?;
+    let app_version = app.package_info().version.to_string();
+    let release = github::latest_release(&owner, &repo, beta).await?;
+    let bytes = github::download_asset(&release.asset).await?;
+    let source = AddonSource::Github {
+        owner: owner.clone(),
+        repo: repo.clone(),
+        tag: release.tag.clone(),
+    };
+    let staged = stage_package_with_source(&state.dir, &bytes, &app_version, &source)?;
+    let (existing, diff, installed, new_permissions, new_network) = {
+        let records = lock_records(&state);
+        inspect_extras(&state.dir, &records, &staged.manifest)
+    };
+    Ok(InspectResult {
+        token: staged.token,
+        manifest: staged.manifest,
+        existing,
+        diff,
+        source: InspectSource::Github {
+            owner,
+            repo,
+            tag: release.tag,
+        },
+        installed,
+        new_permissions,
+        new_network,
     })
 }
 
@@ -454,6 +903,81 @@ pub fn addons_rollback(id: String, state: State<'_, AddonsState>) -> Result<Addo
     let mut records = lock_records(&state);
     let record = rollback_addon(&state.dir, &mut records, &id)?;
     Ok(record_to_info(&state.dir, &record))
+}
+
+/// Check every GitHub install with auto_update on for a newer release. Addons
+/// checked less than 6 hours ago are skipped unless `force`. One addon at a time;
+/// one addon's failure never fails the whole call.
+#[tauri::command]
+pub async fn addons_check_updates(
+    app: AppHandle,
+    force: bool,
+    state: State<'_, AddonsState>,
+) -> Result<Vec<UpdateOutcome>, String> {
+    let app_version = app.package_info().version.to_string();
+    let now = registry::now_ms();
+    let candidates: Vec<AddonRecord> = {
+        let records = lock_records(&state);
+        records
+            .iter()
+            .filter(|r| {
+                matches!(r.source, AddonSource::Github { .. }) && r.enabled && r.auto_update
+            })
+            .cloned()
+            .collect()
+    };
+    let mut outcomes = Vec::new();
+    for record in candidates {
+        if !check_due(&record, now, force) {
+            continue;
+        }
+        // last_checked is set even when the check fails, and persisted.
+        {
+            let mut records = lock_records(&state);
+            if let Some(r) = records.iter_mut().find(|r| r.id == record.id) {
+                r.last_checked = now;
+            }
+            let _ = registry::save(&state.dir, &records);
+        }
+        outcomes.push(check_one_addon(state.inner(), &record, &app_version).await);
+    }
+    Ok(outcomes)
+}
+
+/// Turn automatic updates on or off (GitHub installs only).
+#[tauri::command]
+pub fn addons_set_auto_update(
+    id: String,
+    on: bool,
+    state: State<'_, AddonsState>,
+) -> Result<(), String> {
+    let mut records = lock_records(&state);
+    set_auto_update_addon(&state.dir, &mut records, &id, on)
+}
+
+/// Turn beta (pre-release) updates on or off.
+#[tauri::command]
+pub fn addons_set_beta(id: String, on: bool, state: State<'_, AddonsState>) -> Result<(), String> {
+    let mut records = lock_records(&state);
+    set_beta_addon(&state.dir, &mut records, &id, on)
+}
+
+/// Add or update a developer-mode record pointing at a local dev server.
+#[tauri::command]
+pub fn addons_add_dev(
+    app: AppHandle,
+    url: String,
+    manifest_json: String,
+    state: State<'_, AddonsState>,
+) -> Result<AddonInfo, String> {
+    let app_version = app.package_info().version.to_string();
+    let mut records = lock_records(&state);
+    let record = add_dev_record(&state.dir, &mut records, &url, &manifest_json, &app_version)?;
+    let mut info = record_to_info(&state.dir, &record);
+    // Dev records have no files on disk, so attach the manifest we just validated
+    // (record_to_info reads it from the version dir, which does not exist for dev).
+    info.manifest = serde_json::from_str(&manifest_json).ok();
+    Ok(info)
 }
 
 #[cfg(test)]
@@ -753,6 +1277,399 @@ mod tests {
         assert!(dir.join(ID).join("1.2.0").is_dir());
         assert!(dir.join(ID).join("1.1.0").is_dir());
         assert!(!dir.join(ID).join("1.0.0").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ----- Phase 3a: update decisions, flags, dev records -----
+
+    fn record_with(id: &str, version: &str, permissions: &[&str], network: &[&str]) -> AddonRecord {
+        AddonRecord {
+            id: id.to_string(),
+            active_version: version.to_string(),
+            previous_version: None,
+            source: AddonSource::Github {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+                tag: format!("v{version}"),
+            },
+            enabled: true,
+            granted_permissions: strs(permissions),
+            granted_network: strs(network),
+            installed_at: 1,
+            updated_at: 1,
+            auto_update: true,
+            beta: false,
+            last_checked: 0,
+            pending_update: None,
+        }
+    }
+
+    fn manifest_for(id: &str, version: &str, permissions: &[&str], network: &[&str]) -> Manifest {
+        Manifest {
+            id: id.to_string(),
+            name: "Test".to_string(),
+            version: version.to_string(),
+            api_version: 1,
+            min_mezzanine: None,
+            author: "t".to_string(),
+            description: String::new(),
+            icon: None,
+            entry: "index.html".to_string(),
+            permissions: strs(permissions),
+            network: strs(network),
+            contributes: Default::default(),
+            repository: None,
+        }
+    }
+
+    #[test]
+    fn decide_update_cases() {
+        let record = record_with(ID, "1.0.0", &["cards.read"], &["api.example.com"]);
+        // Same or older version: up to date.
+        assert_eq!(
+            decide_update(&record, &manifest_for(ID, "1.0.0", &["cards.read"], &[]), APP_VERSION),
+            Decision::UpToDate
+        );
+        assert_eq!(
+            decide_update(&record, &manifest_for(ID, "0.9.0", &["cards.read"], &[]), APP_VERSION),
+            Decision::UpToDate
+        );
+        // Newer, nothing new requested: silent.
+        assert_eq!(
+            decide_update(&record, &manifest_for(ID, "1.1.0", &["cards.read"], &["api.example.com"]), APP_VERSION),
+            Decision::Silent
+        );
+        // Newer but requesting less than granted: still silent.
+        assert_eq!(
+            decide_update(&record, &manifest_for(ID, "1.1.0", &[], &[]), APP_VERSION),
+            Decision::Silent
+        );
+        // New permission or site: needs consent.
+        assert_eq!(
+            decide_update(&record, &manifest_for(ID, "1.1.0", &["cards.read", "llm.chat"], &["api.example.com"]), APP_VERSION),
+            Decision::NeedsConsent {
+                new_permissions: strs(&["llm.chat"]),
+                new_network: vec![],
+            }
+        );
+        assert_eq!(
+            decide_update(&record, &manifest_for(ID, "1.1.0", &["cards.read"], &["api.example.com", "cdn.example.com"]), APP_VERSION),
+            Decision::NeedsConsent {
+                new_permissions: vec![],
+                new_network: strs(&["cdn.example.com"]),
+            }
+        );
+        // A different id is refused.
+        assert_eq!(
+            decide_update(&record, &manifest_for("com.example.other", "1.1.0", &[], &[]), APP_VERSION),
+            Decision::WrongId
+        );
+        // A manifest this app cannot run: incompatible with the validation message.
+        let mut too_new = manifest_for(ID, "1.1.0", &[], &[]);
+        too_new.api_version = 2;
+        match decide_update(&record, &too_new, APP_VERSION) {
+            Decision::Incompatible(msg) => assert!(msg.contains("newer Mezzanine")),
+            other => panic!("expected Incompatible, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn check_due_skips_recent_checks_unless_forced() {
+        let hour = 60 * 60 * 1000u64;
+        let mut record = record_with(ID, "1.0.0", &[], &[]);
+        let now = 100 * hour;
+        record.last_checked = now - hour; // 1 h ago
+        assert!(!check_due(&record, now, false));
+        assert!(check_due(&record, now, true), "force overrides the skip");
+        record.last_checked = now - 7 * hour; // 7 h ago
+        assert!(check_due(&record, now, false));
+        record.last_checked = 0; // never checked
+        assert!(check_due(&record, now, false));
+        // Exactly 6 h is due.
+        record.last_checked = now - 6 * hour;
+        assert!(check_due(&record, now, false));
+    }
+
+    #[test]
+    fn dev_url_validation() {
+        assert_eq!(
+            valid_dev_url("http://localhost:5173").unwrap(),
+            "http://localhost:5173"
+        );
+        assert_eq!(
+            valid_dev_url("http://localhost:5173/").unwrap(),
+            "http://localhost:5173",
+            "a trailing slash is normalised"
+        );
+        assert_eq!(
+            valid_dev_url("http://127.0.0.1:3000").unwrap(),
+            "http://127.0.0.1:3000"
+        );
+        assert!(valid_dev_url("https://localhost:5173").is_err());
+        assert!(valid_dev_url("http://localhost:5173/path").is_err());
+        assert!(valid_dev_url("http://localhost:").is_err());
+        assert!(valid_dev_url("http://localhost:0").is_err());
+        assert!(valid_dev_url("http://localhost:99999").is_err());
+        assert!(valid_dev_url("http://example.com:5173").is_err());
+        assert!(valid_dev_url("localhost:5173").is_err());
+    }
+
+    fn dev_manifest_json(id: &str, version: &str) -> String {
+        format!(
+            "{{\"id\":\"{id}\",\"name\":\"Dev\",\"version\":\"{version}\",\"apiVersion\":1,\"author\":\"t\",\"permissions\":[\"cards.read\"],\"network\":[\"api.example.com\"]}}"
+        )
+    }
+
+    #[test]
+    fn dev_record_create_readd_and_clash() {
+        let dir = temp_dir("dev");
+        let mut records = Vec::new();
+        let record = add_dev_record(
+            &dir,
+            &mut records,
+            "http://localhost:5173/",
+            &dev_manifest_json(ID, "0.1.0"),
+            APP_VERSION,
+        )
+        .unwrap();
+        assert_eq!(record.source, AddonSource::Dev { url: "http://localhost:5173".to_string() });
+        assert_eq!(record.granted_permissions, strs(&["cards.read"]));
+        assert_eq!(record.granted_network, strs(&["api.example.com"]));
+        assert!(!record.auto_update);
+        assert!(record.enabled);
+
+        // Re-adding the same dev id updates it and keeps installed_at.
+        let first_installed = record.installed_at;
+        let updated = add_dev_record(
+            &dir,
+            &mut records,
+            "http://127.0.0.1:3000",
+            &dev_manifest_json(ID, "0.2.0"),
+            APP_VERSION,
+        )
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(updated.active_version, "0.2.0");
+        assert_eq!(updated.installed_at, first_installed);
+        assert_eq!(
+            updated.source,
+            AddonSource::Dev { url: "http://127.0.0.1:3000".to_string() }
+        );
+
+        // A dev record may not replace a package install with the same id.
+        let dir2 = temp_dir("dev-clash");
+        let mut records2 = Vec::new();
+        install(&dir2, &mut records2, "1.0.0");
+        let err = add_dev_record(&dir2, &mut records2, "http://localhost:5173", &dev_manifest_json(ID, "0.1.0"), APP_VERSION)
+            .unwrap_err();
+        assert!(err.contains("already installed"));
+
+        // Bad URL and bad JSON are refused.
+        let mut records3 = Vec::new();
+        assert!(add_dev_record(&dir, &mut records3, "https://localhost:5173", &dev_manifest_json(ID, "0.1.0"), APP_VERSION).is_err());
+        assert!(add_dev_record(&dir, &mut records3, "http://localhost:5173", "not json", APP_VERSION).is_err());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn update_outcome_serializes_as_the_ts_types_expect() {
+        let outcome = UpdateOutcome::NeedsConsent {
+            id: "com.example.a".to_string(),
+            name: "A".to_string(),
+            version: "2.0.0".to_string(),
+            new_permissions: strs(&["llm.chat"]),
+            new_network: vec![],
+            token: "t-1".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&outcome).unwrap(),
+            serde_json::json!({
+                "outcome": "needsConsent",
+                "id": "com.example.a",
+                "name": "A",
+                "version": "2.0.0",
+                "newPermissions": ["llm.chat"],
+                "newNetwork": [],
+                "token": "t-1",
+            })
+        );
+        let up = UpdateOutcome::UpToDate {
+            id: "x".to_string(),
+            name: "X".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&up).unwrap(),
+            serde_json::json!({ "outcome": "upToDate", "id": "x", "name": "X" })
+        );
+        let updated = UpdateOutcome::Updated {
+            id: "x".to_string(),
+            name: "X".to_string(),
+            from: "1.0.0".to_string(),
+            to: "1.1.0".to_string(),
+        };
+        assert_eq!(
+            serde_json::to_value(&updated).unwrap(),
+            serde_json::json!({ "outcome": "updated", "id": "x", "name": "X", "from": "1.0.0", "to": "1.1.0" })
+        );
+    }
+
+    #[test]
+    fn inspect_result_serializes_with_the_new_fields() {
+        let result = InspectResult {
+            token: "t".to_string(),
+            manifest: manifest_for(ID, "1.0.0", &["cards.read"], &[]),
+            existing: None,
+            diff: None,
+            source: InspectSource::Github {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+                tag: "v1.0.0".to_string(),
+            },
+            installed: None,
+            new_permissions: strs(&["cards.read"]),
+            new_network: vec![],
+        };
+        let v = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            v["source"],
+            serde_json::json!({ "kind": "github", "owner": "o", "repo": "r", "tag": "v1.0.0" })
+        );
+        assert_eq!(v["newPermissions"], serde_json::json!(["cards.read"]));
+        assert_eq!(v["newNetwork"], serde_json::json!([]));
+        assert!(v["installed"].is_null());
+        assert!(v["existing"].is_null());
+    }
+
+    #[test]
+    fn auto_update_follows_the_source_on_commit() {
+        let dir = temp_dir("autoupdate");
+        let mut records = Vec::new();
+
+        // Fresh GitHub install: auto_update on.
+        let r = install_github(&dir, &mut records, "1.0.0", "o", "r");
+        assert!(r.auto_update);
+
+        // Paused (a rollback) -> reinstalling the same repo keeps the pause.
+        set_auto_update_addon(&dir, &mut records, ID, false).unwrap();
+        let r = install_github(&dir, &mut records, "1.1.0", "o", "r");
+        assert!(!r.auto_update, "same repo keeps the stored flag");
+
+        // A different repo turns auto_update back on.
+        let r = install_github(&dir, &mut records, "1.2.0", "o", "other");
+        assert!(r.auto_update, "a different repo resets the pause");
+
+        // GitHub -> file: off.
+        let staged = stage_package(
+            &dir,
+            &pkg(ID, "1.3.0", &["cards.read"], &["api.example.com"]),
+            APP_VERSION,
+        )
+        .unwrap();
+        let r = commit_staged(
+            &dir,
+            &mut records,
+            &staged.token,
+            &strs(&["cards.read"]),
+            &strs(&["api.example.com"]),
+            APP_VERSION,
+        )
+        .unwrap();
+        assert!(!r.auto_update);
+        assert_eq!(r.source, AddonSource::File);
+
+        // File -> GitHub: on (the reported bug).
+        let r = install_github(&dir, &mut records, "1.4.0", "o", "r");
+        assert!(r.auto_update, "file -> github turns auto_update on");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn beta_resets_when_the_source_changes() {
+        let dir = temp_dir("beta");
+        let mut records = Vec::new();
+        install_github(&dir, &mut records, "1.0.0", "o", "r");
+        set_beta_addon(&dir, &mut records, ID, true).unwrap();
+
+        // Same repo, new version (the tag moves): beta is kept.
+        let r = install_github(&dir, &mut records, "1.1.0", "o", "r");
+        assert!(r.beta, "same repo keeps beta");
+
+        // A different repo resets beta.
+        let r = install_github(&dir, &mut records, "1.2.0", "o", "other");
+        assert!(!r.beta, "a different repo resets beta");
+
+        // GitHub -> file also resets it.
+        set_beta_addon(&dir, &mut records, ID, true).unwrap();
+        let staged = stage_package(
+            &dir,
+            &pkg(ID, "1.3.0", &["cards.read"], &["api.example.com"]),
+            APP_VERSION,
+        )
+        .unwrap();
+        let r = commit_staged(
+            &dir,
+            &mut records,
+            &staged.token,
+            &strs(&["cards.read"]),
+            &strs(&["api.example.com"]),
+            APP_VERSION,
+        )
+        .unwrap();
+        assert!(!r.beta);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Stage + commit a package as a GitHub install of `owner`/`repo`.
+    fn install_github(
+        dir: &Path,
+        records: &mut Vec<AddonRecord>,
+        version: &str,
+        owner: &str,
+        repo: &str,
+    ) -> AddonRecord {
+        let source = AddonSource::Github {
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            tag: format!("v{version}"),
+        };
+        let staged = stage_package_with_source(
+            dir,
+            &pkg(ID, version, &["cards.read"], &["api.example.com"]),
+            APP_VERSION,
+            &source,
+        )
+        .unwrap();
+        commit_staged(
+            dir,
+            records,
+            &staged.token,
+            &strs(&["cards.read"]),
+            &strs(&["api.example.com"]),
+            APP_VERSION,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn auto_update_flag_rules() {
+        let dir = temp_dir("flags");
+        // A file install cannot turn auto_update on.
+        let mut records = Vec::new();
+        install(&dir, &mut records, "1.0.0");
+        assert!(set_auto_update_addon(&dir, &mut records, ID, true).is_err());
+        assert!(!get_record(&records, ID).auto_update);
+        assert!(set_auto_update_addon(&dir, &mut records, ID, false).is_ok());
+
+        // A GitHub install can.
+        let mut records = vec![record_with(ID, "1.0.0", &[], &[])];
+        records[0].auto_update = false;
+        assert!(set_auto_update_addon(&dir, &mut records, ID, true).is_ok());
+        assert!(get_record(&records, ID).auto_update);
+        assert!(set_beta_addon(&dir, &mut records, ID, true).is_ok());
+        assert!(get_record(&records, ID).beta);
+        // Unknown ids error.
+        assert!(set_auto_update_addon(&dir, &mut records, "com.example.nope", true).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,13 +7,39 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Where an addon came from. Serialized as `{"kind":"file"}` or
-/// `{"kind":"github","repo":"owner/name"}`.
+use super::manifest::{parse_semver, semver_cmp};
+
+/// Where an addon came from. Serialized as `{"kind":"file"}`,
+/// `{"kind":"github","owner":"o","repo":"r","tag":"v1.0.0"}` or
+/// `{"kind":"dev","url":"http://localhost:5173"}`.
+/// `owner`/`tag` default so records written by earlier builds still load.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum AddonSource {
     File,
-    Github { repo: String },
+    Github {
+        #[serde(default)]
+        owner: String,
+        repo: String,
+        #[serde(default)]
+        tag: String,
+    },
+    Dev {
+        url: String,
+    },
+}
+
+/// An update waiting for the user's consent. Serialized with camelCase fields
+/// (newPermissions/newNetwork) both in registry.json and over IPC, so the TS side
+/// has one shape; the record around it keeps snake_case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingUpdate {
+    pub version: String,
+    #[serde(default)]
+    pub new_permissions: Vec<String>,
+    #[serde(default)]
+    pub new_network: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +61,15 @@ pub struct AddonRecord {
     /// Default true (GitHub installs update automatically); file installs set false.
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
+    /// Also offer pre-releases when checking for updates (GitHub installs only).
+    #[serde(default)]
+    pub beta: bool,
+    /// Unix milliseconds of the last update check; 0 = never checked.
+    #[serde(default)]
+    pub last_checked: u64,
+    /// An update that needs the user's consent, kept so the UI can show it after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_update: Option<PendingUpdate>,
 }
 
 fn default_auto_update() -> bool {
@@ -80,13 +115,31 @@ pub fn save(addons_dir: &Path, records: &[AddonRecord]) -> Result<(), String> {
     Ok(())
 }
 
+/// Same install identity: same kind and same repo (GitHub) or URL (dev). The
+/// release tag may move without changing the identity.
+fn same_source_identity(a: &AddonSource, b: &AddonSource) -> bool {
+    match (a, b) {
+        (AddonSource::File, AddonSource::File) => true,
+        (
+            AddonSource::Github { owner: o1, repo: r1, .. },
+            AddonSource::Github { owner: o2, repo: r2, .. },
+        ) => o1 == o2 && r1 == r2,
+        (AddonSource::Dev { url: u1 }, AddonSource::Dev { url: u2 }) => u1 == u2,
+        _ => false,
+    }
+}
+
 /// Insert a new record or update an existing one after an install.
 /// On update, the old active version becomes `previous_version` — except on a
 /// same-version reinstall, where the existing previous_version is kept. After any
 /// upsert the invariant holds: previous != active (re-installing the previous
 /// version makes the old active the new previous).
-/// `installed_at`, `enabled` and `auto_update` are preserved (a rollback's pause stays
-/// paused).
+/// `installed_at`, `enabled` and `last_checked` are preserved. `auto_update` follows
+/// the source: a GitHub install updates automatically unless the same repo was
+/// already installed (a rollback's pause survives a manual reinstall of that repo);
+/// file and dev installs never auto-update. `beta` resets when the install identity
+/// changes, otherwise the stored flag stays. A `pending_update` survives unless the
+/// committed version is that or a later one.
 pub fn upsert(records: &mut Vec<AddonRecord>, record: AddonRecord) {
     match records.iter_mut().find(|r| r.id == record.id) {
         Some(existing) => {
@@ -99,7 +152,32 @@ pub fn upsert(records: &mut Vec<AddonRecord>, record: AddonRecord) {
             }
             updated.installed_at = existing.installed_at;
             updated.enabled = existing.enabled;
-            updated.auto_update = existing.auto_update;
+            updated.auto_update = match (&updated.source, &existing.source) {
+                (
+                    AddonSource::Github { owner, repo, .. },
+                    AddonSource::Github { owner: o, repo: r, .. },
+                ) if owner == o && repo == r => existing.auto_update,
+                (AddonSource::Github { .. }, _) => true,
+                _ => false,
+            };
+            updated.beta = if same_source_identity(&existing.source, &updated.source) {
+                existing.beta
+            } else {
+                false
+            };
+            updated.last_checked = existing.last_checked;
+            if let Some(pending) = &existing.pending_update {
+                let clears = match (
+                    parse_semver(&updated.active_version),
+                    parse_semver(&pending.version),
+                ) {
+                    (Some(a), Some(p)) => semver_cmp(&a, &p) != std::cmp::Ordering::Less,
+                    _ => true,
+                };
+                if !clears {
+                    updated.pending_update = Some(pending.clone());
+                }
+            }
             *existing = updated;
         }
         None => records.push(record),
@@ -145,7 +223,9 @@ mod tests {
             active_version: active.to_string(),
             previous_version: previous.map(str::to_string),
             source: AddonSource::Github {
-                repo: "owner/repo".to_string(),
+                owner: "owner".to_string(),
+                repo: "repo".to_string(),
+                tag: format!("v{active}"),
             },
             enabled: true,
             granted_permissions: vec!["cards.read".to_string()],
@@ -153,6 +233,9 @@ mod tests {
             installed_at: 1000,
             updated_at: 1000,
             auto_update: true,
+            beta: false,
+            last_checked: 0,
+            pending_update: None,
         }
     }
 
@@ -161,10 +244,38 @@ mod tests {
         let file = serde_json::to_value(AddonSource::File).unwrap();
         assert_eq!(file, serde_json::json!({ "kind": "file" }));
         let github = serde_json::to_value(AddonSource::Github {
-            repo: "o/r".to_string(),
+            owner: "o".to_string(),
+            repo: "r".to_string(),
+            tag: "v1.0.0".to_string(),
         })
         .unwrap();
-        assert_eq!(github, serde_json::json!({ "kind": "github", "repo": "o/r" }));
+        assert_eq!(
+            github,
+            serde_json::json!({ "kind": "github", "owner": "o", "repo": "r", "tag": "v1.0.0" })
+        );
+        let dev = serde_json::to_value(AddonSource::Dev {
+            url: "http://localhost:5173".to_string(),
+        })
+        .unwrap();
+        assert_eq!(
+            dev,
+            serde_json::json!({ "kind": "dev", "url": "http://localhost:5173" })
+        );
+    }
+
+    #[test]
+    fn old_github_source_shape_still_loads() {
+        // Records written before owner/tag existed keep loading (with empty owner/tag).
+        let json = r#"{"kind":"github","repo":"o/r"}"#;
+        let source: AddonSource = serde_json::from_str(json).unwrap();
+        match source {
+            AddonSource::Github { owner, repo, tag } => {
+                assert_eq!(owner, "");
+                assert_eq!(repo, "o/r");
+                assert_eq!(tag, "");
+            }
+            other => panic!("expected github, got {other:?}"),
+        }
     }
 
     #[test]
@@ -248,4 +359,42 @@ mod tests {
         assert!(id_dir.join("1.1.0").exists());
         fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn upsert_preserves_beta_and_last_checked() {
+        let mut records = vec![record("com.example.a", "1.0.0", None)];
+        records[0].beta = true;
+        records[0].last_checked = 4242;
+        let mut update = record("com.example.a", "1.1.0", None);
+        update.beta = false;
+        update.last_checked = 0;
+        upsert(&mut records, update);
+        assert!(records[0].beta);
+        assert_eq!(records[0].last_checked, 4242);
+    }
+
+    #[test]
+    fn pending_update_survives_older_commits_and_clears_on_that_or_later() {
+        let pending = || {
+            Some(PendingUpdate {
+                version: "2.0.0".to_string(),
+                new_permissions: vec!["llm.chat".to_string()],
+                new_network: vec![],
+            })
+        };
+        // Committing an older version keeps the pending update.
+        let mut records = vec![record("com.example.a", "1.0.0", None)];
+        records[0].pending_update = pending();
+        upsert(&mut records, record("com.example.a", "1.5.0", None));
+        assert_eq!(records[0].pending_update.as_ref().unwrap().version, "2.0.0");
+        // Committing that version clears it.
+        upsert(&mut records, record("com.example.a", "2.0.0", None));
+        assert!(records[0].pending_update.is_none());
+        // And a later version clears it too.
+        let mut records = vec![record("com.example.a", "1.0.0", None)];
+        records[0].pending_update = pending();
+        upsert(&mut records, record("com.example.a", "2.1.0", None));
+        assert!(records[0].pending_update.is_none());
+    }
+
 }

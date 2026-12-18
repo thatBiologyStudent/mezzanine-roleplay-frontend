@@ -12,6 +12,7 @@ use tauri::http::{header, Method, Request, Response, StatusCode};
 use tauri::{AppHandle, Manager, Runtime};
 
 use super::manifest::Manifest;
+use super::registry::AddonSource;
 use super::AddonsState;
 
 /// How the addon's own origin looks on each platform (Windows/Android use
@@ -179,10 +180,14 @@ fn build_response<R: Runtime>(app: &AppHandle<R>, method: &Method, raw_path: &st
         Err(_) => return not_found(),
     };
 
-    // Only the active version of an enabled addon is served.
+    // Only the active version of an enabled addon is served. Dev records have no
+    // files on disk (their URL is a local dev server), so they are never served here.
     let (version, granted_network) = {
         let records = state.registry.lock().unwrap_or_else(|p| p.into_inner());
-        match records.iter().find(|r| r.id == id && r.enabled) {
+        match records
+            .iter()
+            .find(|r| r.id == id && r.enabled && !matches!(r.source, AddonSource::Dev { .. }))
+        {
             Some(r) => (r.active_version.clone(), r.granted_network.clone()),
             None => return not_found(),
         }

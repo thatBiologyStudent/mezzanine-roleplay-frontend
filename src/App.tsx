@@ -26,6 +26,7 @@ import {
   pickPersonaForCard,
   refreshGreetingsInUntouchedChats,
 } from './services/cards/cardSessions';
+import { startAddonUpdateChecks } from './services/addons/updates';
 import { classifyImportFile, hasFiles } from './services/platform/fileDrop';
 import { buildPortraitPrompt, extractSceneImagePrompt, generateImageWithProfile } from './services/image';
 import {
@@ -174,6 +175,11 @@ function StudioShell() {
       localStorage.setItem(LAST_SEEN_KEY, __APP_VERSION__);
     })();
   }, [dbReady]);
+  // Addon update checks: first 15 s after start, then every 6 h (Rust skips addons
+  // checked recently). No-op outside the Tauri runtime.
+  useEffect(() => {
+    return startAddonUpdateChecks({ notify });
+  }, [notify]);
   const closeWhatsNew = () => {
     if (whatsNew?.afterUpdate) {
       localStorage.setItem(LAST_SEEN_KEY, __APP_VERSION__);

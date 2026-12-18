@@ -1,11 +1,19 @@
 // Hosts one installed addon in a sandboxed iframe and wires the message bridge.
 // Must be rendered inside ToastProvider (the ui.toast built-in uses useToast).
-import { useEffect, useMemo, useRef } from 'react';
-import { addonUrl } from '../../services/addons/api';
+//
+// Dev records (source.kind === 'dev') load from the author's local dev server
+// instead of the mzaddon protocol. The protocol's CSP does NOT apply there — the
+// dev server's own headers rule the page — so network limits are not enforced for
+// dev pages (net.fetch's host check still is). The bridge never trusts
+// event.origin (it is "null" for every sandboxed frame, dev included); it matches
+// event.source against the frame window, which works the same for dev frames.
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { addonBaseUrl, addonFrameSrc } from '../../services/addons/api';
 import { createBridge, type AddonHandler, type Bridge } from '../../services/addons/bridge';
+import { fetchDevManifest } from '../../services/addons/dev';
 import { createApiHandlers } from '../../services/addons/handlers';
 import { createHostDeps } from '../../services/addons/hostDeps';
-import type { AddonInfo } from '../../services/addons/types';
+import type { AddonInfo, Manifest } from '../../services/addons/types';
 import { useToast } from '../ui/ToastProvider';
 
 export interface AddonFrameProps {
@@ -53,10 +61,41 @@ export function AddonFrame({
   const latest = useRef({ context, handlers, onDone, notify, onTitle, getOpenChat });
   latest.current = { context, handlers, onDone, notify, onTitle, getOpenChat };
 
-  const src = useMemo(() => addonUrl(addon.id), [addon.id]);
+  // Dev records carry no files on disk, so their manifest comes from the dev
+  // server itself (fetched live, like the page). Installed addons read theirs
+  // from disk via addons_list.
+  const devUrl = addon.source.kind === 'dev' ? addon.source.url : null;
+  const isDev = devUrl !== null;
+  const [devManifest, setDevManifest] = useState<Manifest | null>(null);
+  const [devError, setDevError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!addon.enabled || !addon.manifest) return;
+    if (!devUrl) return;
+    let cancelled = false;
+    setDevManifest(null);
+    setDevError(null);
+    fetchDevManifest(devUrl)
+      .then((m) => {
+        if (!cancelled) setDevManifest(m);
+      })
+      .catch((err) => {
+        if (!cancelled) setDevError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [devUrl]);
+
+  const manifest = isDev ? devManifest : addon.manifest;
+
+  const src = useMemo(() => {
+    if (!manifest) return null;
+    // addonBaseUrl needs the Tauri runtime; dev frames never call it.
+    return addonFrameSrc(addon, manifest, isDev ? '' : addonBaseUrl());
+  }, [addon, manifest, isDev]);
+
+  useEffect(() => {
+    if (!addon.enabled || !manifest) return;
     const theme = { mode: 'dark' as const, tokens: readThemeTokens() };
 
     // The real API handlers, built once per addon identity; their deps read settings
@@ -65,7 +104,7 @@ export function AddonFrame({
       notify: (toast) => latest.current.notify(toast),
       getOpenChat: () => latest.current.getOpenChat?.() ?? null,
       setTitle: (_addonId, title) => latest.current.onTitle?.(title),
-      addonName: addon.manifest?.name ?? addon.id,
+      addonName: manifest.name ?? addon.id,
     });
     const apiHandlers = createApiHandlers(deps);
 
@@ -96,19 +135,26 @@ export function AddonFrame({
     return () => bridge.dispose();
     // Recreate only when the addon identity changes; props flow through `latest`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [addon.id, addon.enabled, addon.manifest, addon.grantedPermissions]);
+  }, [addon.id, addon.enabled, manifest, addon.grantedPermissions]);
 
   if (!addon.enabled) {
     return (
       <div className={`flex h-full w-full items-center justify-center bg-[#0B0B0D] text-sm text-[#9C988D] ${className ?? ''}`}>
-        {addon.manifest?.name ?? addon.id} is disabled.
+        {manifest?.name ?? addon.id} is disabled.
       </div>
     );
   }
-  if (!addon.manifest) {
+  if (isDev && devError) {
+    return (
+      <div className={`flex h-full w-full items-center justify-center bg-[#0B0B0D] p-6 text-center text-sm text-[#9C988D] ${className ?? ''}`}>
+        Could not load the dev addon: {devError}
+      </div>
+    );
+  }
+  if (!manifest || !src) {
     return (
       <div className={`flex h-full w-full items-center justify-center bg-[#0B0B0D] text-sm text-[#9C988D] ${className ?? ''}`}>
-        This addon's files could not be read.
+        {isDev ? 'Loading the dev addon…' : "This addon's files could not be read."}
       </div>
     );
   }
@@ -117,7 +163,7 @@ export function AddonFrame({
     <iframe
       ref={iframeRef}
       src={src}
-      title={addon.manifest.name}
+      title={manifest.name}
       sandbox="allow-scripts allow-forms allow-popups"
       referrerPolicy="no-referrer"
       allow=""

@@ -176,6 +176,9 @@ mod tests {
             installed_at: 0,
             updated_at: 0,
             auto_update: false,
+            beta: false,
+            last_checked: 0,
+            pending_update: None,
         }
     }
 

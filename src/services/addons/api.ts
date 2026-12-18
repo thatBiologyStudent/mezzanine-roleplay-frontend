@@ -1,7 +1,7 @@
 // Thin invoke wrappers for the addon commands, plus the mzaddon URL helpers.
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { isTauriRuntime } from '../platform/http';
-import type { AddonInfo, InspectResult } from './types';
+import type { AddonInfo, AddonSource, InspectResult, Manifest, UpdateOutcome } from './types';
 
 const NOT_TAURI = 'Addons need the Mezzanine app.';
 
@@ -18,6 +18,12 @@ export async function listAddons(): Promise<AddonInfo[]> {
 export async function inspectAddonFile(path: string): Promise<InspectResult> {
   requireTauri();
   return invoke<InspectResult>('addons_inspect_file', { path });
+}
+
+/** Fetch the latest GitHub release of `repo` (owner/repo or a github.com URL) and stage it. */
+export async function inspectAddonGithub(repo: string, beta: boolean): Promise<InspectResult> {
+  requireTauri();
+  return invoke<InspectResult>('addons_inspect_github', { repo, beta });
 }
 
 export async function commitAddon(
@@ -47,6 +53,30 @@ export async function setAddonEnabled(id: string, enabled: boolean): Promise<voi
 export async function rollbackAddon(id: string): Promise<AddonInfo> {
   requireTauri();
   return invoke<AddonInfo>('addons_rollback', { id });
+}
+
+/** Check every auto-updating GitHub install for a newer release (6 h skip unless forced). */
+export async function checkAddonUpdates(force: boolean): Promise<UpdateOutcome[]> {
+  requireTauri();
+  return invoke<UpdateOutcome[]>('addons_check_updates', { force });
+}
+
+/** Turn automatic updates on or off (GitHub installs only). */
+export async function setAddonAutoUpdate(id: string, on: boolean): Promise<void> {
+  requireTauri();
+  return invoke('addons_set_auto_update', { id, on });
+}
+
+/** Turn beta (pre-release) updates on or off. */
+export async function setAddonBeta(id: string, on: boolean): Promise<void> {
+  requireTauri();
+  return invoke('addons_set_beta', { id, on });
+}
+
+/** Add or update a developer-mode record pointing at a local dev server URL. */
+export async function addDevAddon(url: string, manifestJson: string): Promise<AddonInfo> {
+  requireTauri();
+  return invoke<AddonInfo>('addons_add_dev', { url, manifestJson });
 }
 
 /** Per-addon key-value storage (Rust: src-tauri/src/addons/storage.rs). */
@@ -100,4 +130,22 @@ export function addonUrl(id: string, path = '', base?: string): string {
     .map((s) => encodeURIComponent(s));
   const suffix = segments.length > 0 ? segments.join('/') : '';
   return `${root}${encodeURIComponent(id)}/${suffix}`;
+}
+
+/**
+ * The iframe src for an addon. Installed addons (file/github) are served by the
+ * mzaddon protocol from disk; dev records load from the author's dev server
+ * ( `${url}/${manifest.entry}` ), where the protocol's CSP does not apply.
+ * Pure: unit-tested. `protocolBase` is only used for installed addons.
+ */
+export function addonFrameSrc(
+  addon: { id: string; source: AddonSource },
+  manifest: Manifest | null,
+  protocolBase: string
+): string {
+  if (addon.source.kind === 'dev') {
+    const entry = manifest?.entry?.trim() || 'index.html';
+    return `${addon.source.url}/${entry}`;
+  }
+  return addonUrl(addon.id, '', protocolBase);
 }
