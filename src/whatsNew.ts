@@ -18,8 +18,8 @@ export interface WhatsNewEntry {
 /** Newest first. */
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
-    version: '0.4.0',
-    title: 'Addons: Alembic and Dramatis inside Mezzanine, and more providers',
+    version: '0.9.0',
+    title: 'Beta: addons (Alembic and Dramatis inside Mezzanine) and more providers',
     items: [
       {
         text: 'Addons: small apps that run inside Mezzanine and use your connections. Install them from the Discover list, from a GitHub link (they then update themselves) or from a downloaded .mzaddon file. Each addon asks before it gets access to your cards, chats or AI, and runs walled off from everything else.',
