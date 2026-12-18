@@ -63,6 +63,7 @@ test('hello gets a welcome with the granted permissions', async () => {
   assert.equal(welcome.apiVersion, 1);
   assert.equal(welcome.addonId, 'dev.test.addon');
   assert.deepEqual(welcome.permissions, ['cards.read']);
+  assert.deepEqual(welcome.network, ['api.example.com']);
   assert.deepEqual(welcome.context, { action: 'edit', cardId: 'c1' });
   assert.deepEqual(welcome.theme, { mode: 'dark', tokens: {} });
 });

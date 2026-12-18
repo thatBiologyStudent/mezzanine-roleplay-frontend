@@ -1,0 +1,57 @@
+# Permissions
+
+Permissions are declared in `manifest.json` and granted by the user on the
+consent panel at install time. Version 1 is all-or-nothing: the user accepts
+all of them or installs nothing. Every API call is checked against the granted
+list — a call whose permission was not granted fails with `permission_denied`.
+
+These are all the permissions API version 1 knows. Anything else in the
+manifest is rejected at install.
+
+| Permission | What the user sees on the consent panel | What it allows |
+|---|---|---|
+| `llm.chat` | "Use your text AI connection" | `llm.chat` — generate text with the user's configured text model. The addon never sees the URL, key or model. |
+| `images.generate` | "Use your image connection" | `images.generate` — generate images with the user's configured image backend. |
+| `cards.read` | "Read your character and world cards" | `cards.list`, `cards.get` — read card summaries and full card objects (V3) with portraits. No chats, memories or persona progress. |
+| `cards.write` | "Create and change cards" | `cards.save`, `cards.setPortrait` — create cards and update existing ones. The app shows an undo toast after each change. |
+| `personas.read` | "Read your personas" | `personas.list` — names and descriptions of the user's personas. |
+| `chat.read` | "Read the chat you have open" | `chat.current` — the currently open chat: card, and the last 200 messages. |
+
+Always allowed (no permission needed): `storage.get/set/remove/keys`,
+`ui.toast`, `ui.theme`, `ui.setTitle`, `files.open`, `files.save`,
+`context.get`, `addon.done`, `net.fetch` (the site check below applies),
+`call.cancel`.
+
+Only declare what you use. Every permission is a line on the user's consent
+panel, and updates that add permissions need the user's OK again before they
+install.
+
+## Network (declared sites)
+
+`network` in the manifest lists the sites your addon may talk to. It is not a
+permission with a checkbox of its own — the sites are listed on the same
+consent panel, and `net.fetch` plus the CSP enforce them.
+
+Rules for each entry (enforced at install):
+
+- a bare hostname, optionally with a leading `*.`;
+- no scheme, path or port;
+- no IP addresses, except `localhost`;
+- `*` alone is refused;
+- anything under `.localhost` is refused (including `tauri.localhost`,
+  `ipc.localhost`, `mzaddon.localhost`), except plain `localhost`.
+
+What a declaration allows:
+
+- **In your page (installed addons):** the CSP lets images, media and
+  `fetch`/`XHR` go to `https://<host>` for each declared host. `*.host` allows
+  `https://*.host` (proper subdomains, any depth — not the bare domain).
+  `localhost` allows `http://localhost:*` and `https://localhost:*` (any port,
+  for dev servers). Scripts, styles and fonts always come only from your own
+  files.
+- **`net.fetch`:** the app checks the URL's host against the granted list with
+  the same matching rules, requires https (http only for `localhost`), refuses
+  IP literals, and does not follow redirects.
+
+If your addon needs no external sites, leave `network` empty — the consent
+panel then says "No external sites."

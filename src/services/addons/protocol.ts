@@ -30,6 +30,8 @@ export interface WelcomeMessage {
   apiVersion: 1;
   addonId: string;
   permissions: string[];
+  /** The sites the user granted (checked by net.fetch). Additive in API v1. */
+  network: string[];
   context: unknown;
   theme: { mode: 'dark'; tokens: Record<string, string> };
 }

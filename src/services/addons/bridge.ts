@@ -119,6 +119,7 @@ export function createBridge(opts: BridgeOpts): Bridge {
         apiVersion: 1,
         addonId: opts.addon.id,
         permissions: opts.addon.permissions,
+        network: opts.addon.network,
         context: opts.context ?? null,
         theme,
       });
