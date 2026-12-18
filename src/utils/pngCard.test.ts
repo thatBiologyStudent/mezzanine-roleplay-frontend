@@ -104,3 +104,81 @@ test('PNG V3 (ccv3) tEXt chunk round-trip prefers ccv3 and supports UTF-8 charac
   assert.equal(parsed.name, 'Élodie — Café Archivist');
   assert.equal(parsed.description, utf8Card.description);
 });
+
+function wyvernRaw(greetings: unknown[]): Record<string, unknown> {
+  return {
+    spec: 'chara_card_v3',
+    spec_version: '3.0',
+    data: {
+      name: 'Wyvern Card',
+      scenario: 'Card scenario',
+      first_mes: 'Main opening',
+      alternate_greetings: ['plain alt'],
+      extensions: { wyvern: { greetings } },
+    },
+  };
+}
+
+test('import: Wyvern greetings become the alternates with their per-opening scenarios', () => {
+  const parsed = parseImportedCardJson(
+    wyvernRaw([
+      { id: 'g1', name: 'One', content: 'Opening one text', scenario: 'Scenario one' },
+      { id: 'g2', name: 'Two', content: 'Opening two text', scenario: '' },
+    ]),
+    () => 'id'
+  );
+  assert.deepEqual(parsed.alternate_greetings, ['Opening one text', 'Opening two text']);
+  assert.deepEqual(parsed.alternate_greeting_scenarios, ['Scenario one', '']);
+});
+
+test('import: swapped Wyvern fields are detected by the "Opening message:" prefix and swapped back', () => {
+  const parsed = parseImportedCardJson(
+    wyvernRaw([
+      { content: 'A short summary of the scene', scenario: 'Opening message: The real opening text' },
+      { content: 'Scenario: summary two', scenario: 'opening message: real opening two' },
+    ]),
+    () => 'id'
+  );
+  assert.deepEqual(parsed.alternate_greetings, ['The real opening text', 'real opening two']);
+  assert.deepEqual(parsed.alternate_greeting_scenarios, ['A short summary of the scene', 'summary two']);
+});
+
+test('import: swapped Wyvern fields are detected by length alone', () => {
+  const longOpening = 'Rain lashes the harbor while the clan argues over the map. '.repeat(8);
+  const parsed = parseImportedCardJson(
+    wyvernRaw([{ content: 'Short summary', scenario: longOpening.trim() }]),
+    () => 'id'
+  );
+  assert.deepEqual(parsed.alternate_greetings, [longOpening.trim()]);
+  assert.deepEqual(parsed.alternate_greeting_scenarios, ['Short summary']);
+});
+
+test('import: no Wyvern extension keeps the plain alternate_greetings behaviour', () => {
+  const parsed = parseImportedCardJson(
+    {
+      spec: 'chara_card_v2',
+      spec_version: '2.0',
+      data: {
+        name: 'Plain Card',
+        first_mes: 'Main opening',
+        alternate_greetings: ['Alt A', '', 'Alt B'],
+      },
+    },
+    () => 'id'
+  );
+  assert.deepEqual(parsed.alternate_greetings, ['Alt A', 'Alt B']);
+  assert.equal(parsed.alternate_greeting_scenarios, undefined);
+});
+
+test('export then import round-trips alternate_greeting_scenarios aligned with cleaned greetings', () => {
+  const card: StoryCard = {
+    ...sampleWorldCard,
+    alternate_greetings: ['Alt one', '', 'Alt two'],
+    alternate_greeting_scenarios: ['Scen one', 'Scen dropped with the empty greeting', 'Scen two'],
+  };
+  const encoded = embedCardJsonIntoPng(makeMinimalValidPng(), card, 'v3');
+  const extracted = extractCardJsonFromPng(encoded);
+  const parsed = parseImportedCardJson(extracted.raw, () => 'id-roundtrip');
+  assert.deepEqual(parsed.alternate_greetings, ['Alt one', 'Alt two']);
+  assert.deepEqual(parsed.alternate_greeting_scenarios, ['Scen one', 'Scen two']);
+});

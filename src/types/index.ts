@@ -60,6 +60,12 @@ export interface StoryCard {
   first_message: string;
   /** Other ways to open the story; new chats offer them as swipes on the first message. */
   alternate_greetings?: string[];
+  /**
+   * Per-opening scenarios, aligned by index with alternate_greetings (Wyvern-style):
+   * a non-empty entry replaces the card's scenario when a chat starts with that opening.
+   * '' or missing = use the card's scenario.
+   */
+  alternate_greeting_scenarios?: string[];
   mes_example: string;
   system_prompt: string;
   /** Read last, right after the chat history ("post-history instructions" in other apps). */
@@ -213,6 +219,8 @@ export interface ChatMessage {
   plan_advance?: { plan_id: string; steps: number };
   /** A custom opening: written from this description of how the story should start (Write my own opening). */
   opening_note?: string;
+  /** Which opening this root greeting message is: 0 = first_message, N = alternate_greetings[N-1]. */
+  greeting_index?: number;
   /** In-story time of this reply (<story_time/> tag; missing on old replies, carry the last known one forward). */
   story_time?: StoryTime;
   /** The reply's own time didn't hold up and the app set the clock instead (shown as "Clock corrected"). */

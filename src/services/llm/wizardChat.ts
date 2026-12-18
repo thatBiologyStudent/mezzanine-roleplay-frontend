@@ -199,7 +199,9 @@ interface RefinePlan {
   name?: string;
   tags?: unknown;
   visual_tags?: string;
-  rewrite?: Array<{ field?: string; how?: string }>;
+  rewrite?: Array<{ field?: string; how?: string; index?: number }>;
+  /** Alternative openings to delete, by their original numbers (1 = first). */
+  remove_greetings?: unknown;
   npcs?: CastChanges<NpcDraft>;
   locations?: CastChanges<LocationDraft>;
 }
@@ -247,14 +249,27 @@ export async function refineCardWithAI(params: Connection & {
   const card = params.card;
   const fieldBudget = Math.max(1500, Math.min(params.maxOutputTokens ?? 4000, 8000));
 
+  const alternateGreetingsText = (perField: number) => {
+    const list = card.alternate_greetings ?? [];
+    const scenarios = card.alternate_greeting_scenarios ?? [];
+    const numbered = list
+      .map((g, i) => {
+        const scen = (scenarios[i] ?? '').trim();
+        return `${i + 1}. ${g}${scen ? `\n   (scenario: ${clip(scen, 200)})` : ''}`;
+      })
+      .join('\n');
+    return `## alternate_greetings (Alternative openings)\n${clip(numbered || '(none)', perField)}`;
+  };
+
   const cardText = (perField: number) =>
     [
       `Name: ${card.name}`,
       `Tags: ${card.tags.join(', ')}`,
       `Visual tags: ${card.visual_tags}`,
-      ...REFINABLE.filter((f) => !(isWorld && f === 'mes_example')).map(
-        (f) => `## ${f} (${fieldLabel(f, isWorld)})\n${clip(card[f] || '(empty)', perField)}`
-      ),
+      ...REFINABLE.filter((f) => !(isWorld && f === 'mes_example')).flatMap((f) => {
+        const section = `## ${f} (${fieldLabel(f, isWorld)})\n${clip(card[f] || '(empty)', perField)}`;
+        return f === 'first_message' ? [section, alternateGreetingsText(perField)] : [section];
+      }),
       isWorld && (card.npcs ?? []).length > 0
         ? `## NPCs\n${(card.npcs ?? []).map((n) => `- ${n.name}: ${clip(n.short_description, 300)}`).join('\n')}`
         : '',
@@ -277,11 +292,12 @@ export async function refineCardWithAI(params: Connection & {
         content: [
           `You edit a roleplay ${isWorld ? 'world' : 'character'} card on request. Decide the smallest set of changes that fully does what the user asks, keeping everything else as it is.`,
           `Long text fields are rewritten later: list them in "rewrite" with exact field keys (${REFINABLE.join(', ')}) and short instructions. Include a field only if it must change, but do include every field the change affects so the card stays consistent.`,
+          'Alternative openings (alternate_greetings) are separate openings, not part of the first message. The main opening is "first_message"; each alternative opening is numbered in the card below (1 = the first). To change one, add a rewrite item {"field":"alternate_greeting","index":N,"how":"…"} with its number; index 0 writes a NEW alternative opening. Use "first_message" only when the user means the main opening. To delete alternative openings, list their numbers in "remove_greetings":[N,…].',
           'Set name, tags or visual_tags only if they change.',
           isWorld
             ? 'NPC and location changes go in "npcs" / "locations" with add (full entries), update (by current name; new_name to rename) and remove (names).'
             : '',
-          'Output ONLY JSON: {"summary":"one sentence for the user","name":"","tags":[],"visual_tags":"","rewrite":[{"field":"personality","how":"what to change"}]' +
+          'Output ONLY JSON: {"summary":"one sentence for the user","name":"","tags":[],"visual_tags":"","rewrite":[{"field":"personality","how":"what to change"},{"field":"alternate_greeting","index":0,"how":"…"}],"remove_greetings":[]' +
             (isWorld
               ? ',"npcs":{"add":[{"name":"","short_description":"","visual_tags":""}],"update":[],"remove":[]},"locations":{"add":[{"name":"","description":""}],"update":[],"remove":[]}}'
               : '}'),
@@ -297,11 +313,19 @@ export async function refineCardWithAI(params: Connection & {
   });
   const plan = parseModelJson<RefinePlan>(planRaw);
 
+  const originalGreetings = card.alternate_greetings ?? [];
+  const greetings = [...originalGreetings];
+  // Per-opening scenarios stay aligned with the greetings through every edit below.
+  const greetingScenarios = originalGreetings.map(
+    (_, i) => (card.alternate_greeting_scenarios ?? [])[i] ?? ''
+  );
   const patch: WizardCardDraft = {
     ...card,
     tags: [...card.tags],
     npcs: [...(card.npcs ?? [])],
     locations: [...(card.locations ?? [])],
+    alternate_greetings: greetings,
+    alternate_greeting_scenarios: greetingScenarios,
   };
   const changed: string[] = [];
 
@@ -329,14 +353,54 @@ export async function refineCardWithAI(params: Connection & {
     }));
   }
 
-  const rewrites = (Array.isArray(plan.rewrite) ? plan.rewrite : []).filter(
-    (r): r is { field: RefinableField; how?: string } => REFINABLE.includes(r?.field as RefinableField)
-  );
-  const total = 1 + rewrites.length;
-  for (let i = 0; i < rewrites.length; i++) {
-    const { field, how } = rewrites[i];
-    const label = fieldLabel(field, isWorld);
-    params.onProgress?.({ step: i + 2, total, label });
+  // Rewrite jobs: REFINABLE fields, plus alternative openings by their original
+  // number (1 = first; 0 or out of range writes a new one). Alternative openings
+  // never touch first_message.
+  const jobs: Array<{
+    label: string;
+    how?: string;
+    current: string;
+    /** World greeting: speaker-section format in the prompt and the ensureSpeakerSections pass. */
+    sceneField: boolean;
+    commit: (text: string) => void;
+  }> = [];
+  for (const r of Array.isArray(plan.rewrite) ? plan.rewrite : []) {
+    if (!r || typeof r !== 'object') continue;
+    const field = typeof r.field === 'string' ? r.field : '';
+    const how = typeof r.how === 'string' ? r.how : undefined;
+    if (REFINABLE.includes(field as RefinableField)) {
+      const f = field as RefinableField;
+      jobs.push({
+        label: fieldLabel(f, isWorld),
+        how,
+        current: card[f] || '(empty)',
+        sceneField: isWorld && f === 'first_message',
+        commit: (text) => {
+          patch[f] = text;
+        },
+      });
+    } else if (field === 'alternate_greeting') {
+      const index = Number(r.index);
+      const exists = Number.isInteger(index) && index >= 1 && index <= originalGreetings.length;
+      jobs.push({
+        label: exists ? `Alternative opening ${index}` : 'New alternative opening',
+        how,
+        current: exists ? originalGreetings[index - 1] : '(empty)',
+        sceneField: isWorld,
+        commit: (text) => {
+          if (exists) greetings[index - 1] = text;
+          else {
+            greetings.push(text);
+            greetingScenarios.push('');
+          }
+        },
+      });
+    }
+  }
+  const total = 1 + jobs.length;
+  for (let i = 0; i < jobs.length; i++) {
+    const job = jobs[i];
+    params.onProgress?.({ step: i + 2, total, label: job.label });
     const raw = await completeText({
       ...conn,
       temperature: 0.8,
@@ -347,25 +411,37 @@ export async function refineCardWithAI(params: Connection & {
           role: 'system',
           content:
             'You revise one field of a roleplay card. Output ONLY the full new text of that field: no heading, no quotes, no commentary. Keep what the request does not touch, keep the length similar unless asked otherwise, and stay consistent with the rest of the card. Use {{char}} and {{user}} placeholders where the card does.' +
-            (isWorld && field === 'first_message' ? `\n${WORLD_GREETING_FORMAT}` : ''),
+            (job.sceneField ? `\n${WORLD_GREETING_FORMAT}` : ''),
         },
         {
           role: 'user',
-          content: `# Card (other fields shortened)\n${cardText(1200)}\n\n# Field to revise: ${label}\n${card[field] || '(empty)'}\n\n# Change request\n${params.instruction}${
-            how ? `\n\n# What to change in this field\n${how}` : ''
+          content: `# Card (other fields shortened)\n${cardText(1200)}\n\n# Field to revise: ${job.label}\n${job.current}\n\n# Change request\n${params.instruction}${
+            job.how ? `\n\n# What to change in this field\n${job.how}` : ''
           }`,
         },
       ],
     });
-    let text = cleanFieldText(raw, label);
-    if (text && isWorld && field === 'first_message') {
+    let text = cleanFieldText(raw, job.label);
+    if (text && job.sceneField) {
       const names = (patch.npcs ?? card.npcs ?? []).map((n) => n.name);
       text = (await ensureSpeakerSections({ ...conn, text, names })).text;
     }
     if (text) {
-      patch[field] = text;
-      changed.push(label);
+      job.commit(text);
+      changed.push(job.label);
     }
+  }
+
+  // Delete alternative openings by their original numbers (1 = first); invalid ones ignored.
+  const removeGreetings = new Set(
+    (Array.isArray(plan.remove_greetings) ? plan.remove_greetings : [])
+      .map((n) => Number(n))
+      .filter((n) => Number.isInteger(n) && n >= 1 && n <= originalGreetings.length)
+  );
+  if (removeGreetings.size > 0) {
+    patch.alternate_greetings = greetings.filter((_, i) => !removeGreetings.has(i + 1));
+    patch.alternate_greeting_scenarios = greetingScenarios.filter((_, i) => !removeGreetings.has(i + 1));
+    for (const n of [...removeGreetings].sort((a, b) => a - b)) changed.push(`Removed alternative opening ${n}`);
   }
 
   const summary = String(plan.summary ?? '').trim() || (changed.length > 0 ? 'Done.' : 'Nothing needed changing.');

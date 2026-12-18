@@ -192,14 +192,19 @@ export function buildGreetingMessages(
   now: number,
   newId: () => string = () => `msg-${crypto.randomUUID().slice(0, 10)}`
 ): ChatMessage[] {
-  const texts = [card.first_message, ...(card.alternate_greetings ?? [])].filter((t) => t.trim());
+  // greeting_index is the position in [first_message, ...alternate_greetings] BEFORE empty
+  // ones are filtered out, so an empty alternate in the middle does not shift the numbers.
+  const indexed = [card.first_message, ...(card.alternate_greetings ?? [])]
+    .map((text, index) => ({ text, index }))
+    .filter(({ text }) => text.trim());
   // Distinct timestamps keep the swipe order equal to the card's order.
-  return texts.map((text, i) => ({
+  return indexed.map(({ text, index }, i) => ({
     id: newId(),
     chat_id: chatId,
     parent_id: null,
     role: 'assistant' as const,
     content: replaceMacros(text, card.name, personaName),
+    greeting_index: index,
     created_at: now + i,
     updated_at: now + i,
   }));
@@ -1772,6 +1777,24 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
   const cardTakesOver = cardPromptsApply && Boolean(card.custom_prompts);
   const relationOf = (key: string) => chat.npc_relations?.[key]?.note?.trim() || '';
 
+  // The opening this chat started with can carry its own scenario (per-opening scenarios):
+  // the root greeting message says which opening it was. Older chats have no greeting_index,
+  // so match the root's text against the alternates after the same macro replacement
+  // buildGreetingMessages applies.
+  const rootGreeting = branchMessages.find((m) => m.parent_id === null);
+  let greetingIndex = rootGreeting?.greeting_index;
+  if (greetingIndex === undefined && rootGreeting) {
+    const idx = (card.alternate_greetings ?? []).findIndex(
+      (g) => replaceMacros(g, card.name, userName) === rootGreeting.content
+    );
+    if (idx >= 0) greetingIndex = idx + 1;
+  }
+  const openingScenario =
+    greetingIndex !== undefined && greetingIndex > 0
+      ? (card.alternate_greeting_scenarios?.[greetingIndex - 1] ?? '').trim()
+      : '';
+  const scenarioText = openingScenario || card.scenario;
+
   const matchedLore = matchLorebookEntries(
     [...card.lorebook, ...groupCards.flatMap((c) => c.lorebook), ...extraLore],
     branchMessages,
@@ -1814,7 +1837,7 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
         if (isWorld) {
           if (card.description.trim()) parts.push(`## World Premise\n${macro(card.description.trim())}`);
           if (card.personality.trim()) parts.push(`## World Rules & Lore\n${macro(card.personality.trim())}`);
-          if (card.scenario.trim()) parts.push(`## Scenario\n${macro(card.scenario.trim())}`);
+          if (scenarioText.trim()) parts.push(`## Scenario\n${macro(scenarioText.trim())}`);
           if (card.mes_example?.trim())
             parts.push(
               `## Example Scene\nA style reference only: match its voice and structure. These events did not happen in this story.\n${macro(card.mes_example.trim())}`
@@ -1823,7 +1846,7 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
           if (card.description.trim())
             parts.push(`## Character Description (${charName})\n${macro(card.description.trim())}`);
           if (card.personality.trim()) parts.push(`## Personality\n${macro(card.personality.trim())}`);
-          if (card.scenario.trim()) parts.push(`## Scenario\n${macro(card.scenario.trim())}`);
+          if (scenarioText.trim()) parts.push(`## Scenario\n${macro(scenarioText.trim())}`);
           if (card.mes_example.trim()) parts.push(`## Example Dialogue\n${macro(card.mes_example.trim())}`);
           const seen = relationOf(cardRelationKey(card.id));
           if (seen) parts.push(`## How ${charName} Sees ${userName}\n${seen}`);

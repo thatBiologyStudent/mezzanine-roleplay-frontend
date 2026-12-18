@@ -221,12 +221,86 @@ function cleanGreetings(greetings: string[] | undefined): string[] {
   return (greetings ?? []).filter((g) => g.trim());
 }
 
+/**
+ * Wyvern cards (CCv3) carry per-opening data in data.extensions.wyvern.greetings: one entry
+ * per ALTERNATIVE opening (same order as data.alternate_greetings; first_mes is not in it).
+ * `content` is the opening message and `scenario` replaces the card's scenario for chats that
+ * start with that opening. Newer Wyvern exports put the two the other way round; that is detected here.
+ *
+ * Returns null when the card carries no usable Wyvern greetings, so the caller keeps the
+ * plain alternate_greetings behaviour.
+ */
+export function wyvernGreetings(
+  data: Record<string, unknown>
+): { greetings: string[]; scenarios: string[] } | null {
+  const extensions =
+    data.extensions && typeof data.extensions === 'object'
+      ? (data.extensions as Record<string, unknown>)
+      : {};
+  const wyvern =
+    extensions.wyvern && typeof extensions.wyvern === 'object'
+      ? (extensions.wyvern as Record<string, unknown>)
+      : {};
+  const list = wyvern.greetings;
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const entries = list.filter(
+    (e): e is Record<string, unknown> => Boolean(e) && typeof e === 'object'
+  );
+  const hasText = entries.some((e) => {
+    const c = typeof e.content === 'string' ? e.content.trim() : '';
+    const s = typeof e.scenario === 'string' ? e.scenario.trim() : '';
+    return Boolean(c || s);
+  });
+  if (!hasText) return null;
+
+  const greetings: string[] = [];
+  const scenarios: string[] = [];
+  for (const e of entries) {
+    let msg = (typeof e.content === 'string' ? e.content : '').trim();
+    let scen = (typeof e.scenario === 'string' ? e.scenario : '').trim();
+    // Swapped fields: scenario holds the real opening (often prefixed "Opening message:"),
+    // or is far longer than the content (a full opening vs a short summary).
+    let swapped = false;
+    if (/^opening message:\s*/i.test(scen)) {
+      scen = scen.replace(/^opening message:\s*/i, '').trim();
+      swapped = true;
+    } else if (scen.length > 2 * msg.length && scen.length > 300) {
+      swapped = true;
+    }
+    if (swapped) {
+      [msg, scen] = [scen, msg];
+      scen = scen.replace(/^scenario:\s*/i, '').trim();
+    }
+    if (!msg) continue;
+    greetings.push(msg);
+    scenarios.push(scen);
+  }
+  if (greetings.length === 0) return null;
+  return { greetings, scenarios };
+}
+
+/** Scenarios aligned with the greetings that survive cleanGreetings (same indices kept). */
+function alignedGreetingScenarios(card: StoryCard): string[] {
+  const scenarios = card.alternate_greeting_scenarios ?? [];
+  const out: string[] = [];
+  (card.alternate_greetings ?? []).forEach((g, i) => {
+    if (!g.trim()) return;
+    out.push(scenarios[i] ?? '');
+  });
+  return out;
+}
+
 function foliorpExtension(card: StoryCard): Record<string, unknown> {
+  const greetingScenarios = alignedGreetingScenarios(card);
   return {
     card_type: card.type,
     custom_prompts: card.custom_prompts ?? false,
     message_style: card.message_style ?? 'prose',
     visual_tags: card.visual_tags,
+    // Aligned with the cleaned alternate_greetings written next to this extension.
+    ...(greetingScenarios.some((s) => s.trim())
+      ? { alternate_greeting_scenarios: greetingScenarios }
+      : {}),
     npcs: card.npcs.map((n) => ({
       id: n.id,
       name: n.name,
@@ -473,6 +547,24 @@ export function parseImportedCardJson(
       ? foliorpExt.custom_prompts
       : Boolean(systemPrompt || postHistory) && messageStyle !== 'prose';
 
+  // Openings: Wyvern's per-opening greetings win when present; otherwise the plain
+  // alternate_greetings, with any FolioRP scenarios kept aligned through the same cleaning.
+  const wyvern = wyvernGreetings(data);
+  const rawAlternates = Array.isArray(data.alternate_greetings) ? data.alternate_greetings : [];
+  const foliorpScenarios = Array.isArray(foliorpExt.alternate_greeting_scenarios)
+    ? foliorpExt.alternate_greeting_scenarios
+    : [];
+  const plainGreetings: string[] = [];
+  const plainScenarios: string[] = [];
+  rawAlternates.forEach((g, i) => {
+    if (typeof g !== 'string' || !g.trim()) return;
+    plainGreetings.push(g);
+    plainScenarios.push(typeof foliorpScenarios[i] === 'string' ? foliorpScenarios[i] : '');
+  });
+  const alternateGreetings = wyvern ? wyvern.greetings : plainGreetings;
+  const scenarioList = wyvern ? wyvern.scenarios : plainScenarios;
+  const alternateGreetingScenarios = scenarioList.some((s) => s.trim()) ? scenarioList : undefined;
+
   return {
     id: createId(),
     type: cardType,
@@ -482,7 +574,8 @@ export function parseImportedCardJson(
     personality: portable ? asString(portable.personality) : asString(data.personality),
     scenario: asString(data.scenario),
     first_message: firstMessage,
-    alternate_greetings: asStringArray(data.alternate_greetings),
+    alternate_greetings: alternateGreetings,
+    ...(alternateGreetingScenarios ? { alternate_greeting_scenarios: alternateGreetingScenarios } : {}),
     mes_example: asString(data.mes_example),
     system_prompt: systemPrompt,
     post_history_instructions: postHistory || undefined,
