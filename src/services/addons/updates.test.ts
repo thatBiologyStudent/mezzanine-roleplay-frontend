@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { outcomeToast } from './updates';
-import type { UpdateOutcome } from './types';
+import { outcomeToast, updateGrants } from './updates';
+import type { InspectResult, UpdateOutcome } from './types';
 
 test('outcomeToast: updated becomes an info toast', () => {
   const outcome: UpdateOutcome = {
@@ -53,4 +53,52 @@ test('outcomeToast: errors and upToDate stay quiet', () => {
     null
   );
   assert.equal(outcomeToast({ outcome: 'upToDate', id: 'x', name: 'X' }), null);
+});
+
+function inspect(overrides: Partial<InspectResult> = {}): InspectResult {
+  return {
+    token: 't',
+    manifest: {
+      id: 'com.example.a',
+      name: 'Dramatis',
+      version: '2.0.0',
+      apiVersion: 1,
+      author: 'Me',
+      description: '',
+      entry: 'index.html',
+      permissions: ['cards.read', 'llm.chat'],
+      network: ['api.github.com'],
+      contributes: { newCard: [], cardActions: [] },
+    },
+    existing: null,
+    diff: null,
+    source: { kind: 'github', owner: 'o', repo: 'r', tag: 'v2.0.0' },
+    installed: null,
+    newPermissions: ['llm.chat'],
+    newNetwork: [],
+    ...overrides,
+  };
+}
+
+test('updateGrants: existing grants plus the new items', () => {
+  const result = updateGrants(['cards.read'], ['api.github.com'], inspect());
+  assert.deepEqual(result, {
+    permissions: ['cards.read', 'llm.chat'],
+    network: ['api.github.com'],
+  });
+});
+
+test('updateGrants: a granted permission the new manifest dropped is not committed', () => {
+  const result = updateGrants(['cards.read', 'cards.write'], [], inspect());
+  assert.deepEqual(result.permissions, ['cards.read', 'llm.chat']);
+});
+
+test('updateGrants: network hosts the new manifest dropped are not committed', () => {
+  const result = updateGrants([], ['example.com', 'api.github.com'], inspect());
+  assert.deepEqual(result.network, ['api.github.com']);
+});
+
+test('updateGrants: duplicates collapse', () => {
+  const result = updateGrants(['cards.read'], [], inspect({ newPermissions: ['cards.read'] }));
+  assert.deepEqual(result.permissions, ['cards.read']);
 });

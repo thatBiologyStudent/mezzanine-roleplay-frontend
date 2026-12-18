@@ -7,7 +7,7 @@
 import type { ToastItem } from '../../types';
 import { isTauriRuntime } from '../platform/http';
 import { checkAddonUpdates } from './api';
-import type { UpdateOutcome } from './types';
+import type { InspectResult, UpdateOutcome } from './types';
 
 type Notify = (toast: Omit<ToastItem, 'id'>) => void;
 
@@ -15,6 +15,11 @@ export interface UpdateCheckOpts {
   notify: Notify;
   /** Called after any outcome other than upToDate, so lists can refresh. */
   onChange?: () => void;
+  /**
+   * Called when an update needs consent; the needsConsent toast gets a "Review"
+   * action that invokes it (e.g. open Settings → Addons). outcomeToast stays pure.
+   */
+  onReview?: (outcome: Extract<UpdateOutcome, { outcome: 'needsConsent' }>) => void;
 }
 
 /**
@@ -49,6 +54,25 @@ export async function checkNow(): Promise<UpdateOutcome[]> {
   return checkAddonUpdates(true);
 }
 
+/**
+ * The grants to commit for an update: the existing grants plus the new items,
+ * intersected with the new manifest (an update that dropped a granted permission
+ * must not fail the subset check). Pure: unit-tested.
+ */
+export function updateGrants(
+  grantedPermissions: string[],
+  grantedNetwork: string[],
+  inspect: InspectResult
+): { permissions: string[]; network: string[] } {
+  const permissions = [...new Set([...grantedPermissions, ...inspect.newPermissions])].filter((p) =>
+    inspect.manifest.permissions.includes(p)
+  );
+  const network = [...new Set([...grantedNetwork, ...inspect.newNetwork])].filter((h) =>
+    inspect.manifest.network.includes(h)
+  );
+  return { permissions, network };
+}
+
 const FIRST_DELAY_MS = 15_000;
 const INTERVAL_MS = 6 * 60 * 60 * 1000;
 
@@ -80,7 +104,17 @@ export function startAddonUpdateChecks(opts: UpdateCheckOpts): () => void {
         console.warn(`Addon update check failed for ${outcome.id}: ${outcome.message}`);
       } else {
         const toast = outcomeToast(outcome);
-        if (toast) opts.notify(toast);
+        if (toast) {
+          if (outcome.outcome === 'needsConsent' && opts.onReview) {
+            const onReview = opts.onReview;
+            opts.notify({
+              ...toast,
+              action: { label: 'Review', onClick: () => onReview(outcome) },
+            });
+          } else {
+            opts.notify(toast);
+          }
+        }
       }
       if (outcome.outcome !== 'upToDate') opts.onChange?.();
     }

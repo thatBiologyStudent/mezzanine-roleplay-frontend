@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
 import {
   BookMarked,
+  ChevronDown,
   Compass,
   Globe2,
   MessageSquarePlus,
   MessagesSquare,
   Plus,
+  Puzzle,
   Search,
   Sparkles,
   Trash2,
@@ -15,9 +17,16 @@ import {
   X,
 } from 'lucide-react';
 import type { CardType, ChatSession, StoryCard } from '../../types';
+import type { NewCardEntry } from '../../services/addons/contributions';
 import { AvatarImage } from '../ui/AvatarImage';
 import { windowDragRegion } from './WindowTitleBar';
 import { CommunityLinks } from './CommunityLinks';
+
+export interface SidebarAddon {
+  id: string;
+  name: string;
+  iconUrl?: string;
+}
 
 interface LibrarySidebarProps {
   cards: StoryCard[];
@@ -35,6 +44,13 @@ interface LibrarySidebarProps {
   onOpenLorebooks: () => void;
   onOpenPersonas: () => void;
   onOpenCardex: () => void;
+  /** Enabled addons with a page contribution, for the Addons section. */
+  addons?: SidebarAddon[];
+  activeAddonId?: string | null;
+  onOpenAddon?: (id: string) => void;
+  /** New Card menu entries contributed by addons (empty = today's button). */
+  addonNewCards?: NewCardEntry[];
+  onAddonNewCard?: (entry: NewCardEntry) => void;
   /** The "What's new" button at the bottom: the app version, and a dot for a while after an update. */
   appVersion: string;
   whatsNewDot: boolean;
@@ -58,6 +74,11 @@ export function LibrarySidebar({
   onOpenLorebooks,
   onOpenPersonas,
   onOpenCardex,
+  addons,
+  activeAddonId,
+  onOpenAddon,
+  addonNewCards,
+  onAddonNewCard,
   appVersion,
   whatsNewDot,
   onOpenWhatsNew,
@@ -65,6 +86,8 @@ export function LibrarySidebar({
 }: LibrarySidebarProps) {
   const [search, setSearch] = useState('');
   const [filterType, setFilterType] = useState<'all' | CardType>('all');
+  const [newCardMenuOpen, setNewCardMenuOpen] = useState(false);
+  const hasAddonNewCards = (addonNewCards?.length ?? 0) > 0;
 
   const filteredCards = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -126,14 +149,92 @@ export function LibrarySidebar({
 
       <div className="space-y-2.5 border-b border-[#23232B] px-3.5 py-3">
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => onCreateCard(filterType === 'world' ? 'world' : 'character')}
-            className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#D99B3E] px-3 py-2 text-xs font-semibold text-[#0B0B0D] transition-colors hover:bg-[#E5AB52] whitespace-nowrap"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            New Card
-          </button>
+          {hasAddonNewCards ? (
+            <div className="relative flex flex-1">
+              <button
+                type="button"
+                onClick={() => onCreateCard(filterType === 'world' ? 'world' : 'character')}
+                className="flex flex-1 items-center justify-center gap-1.5 rounded-l-lg bg-[#D99B3E] px-3 py-2 text-xs font-semibold text-[#0B0B0D] transition-colors hover:bg-[#E5AB52] whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                New Card
+              </button>
+              <button
+                type="button"
+                aria-label="New card options"
+                aria-expanded={newCardMenuOpen}
+                onClick={() => setNewCardMenuOpen((v) => !v)}
+                className="rounded-r-lg border-l border-[#0B0B0D]/25 bg-[#D99B3E] px-2 py-2 text-[#0B0B0D] transition-colors hover:bg-[#E5AB52]"
+              >
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+              {newCardMenuOpen && (
+                <>
+                  <button
+                    type="button"
+                    aria-label="Close menu"
+                    className="fixed inset-0 z-20 cursor-default"
+                    onClick={() => setNewCardMenuOpen(false)}
+                  />
+                  <div className="absolute left-0 top-full z-30 mt-1 w-56 rounded-lg border border-[#2A2A34] bg-[#17171D] p-1 shadow-xl">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewCardMenuOpen(false);
+                        onCreateCard('character');
+                        onCloseMobile?.();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-[#CFCBC0] transition-colors hover:bg-[#23232B]"
+                    >
+                      <User className="h-3.5 w-3.5 text-[#9C988D]" aria-hidden="true" />
+                      Blank character
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewCardMenuOpen(false);
+                        onCreateCard('world');
+                        onCloseMobile?.();
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-[#CFCBC0] transition-colors hover:bg-[#23232B]"
+                    >
+                      <Globe2 className="h-3.5 w-3.5 text-[#9C988D]" aria-hidden="true" />
+                      Blank world
+                    </button>
+                    <div className="my-1 border-t border-[#23232B]" />
+                    {addonNewCards!.map((entry) => (
+                      <button
+                        type="button"
+                        key={`${entry.addonId}-${entry.contributionId}`}
+                        onClick={() => {
+                          setNewCardMenuOpen(false);
+                          onAddonNewCard?.(entry);
+                          onCloseMobile?.();
+                        }}
+                        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-[#CFCBC0] transition-colors hover:bg-[#23232B]"
+                      >
+                        {entry.iconUrl ? (
+                          <img src={entry.iconUrl} alt="" className="h-4 w-4 rounded object-cover" />
+                        ) : (
+                          <Puzzle className="h-3.5 w-3.5 text-[#D99B3E]" aria-hidden="true" />
+                        )}
+                        <span className="truncate">{entry.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onCreateCard(filterType === 'world' ? 'world' : 'character')}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#D99B3E] px-3 py-2 text-xs font-semibold text-[#0B0B0D] transition-colors hover:bg-[#E5AB52] whitespace-nowrap"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              New Card
+            </button>
+          )}
           <button
             type="button"
             onClick={onImportCard}
@@ -380,6 +481,36 @@ export function LibrarySidebar({
               </ul>
             )}
           </div>
+        </div>
+      )}
+      {addons && addons.length > 0 && (
+        <div className="border-t border-[#23232B] px-2.5 py-2">
+          <div className="mb-1 px-2 text-[11px] font-medium uppercase tracking-wide text-[#9C988D]">Addons</div>
+          <ul className="space-y-0.5">
+            {addons.map((addon) => (
+              <li key={addon.id}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenAddon?.(addon.id);
+                    onCloseMobile?.();
+                  }}
+                  className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
+                    addon.id === activeAddonId
+                      ? 'bg-[#1D1D24] text-[#ECEAE4]'
+                      : 'text-[#CFCBC0] hover:bg-[#15151B] hover:text-[#ECEAE4]'
+                  }`}
+                >
+                  {addon.iconUrl ? (
+                    <img src={addon.iconUrl} alt="" className="h-4 w-4 shrink-0 rounded object-cover" />
+                  ) : (
+                    <Puzzle className="h-4 w-4 shrink-0 text-[#D99B3E]" aria-hidden="true" />
+                  )}
+                  <span className="truncate text-xs font-medium">{addon.name}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
       <div className="border-t border-[#23232B] px-2.5 py-1.5">

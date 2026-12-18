@@ -69,7 +69,34 @@ export async function fetchDevManifest(url: string): Promise<Manifest> {
 
 /** Load a dev addon: validate the URL, fetch its manifest, register the record. */
 export async function loadDevAddon(url: string): Promise<AddonInfo> {
+  const inspected = await inspectDevAddon(url);
+  return addDevAddon(inspected.url, inspected.manifestText);
+}
+
+export interface DevInspection {
+  /** The normalized dev server URL. */
+  url: string;
+  manifest: Manifest;
+  /** The raw manifest JSON, ready for addDevAddon. */
+  manifestText: string;
+}
+
+/**
+ * Fetch and validate a dev server's manifest without registering anything, so the
+ * UI can show the consent panel before adding. Pure network + parsing; the Rust
+ * side re-validates on addDevAddon.
+ */
+export async function inspectDevAddon(url: string): Promise<DevInspection> {
   const base = normalizeDevUrl(url);
   const manifestText = await fetchDevManifestText(base);
-  return addDevAddon(base, manifestText);
+  let json: unknown;
+  try {
+    json = JSON.parse(manifestText);
+  } catch {
+    throw new Error('The dev manifest is not valid JSON.');
+  }
+  if (typeof json !== 'object' || json === null || Array.isArray(json)) {
+    throw new Error('The dev manifest has an unexpected shape.');
+  }
+  return { url: base, manifest: json as Manifest, manifestText };
 }

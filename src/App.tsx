@@ -27,6 +27,11 @@ import {
   refreshGreetingsInUntouchedChats,
 } from './services/cards/cardSessions';
 import { startAddonUpdateChecks } from './services/addons/updates';
+import { notifyAddonsChanged, useAddons } from './hooks/useAddons';
+import { AddonView } from './components/addons/AddonView';
+import { addonIconUrl } from './components/addons/AddonIcon';
+import { cardActionsFor, newCardEntries, pageAddons } from './services/addons/contributions';
+import type { SettingsTab } from './components/modals/SettingsModal';
 import { classifyImportFile, hasFiles } from './services/platform/fileDrop';
 import { buildPortraitPrompt, extractSceneImagePrompt, generateImageWithProfile } from './services/image';
 import {
@@ -148,6 +153,9 @@ function StudioShell() {
   const [rightDrawerOpen, setRightDrawerOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('card');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('text');
+  const { addons, loaded: addonsLoaded } = useAddons();
+  const [openAddon, setOpenAddon] = useState<{ id: string; context?: unknown } | null>(null);
   // What's new: shown once after an update; the sidebar button reopens it.
   const [whatsNew, setWhatsNew] = useState<{ entries: WhatsNewEntry[]; afterUpdate: boolean } | null>(null);
   const [whatsNewDot, setWhatsNewDot] = useState(() => {
@@ -178,7 +186,14 @@ function StudioShell() {
   // Addon update checks: first 15 s after start, then every 6 h (Rust skips addons
   // checked recently). No-op outside the Tauri runtime.
   useEffect(() => {
-    return startAddonUpdateChecks({ notify });
+    return startAddonUpdateChecks({
+      notify,
+      onChange: notifyAddonsChanged,
+      onReview: () => {
+        setSettingsTab('addons');
+        setSettingsOpen(true);
+      },
+    });
   }, [notify]);
   const closeWhatsNew = () => {
     if (whatsNew?.afterUpdate) {
@@ -475,6 +490,33 @@ function StudioShell() {
         await createNewChatForCard(target);
       }
     }
+  };
+
+  // ---- Addons ----
+  // The open addon view; cleared when the addon is removed or disabled.
+  const openAddonRecord = openAddon
+    ? addons.find((a) => a.id === openAddon.id && a.enabled) ?? null
+    : null;
+  useEffect(() => {
+    if (!addonsLoaded || !openAddon) return;
+    if (!addons.some((a) => a.id === openAddon.id && a.enabled)) setOpenAddon(null);
+  }, [addons, addonsLoaded, openAddon]);
+
+  /** addon.done: close the view; a returned cardId selects that card. */
+  const handleAddonDone = (result: unknown) => {
+    setOpenAddon(null);
+    const cardId =
+      result && typeof result === 'object' ? (result as { cardId?: unknown }).cardId : undefined;
+    if (typeof cardId === 'string') {
+      void db.cards.get(cardId).then((card) => {
+        if (card) void handleSelectCard(cardId);
+      });
+    }
+  };
+
+  const openAddonSettings = () => {
+    setSettingsTab('addons');
+    setSettingsOpen(true);
   };
 
   const handleNewChat = async (cardId: string) => {
@@ -2942,19 +2984,45 @@ function StudioShell() {
       chats={chats}
       activeCardId={activeCardId}
       activeChatId={activeChatId}
-      onSelectCard={handleSelectCard}
-      onSelectChat={(id) => setActiveChatId(id)}
-      onNewChat={handleNewChat}
+      onSelectCard={(id) => {
+        setOpenAddon(null);
+        void handleSelectCard(id);
+      }}
+      onSelectChat={(id) => {
+        setOpenAddon(null);
+        setActiveChatId(id);
+      }}
+      onNewChat={(id) => {
+        setOpenAddon(null);
+        void handleNewChat(id);
+      }}
       onDeleteChat={handleDeleteChat}
       onDeleteCard={handleDeleteCardFromLibrary}
-      onCreateCard={(initialType) =>
-        setCardEditorState({ open: true, card: null, initialType })
-      }
-      onImportCard={handleImportCard}
+      onCreateCard={(initialType) => {
+        setOpenAddon(null);
+        setCardEditorState({ open: true, card: null, initialType });
+      }}
+      onImportCard={() => {
+        setOpenAddon(null);
+        void handleImportCard();
+      }}
       onImportChat={() => setChatImportOpen(true)}
       onOpenLorebooks={() => setLorebookManagerOpen(true)}
       onOpenPersonas={() => setPersonasOpen(true)}
       onOpenCardex={() => setCardexOpen(true)}
+      addons={pageAddons(addons).map((a) => {
+        const iconUrl = addonIconUrl(a);
+        return { id: a.id, name: a.manifest!.name, ...(iconUrl ? { iconUrl } : {}) };
+      })}
+      activeAddonId={openAddon?.id ?? null}
+      onOpenAddon={(id) => setOpenAddon({ id })}
+      addonNewCards={newCardEntries(addons, addonIconUrl)}
+      onAddonNewCard={(entry) =>
+        setOpenAddon({
+          id: entry.addonId,
+          context: { action: 'newCard', contributionId: entry.contributionId },
+        })
+      }
       appVersion={__APP_VERSION__}
       whatsNewDot={whatsNewDot}
       onOpenWhatsNew={() => setWhatsNew({ entries: WHATS_NEW, afterUpdate: false })}
@@ -3094,7 +3162,17 @@ function StudioShell() {
         </div>
       )}
 
-      {/* Center Narrative Workspace */}
+      {/* Center Narrative Workspace, or the open addon's view */}
+      {openAddonRecord ? (
+        <AddonView
+          addon={openAddonRecord}
+          context={openAddon?.context}
+          onClose={() => setOpenAddon(null)}
+          onOpenSettings={openAddonSettings}
+          getOpenChat={() => (activeChatId ? { chatId: activeChatId } : null)}
+          onDone={handleAddonDone}
+        />
+      ) : (
       <ChatWorkspace
         card={activeCard}
         sceneCard={sceneCard}
@@ -3179,6 +3257,7 @@ function StudioShell() {
         backgroundBlobId={currentBackgroundBlobId}
         messageStyle={(sceneCard ?? activeCard)?.message_style ?? 'prose'}
       />
+      )}
 
       {/* Desktop Right Inspector */}
       <div className="hidden h-full w-[328px] shrink-0 xl:block">{inspectorNode}</div>
@@ -3204,10 +3283,19 @@ function StudioShell() {
       {settingsOpen && (
         <SettingsModal
           settings={settings}
+          initialTab={settingsTab}
+          onOpenAddon={(id) => {
+            setSettingsOpen(false);
+            setSettingsTab('text');
+            setOpenAddon({ id });
+          }}
           onSaveSettings={async (next) => {
             await db.settings.put(next);
           }}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => {
+            setSettingsOpen(false);
+            setSettingsTab('text');
+          }}
           onDatabaseRestored={() => {
             setActiveCardId(null);
             setActiveChatId(null);
@@ -3297,6 +3385,21 @@ function StudioShell() {
           onSave={handleSaveCard}
           onDelete={cardEditorState.card ? handleDeleteCard : undefined}
           onClose={() => setCardEditorState({ open: false, card: null, initialType: 'character' })}
+          addonActions={cardActionsFor(
+            addons,
+            cardEditorState.card?.type ?? cardEditorState.initialType,
+            addonIconUrl
+          )}
+          onAddonAction={(action) =>
+            setOpenAddon({
+              id: action.addonId,
+              context: {
+                action: 'cardAction',
+                contributionId: action.contributionId,
+                cardId: cardEditorState.card?.id,
+              },
+            })
+          }
         />
       )}
       {convertToWorldOpen && activeCard && activeChat && (

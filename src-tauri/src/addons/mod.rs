@@ -154,7 +154,11 @@ fn read_manifest(version_dir: &Path) -> Option<Manifest> {
 }
 
 fn record_to_info(dir: &Path, record: &AddonRecord) -> AddonInfo {
-    let manifest = read_manifest(&registry::version_dir(dir, &record.id, &record.active_version));
+    // Dev records have no files on disk; their validated manifest lives on the record.
+    let manifest = match &record.source {
+        AddonSource::Dev { .. } => record.dev_manifest.clone(),
+        _ => read_manifest(&registry::version_dir(dir, &record.id, &record.active_version)),
+    };
     AddonInfo {
         id: record.id.clone(),
         active_version: record.active_version.clone(),
@@ -354,6 +358,7 @@ pub fn commit_staged(
         beta: false,
         last_checked: 0,
         pending_update: None,
+        dev_manifest: None,
     };
     // upsert preserves enabled/installed_at/auto_update and rotates
     // previous_version on updates (keeping it on same-version reinstalls).
@@ -755,6 +760,8 @@ pub fn add_dev_record(
         beta: false,
         last_checked: 0,
         pending_update: None,
+        // Re-adding the same dev id replaces the record, refreshing this manifest.
+        dev_manifest: Some(manifest.clone()),
     };
     records.retain(|r| r.id != manifest.id);
     records.push(record.clone());
@@ -973,11 +980,8 @@ pub fn addons_add_dev(
     let app_version = app.package_info().version.to_string();
     let mut records = lock_records(&state);
     let record = add_dev_record(&state.dir, &mut records, &url, &manifest_json, &app_version)?;
-    let mut info = record_to_info(&state.dir, &record);
-    // Dev records have no files on disk, so attach the manifest we just validated
-    // (record_to_info reads it from the version dir, which does not exist for dev).
-    info.manifest = serde_json::from_str(&manifest_json).ok();
-    Ok(info)
+    // record_to_info attaches the manifest stored on the dev record.
+    Ok(record_to_info(&state.dir, &record))
 }
 
 #[cfg(test)]
@@ -1301,6 +1305,7 @@ mod tests {
             beta: false,
             last_checked: 0,
             pending_update: None,
+            dev_manifest: None,
         }
     }
 
@@ -1468,6 +1473,54 @@ mod tests {
         let mut records3 = Vec::new();
         assert!(add_dev_record(&dir, &mut records3, "https://localhost:5173", &dev_manifest_json(ID, "0.1.0"), APP_VERSION).is_err());
         assert!(add_dev_record(&dir, &mut records3, "http://localhost:5173", "not json", APP_VERSION).is_err());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn dev_record_list_returns_the_stored_manifest() {
+        let dir = temp_dir("dev-manifest");
+        let mut records = Vec::new();
+        let record = add_dev_record(
+            &dir,
+            &mut records,
+            "http://localhost:5173",
+            &dev_manifest_json(ID, "0.1.0"),
+            APP_VERSION,
+        )
+        .unwrap();
+
+        // addons_list's record_to_info attaches the manifest stored on the record.
+        let info = record_to_info(&dir, &record);
+        let manifest = info.manifest.expect("dev record should carry its manifest");
+        assert_eq!(manifest.name, "Dev");
+        assert_eq!(manifest.version, "0.1.0");
+
+        // The manifest survives a registry save/load round trip.
+        let loaded = registry::load(&dir).unwrap();
+        assert_eq!(loaded.len(), 1);
+        let info = record_to_info(&dir, &loaded[0]);
+        assert_eq!(info.manifest.unwrap().version, "0.1.0");
+
+        // Re-adding the same dev id refreshes the stored manifest.
+        let updated = add_dev_record(
+            &dir,
+            &mut records,
+            "http://localhost:5173",
+            &dev_manifest_json(ID, "0.2.0"),
+            APP_VERSION,
+        )
+        .unwrap();
+        let info = record_to_info(&dir, &updated);
+        assert_eq!(info.manifest.unwrap().version, "0.2.0");
+
+        // Package records still read their manifest from the version dir.
+        let dir2 = temp_dir("dev-manifest-pkg");
+        let mut records2 = Vec::new();
+        let pkg_record = install(&dir2, &mut records2, "1.0.0");
+        assert!(pkg_record.dev_manifest.is_none());
+        assert!(record_to_info(&dir2, &pkg_record).manifest.is_some());
+
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
     }

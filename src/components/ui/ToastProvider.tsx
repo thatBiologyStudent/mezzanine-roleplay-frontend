@@ -30,10 +30,10 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
 
   const notify = useCallback((toast: Omit<ToastItem, 'id'>) => {
     const id = crypto.randomUUID();
-    setToasts((prev) => [...prev.slice(-4), { ...toast, id }]);
-    // Toasts with an action (e.g. Undo) stay until dismissed or the action is clicked.
-    if (toast.action) return;
-    const duration = toast.type === 'error' ? 7000 : 4200;
+    // At most 3 toasts visible: a 4th drops the oldest.
+    setToasts((prev) => [...prev.slice(-2), { ...toast, id }]);
+    // Action toasts (e.g. Undo) auto-dismiss after 10 s; other toasts keep their timing.
+    const duration = toast.action ? 10000 : toast.type === 'error' ? 7000 : 4200;
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, duration);

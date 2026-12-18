@@ -179,6 +179,7 @@ mod tests {
             beta: false,
             last_checked: 0,
             pending_update: None,
+            dev_manifest: None,
         }
     }
 

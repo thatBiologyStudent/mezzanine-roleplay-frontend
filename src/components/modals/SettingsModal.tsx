@@ -9,6 +9,7 @@ import {
   Image as ImageIcon,
   Loader2,
   Plus,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Trash2,
@@ -17,6 +18,7 @@ import {
   ListChecks,
 } from 'lucide-react';
 import { db, DEFAULT_SETTINGS, ensureDatabaseSeeded, normalizeSettings } from '../../db';
+import { isTauriRuntime } from '../../services/platform/http';
 import { exportFullBackup, importFullBackup } from '../../services/backup';
 import { resetSyncCursors } from '../../services/sync/state';
 import { fetchAvailableModels } from '../../services/llm/client';
@@ -47,14 +49,28 @@ import { ConnectionsPanel } from './ConnectionsPanel';
 import { DefaultModelsPanel } from './DefaultModelsPanel';
 import { SyncPanel } from './SyncPanel';
 import { StorageLocationPanel } from './StorageLocationPanel';
+import { AddonsPanel } from './AddonsPanel';
 
-type SettingsTab = 'text' | 'defaults' | 'models' | 'image' | 'advanced' | 'spicy' | 'sync' | 'backup';
+export type SettingsTab =
+  | 'text'
+  | 'defaults'
+  | 'models'
+  | 'image'
+  | 'addons'
+  | 'advanced'
+  | 'spicy'
+  | 'sync'
+  | 'backup';
 
 interface SettingsModalProps {
   settings: AppSettings;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onClose: () => void;
   onDatabaseRestored: () => void;
+  /** The tab to open on (default 'text'). 'addons' falls back to 'text' outside Tauri. */
+  initialTab?: SettingsTab;
+  /** Opens an addon's page view (used by the Addons panel's Open button). */
+  onOpenAddon?: (id: string) => void;
 }
 
 export function SettingsModal({
@@ -62,9 +78,14 @@ export function SettingsModal({
   onSaveSettings,
   onClose,
   onDatabaseRestored,
+  initialTab,
+  onOpenAddon,
 }: SettingsModalProps) {
   const { notify, confirm } = useToast();
-  const [tab, setTab] = useState<SettingsTab>('text');
+  const hasAddons = isTauriRuntime();
+  const [tab, setTab] = useState<SettingsTab>(
+    initialTab === 'addons' && !hasAddons ? 'text' : (initialTab ?? 'text')
+  );
   const [draft, setDraft] = useState<AppSettings>(() => structuredClone(settings));
   const [fetchingModelsTarget, setFetchingModelsTarget] = useState<
     null | 'main' | 'utility' | 'spicy'
@@ -558,13 +579,14 @@ export function SettingsModal({
         <div
           role="tablist"
           aria-label="Settings categories"
-          className="flex flex-wrap items-center gap-1 border-b border-[#23232B] bg-[#0F0F13] px-4 py-2"
+          className="flex flex-nowrap items-center gap-1 overflow-x-auto border-b border-[#23232B] bg-[#0F0F13] px-4 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
           {[
             { id: 'text', label: 'Providers', icon: Cpu },
             { id: 'defaults', label: 'Default Models', icon: ListChecks },
             { id: 'models', label: 'Models', icon: Library },
             { id: 'image', label: 'Images', icon: ImageIcon },
+            ...(hasAddons ? [{ id: 'addons', label: 'Addons', icon: Puzzle }] : []),
             { id: 'advanced', label: 'Advanced', icon: SlidersHorizontal },
             { id: 'spicy', label: 'Spicy Mode', icon: Flame },
             { id: 'sync', label: 'Sync', icon: RefreshCw },
@@ -969,6 +991,7 @@ export function SettingsModal({
           )}
 
           {tab === 'sync' && <SyncPanel />}
+          {tab === 'addons' && hasAddons && <AddonsPanel onOpenAddon={onOpenAddon} />}
 
           {tab === 'backup' && (
             <div className="space-y-4">

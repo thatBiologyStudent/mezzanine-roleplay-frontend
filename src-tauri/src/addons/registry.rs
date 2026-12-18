@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::manifest::{parse_semver, semver_cmp};
+use super::manifest::{parse_semver, semver_cmp, Manifest};
 
 /// Where an addon came from. Serialized as `{"kind":"file"}`,
 /// `{"kind":"github","owner":"o","repo":"r","tag":"v1.0.0"}` or
@@ -70,6 +70,11 @@ pub struct AddonRecord {
     /// An update that needs the user's consent, kept so the UI can show it after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_update: Option<PendingUpdate>,
+    /// Developer-mode records carry their validated manifest here: they have no
+    /// files on disk, so `record_to_info` cannot read it from a version dir.
+    /// Registries written before this field existed still load (default None).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_manifest: Option<Manifest>,
 }
 
 fn default_auto_update() -> bool {
@@ -236,6 +241,7 @@ mod tests {
             beta: false,
             last_checked: 0,
             pending_update: None,
+            dev_manifest: None,
         }
     }
 
@@ -261,6 +267,27 @@ mod tests {
             dev,
             serde_json::json!({ "kind": "dev", "url": "http://localhost:5173" })
         );
+    }
+
+    #[test]
+    fn registry_json_without_dev_manifest_still_loads() {
+        // Registries written before dev_manifest existed keep loading (default None),
+        // and a record without it does not serialize the field back out.
+        let json = r#"{
+            "id": "com.example.dev",
+            "active_version": "0.1.0",
+            "source": { "kind": "dev", "url": "http://localhost:5173" },
+            "enabled": true,
+            "granted_permissions": ["cards.read"],
+            "granted_network": [],
+            "installed_at": 1,
+            "updated_at": 1
+        }"#;
+        let record: AddonRecord = serde_json::from_str(json).unwrap();
+        assert!(record.dev_manifest.is_none());
+        assert!(record.auto_update); // serde default when the field is absent
+        let value = serde_json::to_value(&record).unwrap();
+        assert!(value.get("dev_manifest").is_none());
     }
 
     #[test]

@@ -6,6 +6,8 @@ import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { AddonFrame } from '../components/addons/AddonFrame';
+import { ConsentPanel, consentViewFromInspect } from '../components/addons/ConsentPanel';
+import { sourceLabel } from '../services/addons/labels';
 import { ToastProvider, useToast } from '../components/ui/ToastProvider';
 import {
   commitAddon,
@@ -56,15 +58,9 @@ const primaryBtn =
 const input =
   'rounded-lg border border-[#272731] bg-[#0B0B0D] px-2.5 py-1.5 text-xs text-[#ECEAE4] placeholder:text-[#706D64] focus:border-[#D99B3E] focus:outline-none';
 
-function sourceLabel(addon: AddonInfo): string {
-  switch (addon.source.kind) {
-    case 'github':
-      return `github: ${addon.source.owner}/${addon.source.repo} @ ${addon.source.tag || '?'}`;
-    case 'dev':
-      return `dev: ${addon.source.url}`;
-    case 'file':
-      return 'file';
-  }
+function sourceLine(addon: AddonInfo): string {
+  const base = sourceLabel(addon.source);
+  return addon.source.kind === 'github' ? `${base} @ ${addon.source.tag || '?'}` : base;
 }
 
 function AddonsDevHost() {
@@ -365,7 +361,7 @@ function AddonsDevHost() {
                       <span className="rounded border border-[#D99B3E]/40 px-1 text-[10px] text-[#E5AB52]">dev</span>
                     )}
                   </div>
-                  <div className="mt-0.5 text-[11px] text-[#9C988D]">{sourceLabel(addon)}</div>
+                  <div className="mt-0.5 text-[11px] text-[#9C988D]">{sourceLine(addon)}</div>
                   <div className="mt-0.5 text-[11px] text-[#706D64]">
                     auto-update {addon.autoUpdate ? 'on' : 'off'} · beta {addon.beta ? 'on' : 'off'}
                     {addon.previousVersion ? ` · previous ${addon.previousVersion}` : ''}
@@ -546,60 +542,14 @@ function AddonsDevHost() {
 
       {inspected && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
-          <div className="max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-xl border border-[#23232B] bg-[#101014] p-5">
-            <h2 className="font-display text-lg font-semibold">
-              Install {inspected.manifest.name} {inspected.manifest.version}?
-            </h2>
-            <div className="mt-1 text-xs text-[#9C988D]">
-              by {inspected.manifest.author}
-              {inspected.source.kind === 'github'
-                ? ` · github ${inspected.source.owner}/${inspected.source.repo} @ ${inspected.source.tag}`
-                : ' · from a file'}
-              {inspected.installed
-                ? ` · installed ${inspected.installed.version}`
-                : ' · new install'}
-            </div>
-            {inspected.manifest.description && (
-              <p className="mt-3 text-sm leading-relaxed text-[#CFCBC0]">{inspected.manifest.description}</p>
-            )}
-            <div className="mt-4 text-[11px] font-medium text-[#9C988D]">Permissions</div>
-            <ul className="mt-1 space-y-0.5 text-xs text-[#CFCBC0]">
-              {inspected.manifest.permissions.length === 0 && <li>None beyond the always-allowed calls.</li>}
-              {inspected.manifest.permissions.map((p) => (
-                <li key={p} className="font-mono">
-                  {p}
-                  {inspected.newPermissions.includes(p) && (
-                    <span className="ml-2 rounded border border-[#D99B3E]/40 px-1 text-[10px] text-[#E5AB52]">new</span>
-                  )}
-                </li>
-              ))}
-            </ul>
-            <div className="mt-3 text-[11px] font-medium text-[#9C988D]">Sites</div>
-            <ul className="mt-1 space-y-0.5 text-xs text-[#CFCBC0]">
-              {inspected.manifest.network.length === 0 && <li>No external sites.</li>}
-              {inspected.manifest.network.map((h) => (
-                <li key={h} className="font-mono">
-                  {h}
-                  {inspected.newNetwork.includes(h) && (
-                    <span className="ml-2 rounded border border-[#D99B3E]/40 px-1 text-[10px] text-[#E5AB52]">new</span>
-                  )}
-                </li>
-              ))}
-            </ul>
-            {inspected.diff && (inspected.diff.addedPermissions.length > 0 || inspected.diff.addedNetwork.length > 0) && (
-              <div className="mt-3 rounded-lg border border-[#D99B3E]/40 bg-[#D99B3E]/10 p-2 text-xs text-[#E5AB52]">
-                New since the installed version:{' '}
-                {[...inspected.diff.addedPermissions, ...inspected.diff.addedNetwork].join(', ')}
-              </div>
-            )}
-            <div className="mt-5 flex justify-end gap-2">
-              <button className={btn} onClick={() => void cancelInstall()} disabled={busy}>
-                Cancel
-              </button>
-              <button className={primaryBtn} onClick={() => void grantAll()} disabled={busy}>
-                Grant all &amp; install
-              </button>
-            </div>
+          <div className="max-h-[85vh] w-full max-w-lg overflow-y-auto">
+            <ConsentPanel
+              view={consentViewFromInspect(inspected)}
+              busy={busy}
+              confirmLabel="Grant all & install"
+              onConfirm={() => void grantAll()}
+              onCancel={() => void cancelInstall()}
+            />
           </div>
         </div>
       )}

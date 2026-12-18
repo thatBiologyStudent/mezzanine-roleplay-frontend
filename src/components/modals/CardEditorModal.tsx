@@ -13,6 +13,7 @@ import {
   X,
   Brush,
   ChevronDown,
+  Puzzle,
 } from 'lucide-react';
 import { saveMediaBlob } from '../../db';
 import { exportCardAsJson, exportCardAsPng } from '../../services/backup';
@@ -49,6 +50,7 @@ import { locationKeywords, npcKeywords, DEFAULT_STORY_TIME, MONTH_NAMES, WEEKDAY
 import { useToast } from '../ui/ToastProvider';
 import { findPromptConflicts, removeConflicts, type PromptConflict } from '../../services/llm/promptConflicts';
 import { PromptConflictReview } from './PromptConflictReview';
+import type { CardActionEntry } from '../../services/addons/contributions';
 
 interface CardEditorModalProps {
   initialCard: StoryCard | null;
@@ -58,6 +60,9 @@ interface CardEditorModalProps {
   onSave: (card: StoryCard, isNew: boolean) => Promise<void>;
   onDelete?: (card: StoryCard) => Promise<void>;
   onClose: () => void;
+  /** Actions contributed by enabled addons for this card's type (existing cards only). */
+  addonActions?: CardActionEntry[];
+  onAddonAction?: (action: CardActionEntry) => void;
 }
 
 function createEmptyCard(type: CardType): StoryCard {
@@ -90,6 +95,8 @@ export function CardEditorModal({
   onSave,
   onDelete,
   onClose,
+  addonActions,
+  onAddonAction,
 }: CardEditorModalProps) {
   const { notify, confirm } = useToast();
   const isNew = !initialCard;
@@ -710,6 +717,29 @@ export function CardEditorModal({
           </div>
 
           <div className="flex items-center gap-2">
+            {!isNew && addonActions && addonActions.length > 0 && (
+              <>
+                {addonActions.map((action) => (
+                  <button
+                    key={`${action.addonId}-${action.contributionId}`}
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onAddonAction?.(action);
+                    }}
+                    title={action.label}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#2B2B35] bg-[#18181F] px-3 py-1.5 text-xs font-medium text-[#CFCBC0] transition-colors hover:text-[#ECEAE4]"
+                  >
+                    {action.iconUrl ? (
+                      <img src={action.iconUrl} alt="" className="h-3.5 w-3.5 rounded object-cover" />
+                    ) : (
+                      <Puzzle className="h-3.5 w-3.5 text-[#D99B3E]" />
+                    )}
+                    {action.label}
+                  </button>
+                ))}
+              </>
+            )}
             {!isWorld && cardHasContent && (
               <button
                 type="button"
