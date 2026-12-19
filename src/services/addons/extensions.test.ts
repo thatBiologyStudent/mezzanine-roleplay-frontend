@@ -435,3 +435,20 @@ test('extendSlotProviders: slot_order first, then install time; permissions and 
     ['com.example.a'],
   );
 });
+
+test('reply.post is an extend slot with no single-owner conflict', () => {
+  const provider = (id: string) =>
+    addon({
+      id,
+      grantedPermissions: ['pipeline.provide', 'chat.read', 'prompt.write'],
+      manifest: manifest({ id, slots: ['reply.post'] }),
+    });
+  const a = provider('com.example.a');
+  const b = provider('com.example.b');
+  assert.equal(resolveSlotProvider('reply.post', [a], {}), null);
+  assert.deepEqual(contestedSlots(a, [a, b], {}), []);
+  assert.deepEqual(
+    extendSlotProviders('reply.post', [a, b], {}, null).map((addon) => addon.id),
+    ['com.example.a', 'com.example.b'],
+  );
+});

@@ -65,6 +65,12 @@ test('slotLabel: every known slot has plain words', () => {
     'presence',
     'prompt.block',
     'lorebook.match',
+    'speaker.pick',
+    'impersonate',
+    'scene.trigger',
+    'backdrop.prompt',
+    'reply.post',
+    'prompt.final',
   ];
   for (const s of known) {
     assert.ok(SLOT_LABELS[s], `${s} should be in SLOT_LABELS`);

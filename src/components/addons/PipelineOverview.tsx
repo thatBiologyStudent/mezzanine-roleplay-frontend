@@ -7,7 +7,7 @@ import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import type { AppSettings } from '../../types';
 import { getPipelineLog, lastPipelineError, onPipelineLog } from '../../services/addons/slots';
-import { extendSlotProviders, isExtension, resolveSlotProvider, SLOT_REQUIRED_PERMISSIONS } from '../../services/addons/extensions';
+import { extendSlotProviders, EXTEND_SLOTS, isExtension, resolveSlotProvider, SLOT_REQUIRED_PERMISSIONS } from '../../services/addons/extensions';
 import { slotLabel } from '../../services/addons/labels';
 import type { AddonInfo } from '../../services/addons/types';
 
@@ -19,7 +19,7 @@ const selectInput =
 /**
  * Slots grouped for display (the plan's grouping). Phase 2 story-state slots are
  * all replace slots for now, including the plan's R/E entries: one provider wins.
- * prompt.block combines all active providers; lorebook.match is a replace slot.
+ * prompt.block and reply.post combine all active providers; lorebook.match is a replace slot.
  */
 const PHASES: Array<{ heading: string; slots: string[] }> = [
   { heading: 'Memory', slots: ['summary', 'memory.extract', 'memory.recall', 'memory.embed', 'memory.keywords'] },
@@ -27,8 +27,9 @@ const PHASES: Array<{ heading: string; slots: string[] }> = [
     heading: 'Story state',
     slots: ['relations', 'threads', 'storyPlan.create', 'storyPlan.check', 'clock', 'discovery', 'presence'],
   },
-  { heading: 'Images', slots: ['scene.prompt'] },
-  { heading: 'Prompt', slots: ['prompt.block', 'lorebook.match'] },
+  { heading: 'Images', slots: ['scene.trigger', 'scene.prompt', 'backdrop.prompt'] },
+  { heading: 'Replies', slots: ['speaker.pick', 'impersonate', 'reply.post'] },
+  { heading: 'Prompt', slots: ['prompt.block', 'lorebook.match', 'prompt.final'] },
 ];
 
 /** Enabled extensions that can actually provide `slot` (declare it + hold its permissions). */
@@ -74,8 +75,10 @@ export function PipelineOverview({
                 {phase.slots.map((slot) => {
                   const provider = resolveSlotProvider(slot, addons, settings, null);
                   const candidates = slotCandidates(slot, addons);
-                  const orderedProviders =
-                    slot === 'prompt.block' ? extendSlotProviders(slot, addons, settings, null) : [];
+                  const isExtend = EXTEND_SLOTS.has(slot);
+                  const orderedProviders = isExtend
+                    ? extendSlotProviders(slot, addons, settings, null)
+                    : [];
                   const moveProvider = (index: number, direction: -1 | 1) => {
                     const ids = orderedProviders.map((addon) => addon.id);
                     const target = index + direction;
@@ -89,9 +92,11 @@ export function PipelineOverview({
                     <li key={slot}>
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-xs text-[#CFCBC0]">{slotLabel(slot)}</span>
-                        {slot === 'prompt.block' ? (
+                        {isExtend ? (
                           orderedProviders.length === 0 ? (
-                            <span className="text-[11px] text-[#9C988D]">Built-in (no addon blocks)</span>
+                            <span className="text-[11px] text-[#9C988D]">
+                              {slot === 'prompt.block' ? 'Built-in (no addon blocks)' : 'Built-in'}
+                            </span>
                           ) : (
                             <span className="flex flex-wrap items-center gap-1">
                               {orderedProviders.map((addon, index) => (

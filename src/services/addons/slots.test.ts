@@ -4,6 +4,7 @@ import type { ChatSession, StoryPlan, StoryThread, StoryTime } from '../../types
 import type { AddonInfo, Manifest } from './types';
 import {
   createSlotRunner,
+  builtinSceneTrigger,
   getPipelineLog,
   lastPipelineError,
   onPipelineLog,
@@ -364,6 +365,127 @@ test('validateSlotOutput: prompt.block trims and caps text; empty means no block
   assert.throws(() => validateSlotOutput('prompt.block', { text: 4 }), /prompt.block/);
 });
 
+test('validateSlotOutput: speaker.pick matches cast names case-insensitively', () => {
+  const cast = [
+    { name: 'Kaelen Orlov', active: true },
+    { name: 'Mira', active: false },
+  ];
+  assert.equal(
+    validateSlotOutput('speaker.pick', { speaker: '  kaelen orlov  ' }, { cast }),
+    'Kaelen Orlov',
+  );
+  assert.equal(validateSlotOutput('speaker.pick', { speaker: null }, { cast }), null);
+  assert.throws(
+    () => validateSlotOutput('speaker.pick', { speaker: 'Stranger' }, { cast }),
+    /unknown cast name/,
+  );
+  assert.throws(() => validateSlotOutput('speaker.pick', { speaker: 4 }, { cast }), /speaker/);
+  assert.throws(() => validateSlotOutput('speaker.pick', {}, { cast }), /speaker.pick/);
+});
+
+test('validateSlotOutput: impersonate trims, caps and rejects empty text', () => {
+  assert.equal(validateSlotOutput('impersonate', { text: '  Hello there  ' }), 'Hello there');
+  assert.equal(
+    (validateSlotOutput('impersonate', { text: 'x'.repeat(5000) }) as string).length,
+    4000,
+  );
+  assert.throws(() => validateSlotOutput('impersonate', { text: '   ' }), /empty/);
+  assert.throws(() => validateSlotOutput('impersonate', {}), /impersonate/);
+  assert.throws(() => validateSlotOutput('impersonate', { text: 4 }), /impersonate/);
+});
+
+test('validateSlotOutput: scene.trigger requires a boolean', () => {
+  assert.equal(validateSlotOutput('scene.trigger', { illustrate: true }), true);
+  assert.equal(validateSlotOutput('scene.trigger', { illustrate: false }), false);
+  assert.throws(() => validateSlotOutput('scene.trigger', { illustrate: 'yes' }), /scene.trigger/);
+  assert.throws(() => validateSlotOutput('scene.trigger', {}), /scene.trigger/);
+});
+
+test('validateSlotOutput: backdrop.prompt trims, caps and validates the negative prompt', () => {
+  assert.deepEqual(
+    validateSlotOutput('backdrop.prompt', { prompt: '  A castle  ', negativePrompt: 'people' }),
+    { prompt: 'A castle', negativePrompt: 'people' },
+  );
+  assert.deepEqual(validateSlotOutput('backdrop.prompt', { prompt: ' A castle ' }), {
+    prompt: 'A castle',
+    negativePrompt: undefined,
+  });
+  assert.equal(
+    (validateSlotOutput('backdrop.prompt', { prompt: 'x'.repeat(2500) }) as { prompt: string }).prompt.length,
+    2000,
+  );
+  assert.throws(() => validateSlotOutput('backdrop.prompt', { prompt: '  ' }), /empty/);
+  assert.throws(() => validateSlotOutput('backdrop.prompt', {}), /backdrop.prompt/);
+  assert.throws(
+    () => validateSlotOutput('backdrop.prompt', { prompt: 'x', negativePrompt: 4 }),
+    /negativePrompt/,
+  );
+});
+
+test('validateSlotOutput: reply.post trims and rejects a balloon', () => {
+  assert.equal(
+    validateSlotOutput('reply.post', { text: '  polished reply  ' }, { original: 'original' }),
+    'polished reply',
+  );
+  const original = 'x'.repeat(1000);
+  assert.equal(
+    validateSlotOutput('reply.post', { text: 'y'.repeat(4000) }, { original }),
+    'y'.repeat(4000),
+  );
+  assert.throws(
+    () => validateSlotOutput('reply.post', { text: 'y'.repeat(4001) }, { original }),
+    /too long/,
+  );
+  assert.throws(() => validateSlotOutput('reply.post', { text: '   ' }, { original }), /empty/);
+  assert.throws(() => validateSlotOutput('reply.post', {}, { original }), /reply.post/);
+});
+
+test('validateSlotOutput: prompt.final checks roles, final role and size', () => {
+  const original = [
+    { role: 'system', content: 'system' },
+    { role: 'user', content: 'hello' },
+    { role: 'assistant', content: 'previous' },
+  ];
+  const valid = [
+    { role: 'system', content: 'system' },
+    { role: 'user', content: 'hello' },
+    { role: 'assistant', content: 'changed' },
+  ];
+  assert.deepEqual(
+    validateSlotOutput('prompt.final', { messages: valid }, { original }),
+    valid,
+  );
+  assert.throws(
+    () =>
+      validateSlotOutput(
+        'prompt.final',
+        { messages: [{ role: 'user', content: 'changed' }] },
+        { original },
+      ),
+    /last message role/,
+  );
+  assert.throws(
+    () =>
+      validateSlotOutput(
+        'prompt.final',
+        { messages: [{ role: 'tool', content: 'bad' }] },
+        { original },
+      ),
+    /invalid message role/,
+  );
+  assert.throws(() => validateSlotOutput('prompt.final', { messages: [] }, { original }), /non-empty/);
+  const shortOriginal = [{ role: 'user', content: '1234567890' }];
+  assert.throws(
+    () =>
+      validateSlotOutput(
+        'prompt.final',
+        { messages: [{ role: 'user', content: 'x'.repeat(20021) }] },
+        { original: shortOriginal },
+      ),
+    /too large/,
+  );
+});
+
 test('validateSlotOutput: unknown slot throws', () => {
   assert.throws(() => validateSlotOutput('nope', {}), /Unknown slot/);
 });
@@ -614,6 +736,84 @@ test('runExtendSlot: all providers run in order and one failure is skipped with 
   assert.equal(notifications.length, 1, 'the same provider failure does not warn twice');
 });
 
+test('runChainSlot: providers run sequentially in slot_order and receive the previous text', async () => {
+  const provider = (id: string, installedAt: number) =>
+    addon({
+      id,
+      installedAt,
+      grantedPermissions: ['pipeline.provide', 'chat.read', 'prompt.write'],
+      manifest: manifest({ id, name: id, slots: ['reply.post'] }),
+    });
+  const a = provider('com.example.a', 1000);
+  const b = provider('com.example.b', 2000);
+  const { runner, calls } = setup({
+    callSlot: async (addon, _slot, input) => {
+      const text = (input as Record<string, unknown>).text as string;
+      return { text: `${text} ${addon.id === a.id ? 'A' : 'B'}` };
+    },
+  });
+  const result = await runner.runChainSlot<string>(
+    'reply.post',
+    {
+      addons: [a, b],
+      settings: { addon_extensions: { slot_order: { 'reply.post': [b.id, a.id] } } },
+      chat: chat(),
+    },
+    { text: 'start' },
+    'text',
+    identity,
+  );
+  assert.equal(result.value, 'start B A');
+  assert.deepEqual(result.by, [b.id, a.id]);
+  assert.deepEqual(
+    calls.map((call) => (call.input as Record<string, unknown>).text),
+    ['start', 'start B'],
+  );
+  assert.ok(calls.every((call) => call.timeoutMs === 30000));
+});
+
+test('runChainSlot: a failing provider is skipped and later providers still apply', async () => {
+  const provider = (id: string) =>
+    addon({
+      id,
+      grantedPermissions: ['pipeline.provide', 'chat.read', 'prompt.write'],
+      manifest: manifest({ id, name: id, slots: ['reply.post'] }),
+    });
+  const a = provider('com.example.a');
+  const b = provider('com.example.b');
+  const c = provider('com.example.c');
+  const { runner, notifications } = setup({
+    callSlot: async (addon, _slot, input) => {
+      if (addon.id === b.id) throw new Error('boom');
+      const text = (input as Record<string, unknown>).text as string;
+      return { text: `${text} ${addon.id === a.id ? 'A' : 'C'}` };
+    },
+  });
+  const result = await runner.runChainSlot<string>(
+    'reply.post',
+    { addons: [a, b, c], settings: {}, chat: chat() },
+    { text: 'start' },
+    'text',
+    identity,
+  );
+  assert.equal(result.value, 'start A C');
+  assert.deepEqual(result.by, [a.id, c.id]);
+  assert.equal(notifications.length, 1);
+});
+
+test('runChainSlot: no providers returns the input unchanged without calls', async () => {
+  const { runner, calls } = setup();
+  const result = await runner.runChainSlot<string>(
+    'reply.post',
+    { addons: [], settings: {}, chat: null },
+    { text: 'unchanged' },
+    'text',
+    identity,
+  );
+  assert.deepEqual(result, { value: 'unchanged', by: [] });
+  assert.equal(calls.length, 0);
+});
+
 test('story decisions: clock check and plan tag rules stay pure', () => {
   const previous: StoryTime = {
     month: 'October',
@@ -627,6 +827,39 @@ test('story decisions: clock check and plan tag rules stay pure', () => {
   assert.equal(shouldAdvancePlanStep(false, true), false);
   assert.equal(shouldAdvancePlanStep(true, false), false);
   assert.equal(shouldAdvancePlanStep(true, true), true);
+});
+
+test('builtinSceneTrigger: cadence, AI gap and inactive cases', () => {
+  const facts = {
+    assistantCount: 4,
+    everyN: 2,
+    aiScenePrompt: 'A castle at dusk',
+    aiEnabled: true,
+    repliesSinceImage: 0,
+    hasEarlierImage: true,
+    minGap: 2,
+  };
+  assert.deepEqual(builtinSceneTrigger(facts), { illustrate: true, aiDirected: false });
+  assert.deepEqual(
+    builtinSceneTrigger({ ...facts, assistantCount: 3, repliesSinceImage: 2 }),
+    { illustrate: true, aiDirected: true },
+  );
+  assert.deepEqual(
+    builtinSceneTrigger({ ...facts, assistantCount: 3, hasEarlierImage: false }),
+    { illustrate: true, aiDirected: true },
+  );
+  assert.deepEqual(
+    builtinSceneTrigger({ ...facts, assistantCount: 3, repliesSinceImage: 1 }),
+    { illustrate: false, aiDirected: false },
+  );
+  assert.deepEqual(
+    builtinSceneTrigger({ ...facts, assistantCount: 3, aiEnabled: false }),
+    { illustrate: false, aiDirected: false },
+  );
+  assert.deepEqual(
+    builtinSceneTrigger({ ...facts, assistantCount: 0, aiScenePrompt: null, aiEnabled: false }),
+    { illustrate: false, aiDirected: false },
+  );
 });
 
 test('runSlot: clock uses a provider or the builtin without one', async () => {

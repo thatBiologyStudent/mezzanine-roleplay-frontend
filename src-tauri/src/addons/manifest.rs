@@ -25,7 +25,7 @@ pub const KNOWN_PERMISSIONS: [&str; 10] = [
 
 /// Slots a background addon can provide (API v2). Each needs `pipeline.provide`
 /// plus the permissions from [`slot_permissions`].
-pub const KNOWN_SLOTS: [&str; 15] = [
+pub const KNOWN_SLOTS: [&str; 21] = [
     "summary",
     "memory.extract",
     "memory.recall",
@@ -41,6 +41,12 @@ pub const KNOWN_SLOTS: [&str; 15] = [
     "presence",
     "prompt.block",
     "lorebook.match",
+    "speaker.pick",
+    "impersonate",
+    "scene.trigger",
+    "backdrop.prompt",
+    "reply.post",
+    "prompt.final",
 ];
 
 /// Events a background addon can subscribe to (API v2).
@@ -67,6 +73,8 @@ pub fn slot_permissions(slot: &str) -> &'static [&'static str] {
             &["chat.read", "memory.write"]
         }
         "prompt.block" | "lorebook.match" => &["chat.read", "prompt.write"],
+        "speaker.pick" | "impersonate" | "scene.trigger" | "backdrop.prompt" => &["chat.read"],
+        "reply.post" | "prompt.final" => &["chat.read", "prompt.write"],
         _ => &[],
     }
 }
@@ -926,6 +934,41 @@ mod tests {
             expect_err(&prompt, "0.3.2")
                 .contains("The slot \"prompt.block\" needs the permission \"prompt.write\".")
         );
+    }
+
+    #[test]
+    fn phase_three_slots_validate_their_permissions() {
+        for slot in ["speaker.pick", "impersonate", "scene.trigger", "backdrop.prompt"] {
+            let mut m = extension();
+            m.slots = vec![slot.to_string()];
+            m.events.clear();
+            m.permissions = vec![
+                "chat.read".to_string(),
+                "pipeline.provide".to_string(),
+                "prompt.write".to_string(),
+            ];
+            assert!(m.validate("0.3.2").is_ok(), "{slot} should validate");
+            m.permissions.retain(|p| p != "chat.read");
+            assert!(
+                expect_err(&m, "0.3.2").contains(&format!("The slot \"{slot}\" needs the permission \"chat.read\"."))
+            );
+        }
+
+        for slot in ["reply.post", "prompt.final"] {
+            let mut m = extension();
+            m.slots = vec![slot.to_string()];
+            m.events.clear();
+            m.permissions = vec![
+                "chat.read".to_string(),
+                "pipeline.provide".to_string(),
+                "prompt.write".to_string(),
+            ];
+            assert!(m.validate("0.3.2").is_ok(), "{slot} should validate");
+            m.permissions.retain(|p| p != "prompt.write");
+            assert!(
+                expect_err(&m, "0.3.2").contains(&format!("The slot \"{slot}\" needs the permission \"prompt.write\"."))
+            );
+        }
     }
 
     #[test]

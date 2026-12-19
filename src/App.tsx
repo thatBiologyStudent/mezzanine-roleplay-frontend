@@ -31,7 +31,7 @@ import { callAddonSlot } from './services/addons/backgroundHost';
 import { isExtension, resolveSlotProvider } from './services/addons/extensions';
 import type { SlotOwnerInfo } from './components/addons/HandledBy';
 import { emitExtensionEvent } from './services/addons/events';
-import { createSlotRunner, shouldAdvancePlanStep, shouldCheckStoryClock } from './services/addons/slots';
+import { createSlotRunner, builtinSceneTrigger, shouldAdvancePlanStep, shouldCheckStoryClock } from './services/addons/slots';
 import { notifyAddonsChanged, useAddons } from './hooks/useAddons';
 import { AddonView } from './components/addons/AddonView';
 import { BackgroundAddonHost } from './components/addons/BackgroundAddonHost';
@@ -106,6 +106,7 @@ import {
   advanceStoryTime,
   STORY_TIME_FALLBACK_MINUTES,
   DEFAULT_MEMORY_LIMIT,
+  type OpenAIMessage,
   type MemoryRecallOverride,
   type LoreMatchOverride,
   type AddonPromptBlock,
@@ -284,6 +285,28 @@ function StudioShell() {
     resolveSlotProvider(slot, addonsRef.current, settingsRef.current, chat);
   const emitEvent = (name: string, chat: ChatSession | null, data: Record<string, unknown>) =>
     emitExtensionEvent(addonsRef.current, settingsRef.current, chat, name, data);
+  const finalPromptForTurn = async (
+    chat: ChatSession,
+    model: string,
+    messages: OpenAIMessage[],
+    spicy: boolean,
+  ): Promise<{ messages: OpenAIMessage[]; by?: string }> => {
+    const result = await slotRunner.runSlot<OpenAIMessage[]>(
+      'prompt.final',
+      slotCtx(chat),
+      { messages, model, chatId: chat.id, spicy },
+      () => Promise.resolve(messages),
+      (value) => value as OpenAIMessage[],
+      { original: messages },
+    );
+    const changed =
+      result.value.length !== messages.length ||
+      result.value.some((message, index) => {
+        const original = messages[index];
+        return !original || message.role !== original.role || message.content !== original.content;
+      });
+    return { messages: result.value, by: result.by && changed ? result.by.id : undefined };
+  };
 
   // The synchronous preview reuses the last real-send addon inputs for each chat.
   const lastPromptOverridesRef = useRef<Record<string, { loreMatchOverride?: LoreMatchOverride; addonBlocks?: AddonPromptBlock[] }>>({});
@@ -1599,7 +1622,26 @@ function StudioShell() {
         const look = (location.visual_tags?.trim() || location.description.replace(/\s+/g, ' ').trim()).slice(0, 400);
         const style = worldCard.visual_tags.trim() ? `, ${worldCard.visual_tags.trim().slice(0, 200)}` : '';
         const prompt = `${location.name}: ${look}${style}. Wide establishing shot, scenery only, no people, no text, atmospheric lighting, detailed background art`;
-        const result = await generateImageWithProfile(profile, { prompt });
+        const backdrop = await slotRunner.runSlot<{ prompt: string; negativePrompt?: string }>(
+          'backdrop.prompt',
+          slotCtx(chat),
+          {
+            location: {
+              name: location.name,
+              description: location.description,
+              visualTags: location.visual_tags?.trim() ?? '',
+            },
+            worldVisualTags: worldCard.visual_tags,
+            imageBackend: profile.backend,
+            tagBased: isTagBasedImageBackend(profile.backend),
+          },
+          () => Promise.resolve({ prompt }),
+          (value) => value as { prompt: string; negativePrompt?: string },
+        );
+        const result = await generateImageWithProfile(profile, {
+          prompt: backdrop.value.prompt,
+          negativePromptOverride: backdrop.value.negativePrompt,
+        });
         const blobId = await saveMediaBlob(result.blob);
         if (source === 'card') {
           const fresh = await db.cards.get(worldCard.id);
@@ -1628,7 +1670,7 @@ function StudioShell() {
         setGeneratingBackgroundId(null);
       }
     },
-    [notify, settings]
+    [notify, settings, slotRunner]
   );
 
   /**
@@ -2068,6 +2110,47 @@ function StudioShell() {
       recallForTurn(chat, memories, historyBranch),
       addonPromptInputs(chat, card, groupCards, extraLore, historyBranch),
     ]);
+    let pickedSpeaker: string | null = null;
+    let speakerBy: string | undefined;
+    const speakerCast =
+      card.type === 'world'
+        ? getChatRoster(card, chat)
+            .filter((entry) => entry.active)
+            .map((entry) => ({ name: entry.npc.name, active: true }))
+        : groupCards.length > 0
+          ? castCards
+              .filter((entry) => entry.type === 'character')
+              .map((entry) => ({ name: entry.name, active: true }))
+          : [];
+    if (
+      !opts.respondAs?.trim() &&
+      !opening &&
+      !opts.continueScene &&
+      speakerCast.length > 0 &&
+      slotProvider('speaker.pick', chat)
+    ) {
+      const picked = await slotRunner.runSlot<string | null>(
+        'speaker.pick',
+        slotCtx(chat),
+        {
+          cast: speakerCast,
+          recentText: historyBranch
+            .slice(-4)
+            .map((m) => `${speakerLabel(m, card, chat)}: ${flattenSpeakerMarkers(m.content)}`)
+            .join('\n\n'),
+          personaName: activePersona.name,
+          location:
+            getChatLocations(card, chat).find((entry) => entry.location.id === chat.current_location_id)
+              ?.location.name ?? null,
+          direction: opts.direction?.trim() || null,
+        },
+        () => Promise.resolve(null),
+        (value) => value as string | null,
+        { cast: speakerCast },
+      );
+      pickedSpeaker = picked.value;
+      speakerBy = picked.value && picked.by ? picked.by.id : undefined;
+    }
     const assembled = assemblePromptMessages({
       memorySimilarity,
       memoryRecallOverride,
@@ -2085,12 +2168,15 @@ function StudioShell() {
       extraLore,
       allowSceneImages: settings.advanced.ai_scene_visualization,
       groupCards,
-      respondAs: opts.respondAs,
+      respondAs: pickedSpeaker ?? opts.respondAs,
       regenReason: opts.regenReason,
       continueScene: opts.continueScene,
       direction: opts.direction,
       opening,
     });
+    const finalPrompt = await finalPromptForTurn(chat, provider.model, assembled.messages, spicyFlag);
+    const requestMessages = finalPrompt.messages;
+    const promptBy = finalPrompt.by;
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -2115,7 +2201,7 @@ function StudioShell() {
       host: (() => { try { return new URL(provider.base_url).host; } catch { return provider.base_url; } })(),
       sentAt: Date.now(),
       params: { ...sampling },
-      messages: assembled.messages,
+      messages: requestMessages,
     });
 
     try {
@@ -2123,7 +2209,7 @@ function StudioShell() {
         baseUrl: provider.base_url,
         apiKey: provider.api_key,
         model: provider.model,
-        messages: assembled.messages,
+        messages: requestMessages,
         sampling,
         omitSampling,
         signal: controller.signal,
@@ -2336,6 +2422,8 @@ function StudioShell() {
             ? true
             : undefined,
         story_time_by: tracking && storyTime ? storyTimeBy : undefined,
+        speaker_by: speakerBy,
+        prompt_by: promptBy,
         spawned_npc_names: spawnedNames.length > 0 ? spawnedNames : undefined,
         spawned_location_names: spawnedLocationNames.length > 0 ? spawnedLocationNames : undefined,
         updated_at: Date.now(),
@@ -2405,8 +2493,9 @@ function StudioShell() {
 
       // Banned words/phrases: rewrite only the offending sentences (or just mark them), in the background.
       const bannedEntries = parseBannedList(settings.advanced.banned_phrases);
+      let bannedPhraseRewrite: Promise<string | null> = Promise.resolve(finalizedMsg.content);
       if (bannedEntries.length > 0 && findBannedHits(finalizedMsg.content, bannedEntries).length > 0) {
-        void (async () => {
+        bannedPhraseRewrite = (async () => {
           const original = finalizedMsg.content;
           const mode = settings.advanced.banned_mode ?? 'fix';
           let remaining: string[] = [];
@@ -2425,7 +2514,7 @@ function StudioShell() {
             remaining = result.remaining;
             const current = await db.messages.get(finalizedMsg.id);
             // The user may have edited, swiped or deleted the reply meanwhile: leave it alone then.
-            if (!current || current.content !== original) return;
+            if (!current || current.content !== original) return null;
             await db.messages.update(finalizedMsg.id, {
               content: result.text,
               banned_hits: remaining.length > 0 ? remaining : undefined,
@@ -2438,19 +2527,66 @@ function StudioShell() {
                 description: `${result.fixed} sentence${result.fixed > 1 ? 's' : ''} changed.`,
               });
             }
+            return result.text;
           } catch (err) {
             const current = await db.messages.get(finalizedMsg.id);
+            let failedText: string | null = null;
             if (current && current.content === original) {
               const hits = [...new Set(findBannedHits(original, bannedEntries).map((h) => h.match.toLowerCase()))];
               await db.messages.update(finalizedMsg.id, { banned_hits: hits });
+              failedText = original;
             }
             notify({
               type: 'warning',
               title: 'Could not rewrite banned phrases',
               description: err instanceof Error ? err.message : String(err),
             });
+            return failedText;
           }
         })();
+      }
+
+      // Reply polish is also background work. Wait for the banned-phrase pass so
+      // the chain sees its result, then guard both the text and the active branch.
+      if (!opening) {
+        void bannedPhraseRewrite
+          .then(async (expectedText) => {
+            if (expectedText === null) return;
+            const beforePolish = await db.messages.get(finalizedMsg.id);
+            if (!beforePolish || beforePolish.content !== expectedText) return;
+            const currentChat = await db.chats.get(chat.id);
+            if (!currentChat || currentChat.active_leaf_id !== finalizedMsg.id) return;
+            const polished = await slotRunner.runChainSlot<string>(
+              'reply.post',
+              slotCtx(freshChat),
+              {
+                text: expectedText,
+                speaker: pickedSpeaker ?? opts.respondAs ?? null,
+                chatId: chat.id,
+                recentText: historyBranch
+                  .slice(-4)
+                  .map((m) => `${speakerLabel(m, card, chat)}: ${flattenSpeakerMarkers(m.content)}`)
+                  .join('\n\n'),
+                personaName: activePersona.name,
+              },
+              'text',
+              (value) => value as string,
+              { original: expectedText },
+            );
+            if (polished.by.length === 0 || polished.value === expectedText) return;
+            const current = await db.messages.get(finalizedMsg.id);
+            // Reuse the banned-phrase guard: a late result must not overwrite an edit.
+            if (!current || current.content !== expectedText) return;
+            const latestChat = await db.chats.get(chat.id);
+            if (!latestChat || latestChat.active_leaf_id !== finalizedMsg.id) return;
+            await db.messages.update(finalizedMsg.id, {
+              content: polished.value,
+              pre_polish_content: expectedText,
+              polished_by: polished.by,
+              updated_at: Date.now(),
+            });
+          })
+          .catch((err) => console.warn('Reply polish failed', err));
       }
 
       const newBranch = [...historyBranch, finalizedMsg];
@@ -2582,25 +2718,46 @@ function StudioShell() {
       runAutoMaintenance(freshChat, newBranch, card, spicyFlag);
 
       // Scene images: fixed cadence (per chat) and/or AI-directed (opt-in in Advanced settings).
-      let visualized = false;
-      if (freshChat.auto_visualize_every > 0) {
-        const assistantCount = newBranch.filter((m) => m.role === 'assistant').length;
-        if (assistantCount > 0 && assistantCount % freshChat.auto_visualize_every === 0) {
-          visualized = true;
-          void visualizeMessage(finalizedMsg, undefined, newBranch, card, spicyFlag, freshChat);
-        }
+      const assistantCount = newBranch.filter((m) => m.role === 'assistant').length;
+      let repliesSinceImage = 0;
+      for (let i = historyBranch.length - 1; i >= 0; i -= 1) {
+        if (historyBranch[i].scene_image) break;
+        if (historyBranch[i].role === 'assistant') repliesSinceImage += 1;
       }
-      if (!visualized && sceneImagePrompt && settings.advanced.ai_scene_visualization) {
-        let repliesSinceImage = 0;
-        for (let i = historyBranch.length - 1; i >= 0; i -= 1) {
-          if (historyBranch[i].scene_image) break;
-          if (historyBranch[i].role === 'assistant') repliesSinceImage += 1;
-        }
-        const hasEarlierImage = historyBranch.some((m) => m.scene_image);
-        if (!hasEarlierImage || repliesSinceImage >= settings.advanced.ai_scene_min_gap) {
-          void visualizeMessage(finalizedMsg, sceneImagePrompt, newBranch, card, spicyFlag, freshChat, true);
-        }
-      }
+      const hasEarlierImage = historyBranch.some((m) => m.scene_image);
+      const triggerFacts = {
+        assistantCount,
+        everyN: freshChat.auto_visualize_every ?? 0,
+        aiScenePrompt: sceneImagePrompt ?? null,
+        aiEnabled: settings.advanced.ai_scene_visualization,
+        repliesSinceImage,
+        hasEarlierImage,
+        minGap: settings.advanced.ai_scene_min_gap,
+      };
+      void (async () => {
+        const trigger = await slotRunner.runSlot<{ illustrate: boolean; aiDirected: boolean }>(
+          'scene.trigger',
+          slotCtx(freshChat),
+          { ...triggerFacts, reply: cleanContent },
+          () => Promise.resolve(builtinSceneTrigger(triggerFacts)),
+          (value) => ({
+            illustrate: value as boolean,
+            // An addon may request an AI-directed image even when the built-in
+            // cadence path would have passed no custom prompt.
+            aiDirected: Boolean(sceneImagePrompt),
+          }),
+        );
+        if (!trigger.value.illustrate) return;
+        void visualizeMessage(
+          finalizedMsg,
+          trigger.value.aiDirected ? (sceneImagePrompt ?? undefined) : undefined,
+          newBranch,
+          card,
+          spicyFlag,
+          freshChat,
+          trigger.value.aiDirected,
+        );
+      })();
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         if (finalRaw.trim()) {
@@ -2784,6 +2941,16 @@ function StudioShell() {
     const original = message.content;
     const prep = await prepareChatGeneration(branchMessages.slice(0, idx + 1));
     if (!prep) return;
+    const continueMessages: OpenAIMessage[] = [
+      ...prep.messages,
+      { role: 'system', content: CONTINUE_REPLY_INSTRUCTION },
+    ];
+    const finalPrompt = await finalPromptForTurn(
+      activeChat,
+      prep.provider.model,
+      continueMessages,
+      isEffectiveSpicyMode(settings, activeChat),
+    );
 
     const controller = new AbortController();
     abortControllerRef.current = controller;
@@ -2792,11 +2959,12 @@ function StudioShell() {
     let added = '';
     let lastPersist = 0;
     try {
+      if (finalPrompt.by) await db.messages.update(message.id, { prompt_by: finalPrompt.by });
       added = await streamChatCompletion({
         baseUrl: prep.provider.base_url,
         apiKey: prep.provider.api_key,
         model: prep.provider.model,
-        messages: [...prep.messages, { role: 'system', content: CONTINUE_REPLY_INSTRUCTION }],
+        messages: finalPrompt.messages,
         sampling: prep.sampling,
         omitSampling: prep.omitSampling,
         signal: controller.signal,
@@ -2835,13 +3003,16 @@ function StudioShell() {
   /** Let the model draft your next message; it lands in the input box for you to edit and send. */
   const handleImpersonate = async (draft: string, onText: (text: string) => void) => {
     if (!activeChat || isStreaming) return;
+    const cardForLabels = sceneCard ?? activeCard;
+    if (!cardForLabels) return;
     const prep = await prepareChatGeneration(branchMessages);
     if (!prep) return;
     const controller = new AbortController();
     abortControllerRef.current = controller;
     setIsStreaming(true);
     let text = '';
-    try {
+    const builtin = async (): Promise<string> => {
+      if (controller.signal.aborted) return draft;
       text = await streamChatCompletion({
         baseUrl: prep.provider.base_url,
         apiKey: prep.provider.api_key,
@@ -2858,6 +3029,28 @@ function StudioShell() {
         },
       });
       onText(cleanImpersonation(text, activePersona.name));
+      return text;
+    };
+    try {
+      const result = await slotRunner.runSlot<string>(
+        'impersonate',
+        slotCtx(activeChat),
+        {
+          draft,
+          recentText: branchMessages
+            .slice(-6)
+            .map((m) => `${speakerLabel(m, cardForLabels, activeChat)}: ${flattenSpeakerMarkers(m.content)}`)
+            .join('\n\n'),
+          personaName: activePersona.name,
+          personaBio: activePersona.bio,
+        },
+        builtin,
+        (value) => value as string,
+      );
+      // A provider result is not streamed. If the user aborted while it was
+      // running, leave the draft untouched instead of replacing it.
+      if (controller.signal.aborted) return;
+      if (result.by) onText(result.value);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         if (text.trim()) onText(cleanImpersonation(text, activePersona.name));
@@ -3034,6 +3227,8 @@ function StudioShell() {
       content: newContent,
       updated_at: Date.now(),
       ...(prev?.banned_hits ? { banned_hits: stillBanned.length > 0 ? stillBanned : undefined } : {}),
+      // A hand edit replaces any addon polish, so the old "original" no longer applies.
+      ...(prev?.pre_polish_content !== undefined ? { pre_polish_content: undefined, polished_by: undefined } : {}),
     });
     if (prev) {
       emitEvent('message.edited', chats.find((c) => c.id === prev.chat_id) ?? null, {

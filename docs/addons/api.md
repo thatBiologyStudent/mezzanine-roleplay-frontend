@@ -526,6 +526,12 @@ Every slot needs the `pipeline.provide` permission plus the ones listed here.
 | `presence` | `roster: [{ id, name, active, source: 'card'\|'chat' }]`, `recentText` | `{ changes: [{ id, active }] }` | 10 s |
 | `prompt.block` | `recentText`, `cardName`, `personaName`, `storyTime`, `location` | `{ text }` — trimmed, at most 4000 chars; empty means no block this turn | 5 s |
 | `lorebook.match` | `entries: [{ id, keys, content, enabled, name?, priority?, constant? }]`, `recentText`, `scanDepth` | `{ ids }` — the entry ids that match this turn | 5 s |
+| `speaker.pick` | `cast: [{ name, active }]`, `recentText`, `personaName`, `location`, `direction` | `{ speaker: string \| null }` — a cast name or null | 10 s |
+| `impersonate` | `draft`, `recentText`, `personaName`, `personaBio` | `{ text }` — 1–4000 chars | 60 s |
+| `scene.trigger` | `assistantCount`, `everyN`, `aiScenePrompt`, `aiEnabled`, `repliesSinceImage`, `hasEarlierImage`, `minGap`, `reply` | `{ illustrate: boolean }` | 10 s |
+| `backdrop.prompt` | `location: { name, description, visualTags }`, `worldVisualTags`, `imageBackend`, `tagBased` | `{ prompt }` (1–2000 chars) + `negativePrompt?` | 60 s |
+| `reply.post` | `text`, `speaker`, `recentText`, `personaName` | `{ text }` — non-empty, at most `max(4 × original length, 2000)` chars | 30 s |
+| `prompt.final` | `messages: [{ role, content }]`, `model`, `spicy` | `{ messages }` — the validated final message list | 10 s |
 
 Slot permissions besides `pipeline.provide`: `summary`, `memory.extract` and
 `relations` need `chat.read` + `memory.write`; `memory.recall` and
@@ -533,16 +539,20 @@ Slot permissions besides `pipeline.provide`: `summary`, `memory.extract` and
 `memory.write`; `scene.prompt` needs `chat.read`; `threads`,
 `storyPlan.create`, `storyPlan.check`, `clock`, `discovery` and `presence`
 need `chat.read` + `memory.write`; `prompt.block` and `lorebook.match` need
+`chat.read` + `prompt.write`; `speaker.pick`, `impersonate`, `scene.trigger`
+and `backdrop.prompt` need `chat.read`; `reply.post` and `prompt.final` need
 `chat.read` + `prompt.write`. When an extension provides `memory.embed`, its
 scores replace the app's meaning scores even when semantic memory is off in
 Settings.
 
-**One provider or many:** every slot above except `prompt.block` is a
-*replace* slot — one addon is in charge, and when several installed extensions
-declare it the user's pick in Settings → Addons wins (otherwise the earliest
-install). `prompt.block` is an *extend* slot: all active providers run (in the
-user's order, then install order) and each contributes its own headed section
-to the prompt.
+**One provider or many:** every slot above except `prompt.block` and
+`reply.post` is a *replace* slot — one addon is in charge, and when several
+installed extensions declare it the user's pick in Settings → Addons wins
+(otherwise the earliest install). `prompt.block` is an *extend* slot: all active
+providers run in parallel (in the user's order, then install order) and each
+contributes its own headed section to the prompt. `reply.post` is also an
+*extend* slot, but its providers run as a **chain** in that order: each receives
+the previous provider's text, and a failed provider is skipped.
 
 **What the host validates:** a wrong shape means the built-in fallback for
 that call. Beyond the general cleaning above:
@@ -572,6 +582,35 @@ that call. Beyond the general cleaning above:
   skips its own section.
 - `lorebook.match` — ids must be strings; unknown ids (not among the `entries`
   sent to you) and duplicates are dropped, and your order is kept.
+- `speaker.pick` — `speaker` may be null. Otherwise it must match a cast name
+  case-insensitively; the host returns the cast's exact spelling. An unknown
+  name fails the call and uses the built-in choice.
+- `impersonate` — `text` is trimmed, must be non-empty and is capped at 4000
+  chars. A provider result is not streamed; if you abort while it runs, the
+  draft is left alone.
+- `scene.trigger` — `illustrate` must be a boolean. An addon can request an
+  image even when the built-in cadence or AI toggle would not.
+- `backdrop.prompt` — `prompt` is trimmed, must be non-empty and is capped at
+  2000 chars; `negativePrompt`, when present, must be a string.
+- `reply.post` — `text` is trimmed and must be non-empty. It may grow to at
+  most `max(4 × the original reply length, 2000)` chars. Providers run in the
+  user's order as a chain; a failure or timeout skips that provider and leaves
+  the text unchanged for the next one. The app keeps the pre-polish text and
+  offers **Show original**.
+- `prompt.final` — `messages` must be a non-empty array with roles `system`,
+  `user` or `assistant` and string content. The last message's role must match
+  the original, and the total content may not exceed twice the original total
+  plus 20000 chars. Anything else falls back to the original prompt.
+
+**What the user sees:** `speaker.pick` adds a “picked by `<addon>`” marker with
+the tooltip “An addon chose who speaks”. `reply.post` adds “polished by
+`<names>`” and, when the original text is kept, a **Show original** toggle.
+`prompt.final` does not add a header badge; the model-used text has the title
+“Prompt adjusted by `<addon>`” when the provider changed the prompt.
+
+**`prompt.final` is the most powerful slot:** it sees the whole prompt,
+including character cards and chat history, and can change what is sent to the
+model. It requires `prompt.write` as well as `pipeline.provide` and `chat.read`.
 
 **Spicy Mode opt-in:** in a chat where Spicy Mode is in effect, an extension
 the user has not opted in (Settings → Addons) is treated as off for that chat:

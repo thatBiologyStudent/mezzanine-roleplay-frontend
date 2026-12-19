@@ -215,6 +215,14 @@ export interface ChatMessage {
   regen_note?: string;
   /** Group chats: the character this reply was directed to speak as. */
   respond_as?: string;
+  /** The addon extension that chose who speaks when the user left it on Auto. */
+  speaker_by?: string;
+  /** Addons that successfully polished this reply, in chain order. */
+  polished_by?: string[];
+  /** The reply text immediately before the addon polish chain ran. */
+  pre_polish_content?: string;
+  /** The addon that adjusted the final prompt sent for this reply. */
+  prompt_by?: string;
   /** Director mode: the one-turn direction this reply was written with (never shown as dialogue). */
   director_note?: string;
   /** This reply finished `steps` steps of the story plan `plan_id` (<plan_step_done/>, or Skip step). */

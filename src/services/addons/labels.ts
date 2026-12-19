@@ -54,6 +54,12 @@ export const SLOT_LABELS: Record<string, string> = {
   presence: 'Who is in the scene',
   'prompt.block': 'Prompt blocks',
   'lorebook.match': 'Choosing lorebook entries',
+  'speaker.pick': 'Who speaks next',
+  impersonate: 'Writing your message for you',
+  'scene.trigger': 'When to make a scene picture',
+  'backdrop.prompt': 'Backdrop image prompts',
+  'reply.post': 'Polishing replies',
+  'prompt.final': 'Final prompt check',
 };
 
 /** Plain words for a slot; unknown slots show their raw name. */

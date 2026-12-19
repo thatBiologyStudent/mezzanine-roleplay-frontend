@@ -6,6 +6,7 @@ import {
   parseStoryTimeTag,
   storyTimeVerdict,
   tidyThreads,
+  type OpenAIMessage,
 } from '../llm/logic';
 import { parsePlan } from '../llm/storyPlan';
 import { parseScannedEntries } from '../llm/npcScan';
@@ -30,6 +31,12 @@ export const KNOWN_SLOTS = [
   'presence',
   'prompt.block',
   'lorebook.match',
+  'speaker.pick',
+  'impersonate',
+  'scene.trigger',
+  'backdrop.prompt',
+  'reply.post',
+  'prompt.final',
 ] as const;
 
 export const SLOT_TIMEOUTS_MS: Record<string, number> = {
@@ -48,6 +55,12 @@ export const SLOT_TIMEOUTS_MS: Record<string, number> = {
   'storyPlan.create': 120000,
   'prompt.block': 5000,
   'lorebook.match': 5000,
+  'speaker.pick': 10000,
+  'impersonate': 60000,
+  'scene.trigger': 10000,
+  'backdrop.prompt': 60000,
+  'reply.post': 30000,
+  'prompt.final': 10000,
 };
 
 /** Input and output contracts for the phase-2 story-state slots. */
@@ -163,6 +176,77 @@ export interface PromptBlockSlotOutput {
   text: string;
 }
 
+/** Input and output contracts for the phase-3 reply and image slots. */
+export interface SpeakerPickSlotInput {
+  cast: Array<{ name: string; active: boolean }>;
+  recentText: string;
+  personaName: string;
+  location: string | null;
+  direction: string | null;
+}
+export interface SpeakerPickSlotOutput {
+  speaker: string | null;
+}
+
+export interface ImpersonateSlotInput {
+  draft: string;
+  recentText: string;
+  personaName: string;
+  personaBio: string;
+}
+export interface ImpersonateSlotOutput {
+  text: string;
+}
+
+export interface SceneTriggerFacts {
+  assistantCount: number;
+  everyN: number;
+  aiScenePrompt: string | null;
+  aiEnabled: boolean;
+  repliesSinceImage: number;
+  hasEarlierImage: boolean;
+  minGap: number;
+}
+export interface SceneTriggerSlotInput extends SceneTriggerFacts {
+  reply: string;
+}
+export interface SceneTriggerSlotOutput {
+  illustrate: boolean;
+}
+
+export interface BackdropPromptSlotInput {
+  location: { name: string; description: string; visualTags: string };
+  worldVisualTags: string;
+  imageBackend: string;
+  tagBased: boolean;
+}
+export interface BackdropPromptSlotOutput {
+  prompt: string;
+  negativePrompt?: string;
+}
+
+/** Input and output contracts for the phase-3b reply and final-prompt slots. */
+export interface ReplyPostSlotInput {
+  text: string;
+  speaker: string | null;
+  chatId: string;
+  recentText: string;
+  personaName: string;
+}
+export interface ReplyPostSlotOutput {
+  text: string;
+}
+
+export interface PromptFinalSlotInput {
+  messages: OpenAIMessage[];
+  model: string;
+  chatId: string;
+  spicy: boolean;
+}
+export interface PromptFinalSlotOutput {
+  messages: OpenAIMessage[];
+}
+
 /** Host values needed by validators that assign ids or enforce chat state. */
 export interface SlotValidationContext {
   now?: number;
@@ -175,6 +259,10 @@ export interface SlotValidationContext {
   speakers?: string[];
   /** Candidate lorebook entry ids; unknown ids in a lorebook.match result are dropped. */
   lorebookIds?: string[];
+  /** Cast names accepted by a speaker.pick result, matched case-insensitively. */
+  cast?: Array<{ name: string; active: boolean }>;
+  /** Original text for reply.post, or original messages for prompt.final. */
+  original?: unknown;
 }
 
 /** The built-in clock decision, kept pure so the fallback can be tested. */
@@ -189,6 +277,24 @@ export function shouldCheckStoryClock(
 /** The built-in plan-check decision: a tag alone is not enough. */
 export function shouldAdvancePlanStep(tagSaysDone: boolean, accept: boolean): boolean {
   return tagSaysDone && accept;
+}
+
+/** The built-in scene-image decision, kept pure for the fallback and tests. */
+export function builtinSceneTrigger(facts: SceneTriggerFacts): {
+  illustrate: boolean;
+  aiDirected: boolean;
+} {
+  if (facts.everyN > 0 && facts.assistantCount > 0 && facts.assistantCount % facts.everyN === 0) {
+    return { illustrate: true, aiDirected: false };
+  }
+  if (
+    facts.aiScenePrompt &&
+    facts.aiEnabled &&
+    (!facts.hasEarlierImage || facts.repliesSinceImage >= facts.minGap)
+  ) {
+    return { illustrate: true, aiDirected: true };
+  }
+  return { illustrate: false, aiDirected: false };
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -487,6 +593,95 @@ export function validateSlotOutput(
       }
       return { text: raw.text.trim().slice(0, 4000) };
     }
+    case 'speaker.pick': {
+      if (!isRecord(raw) || !('speaker' in raw)) {
+        throw new Error('speaker.pick: expected { speaker: string | null }.');
+      }
+      if (raw.speaker === null) return null;
+      if (typeof raw.speaker !== 'string') {
+        throw new Error('speaker.pick: speaker must be a string or null.');
+      }
+      const wanted = raw.speaker.trim().toLocaleLowerCase();
+      const match = (context.cast ?? []).find(
+        (member) => member.name.toLocaleLowerCase() === wanted,
+      );
+      if (!match) throw new Error('speaker.pick: unknown cast name.');
+      return match.name;
+    }
+    case 'impersonate': {
+      if (!isRecord(raw) || typeof raw.text !== 'string') {
+        throw new Error('impersonate: expected { text: string }.');
+      }
+      const text = raw.text.trim().slice(0, 4000);
+      if (!text) throw new Error('impersonate: text must not be empty.');
+      return text;
+    }
+    case 'scene.trigger': {
+      if (!isRecord(raw) || typeof raw.illustrate !== 'boolean') {
+        throw new Error('scene.trigger: expected { illustrate: boolean }.');
+      }
+      return raw.illustrate;
+    }
+    case 'backdrop.prompt': {
+      if (!isRecord(raw) || typeof raw.prompt !== 'string') {
+        throw new Error('backdrop.prompt: expected { prompt: string }.');
+      }
+      const prompt = raw.prompt.trim().slice(0, 2000);
+      if (!prompt) throw new Error('backdrop.prompt: prompt must not be empty.');
+      if (raw.negativePrompt !== undefined && typeof raw.negativePrompt !== 'string') {
+        throw new Error('backdrop.prompt: negativePrompt must be a string.');
+      }
+      return {
+        prompt,
+        negativePrompt:
+          typeof raw.negativePrompt === 'string' && raw.negativePrompt
+            ? raw.negativePrompt
+            : undefined,
+      };
+    }
+    case 'reply.post': {
+      if (!isRecord(raw) || typeof raw.text !== 'string') {
+        throw new Error('reply.post: expected { text: string }.');
+      }
+      const text = raw.text.trim();
+      if (!text) throw new Error('reply.post: text must not be empty.');
+      const originalLength = typeof context.original === 'string' ? context.original.length : 0;
+      const maxLength = Math.max(4 * originalLength, 2000);
+      if (text.length > maxLength) throw new Error('reply.post: text is too long.');
+      return text;
+    }
+    case 'prompt.final': {
+      if (!isRecord(raw) || !Array.isArray(raw.messages) || raw.messages.length === 0) {
+        throw new Error('prompt.final: expected a non-empty { messages: [...] } array.');
+      }
+      const messages: OpenAIMessage[] = [];
+      for (const item of raw.messages) {
+        if (!isRecord(item) || typeof item.content !== 'string') {
+          throw new Error('prompt.final: every message needs string content.');
+        }
+        if (item.role !== 'system' && item.role !== 'user' && item.role !== 'assistant') {
+          throw new Error('prompt.final: invalid message role.');
+        }
+        messages.push({ role: item.role, content: item.content });
+      }
+      const original = context.original;
+      if (!Array.isArray(original) || original.length === 0) {
+        throw new Error('prompt.final: original messages are required.');
+      }
+      const originalLast = original[original.length - 1];
+      if (!isRecord(originalLast) || messages[messages.length - 1].role !== originalLast.role) {
+        throw new Error('prompt.final: the last message role changed.');
+      }
+      const originalTotal = original.reduce(
+        (total, item) => total + (isRecord(item) && typeof item.content === 'string' ? item.content.length : 0),
+        0,
+      );
+      const total = messages.reduce((sum, message) => sum + message.content.length, 0);
+      if (total > 2 * originalTotal + 20000) {
+        throw new Error('prompt.final: messages are too large.');
+      }
+      return messages;
+    }
     default:
       throw new Error(`Unknown slot "${slot}".`);
   }
@@ -697,5 +892,54 @@ export function createSlotRunner(deps: SlotRunnerDeps) {
     return results.filter((result): result is ExtendSlotContribution<T> => result !== null);
   }
 
-  return { runSlot, runExtendSlot };
+  /** Run an extend slot as a sequential chain, passing each result to the next provider. */
+  async function runChainSlot<T>(
+    slot: string,
+    ctx: SlotRunContext,
+    input: Record<string, unknown>,
+    key: string,
+    adapt: (validated: unknown) => T = (value) => value as T,
+    validation: SlotValidationContext = {},
+  ): Promise<{ value: T; by: string[] }> {
+    const providers = extendSlotProviders(slot, ctx.addons, ctx.settings, ctx.chat);
+    let current = input[key] as T;
+    const by: string[] = [];
+    for (const addon of providers) {
+      const manifest = addon.manifest!;
+      const started = now();
+      try {
+        const raw = await deps.callSlot(
+          addon,
+          slot,
+          addonSlotInput(addon, ctx, { ...input, [key]: current }),
+          SLOT_TIMEOUTS_MS[slot] ?? 30000,
+        );
+        current = adapt(validateSlotOutput(slot, raw, validation));
+        by.push(addon.id);
+        recordPipelineRun({
+          at: started,
+          slot,
+          addonId: addon.id,
+          addonName: manifest.name,
+          ms: now() - started,
+          ok: true,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        recordPipelineRun({
+          at: started,
+          slot,
+          addonId: addon.id,
+          addonName: manifest.name,
+          ms: now() - started,
+          ok: false,
+          error: message,
+        });
+        warnOnce(addon, slot, `Skipped this addon's contribution. ${message}`);
+      }
+    }
+    return { value: current, by };
+  }
+
+  return { runSlot, runExtendSlot, runChainSlot };
 }
