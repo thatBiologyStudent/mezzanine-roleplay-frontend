@@ -13,7 +13,7 @@ Bring your own model, keep your stories on your own devices.
 &nbsp;
 <a href="https://discord.gg/xmERHKqrb5"><img src="https://img.shields.io/badge/Join-Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Discord" height="40" /></a>
 
-[All releases](https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases) · Alpha · GPL-3.0
+[All releases](https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases) · Beta · GPL-3.0
 
 </div>
 
@@ -21,7 +21,7 @@ Bring your own model, keep your stories on your own devices.
 
 Mezzanine plays character cards and whole worlds with any OpenAI-compatible model. It keeps track of the story for you: what happened, who knows what, how everyone feels about you, and which plot threads are still open. It can plan where the story goes next and illustrate scenes and places as you go. Everything is stored on your device; nothing goes through a server of ours.
 
-> **Alpha.** Expect rough edges, and back up your data (Settings → Backup) before updating.
+> **Beta.** Expect the odd rough edge, and back up your data (Settings → Backup) before updating.
 
 ## Features
 
