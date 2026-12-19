@@ -18,6 +18,29 @@ export interface WhatsNewEntry {
 /** Newest first. */
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: '0.10.0',
+    title: 'Extensions: addons that change how your chats run',
+    items: [
+      {
+        text: 'Addons can now be extensions: they work in the background and can take over or add to parts of a chat, such as summaries, memories, story tracking, the prompt, replies, scene pictures, the story clock, card AI Assist, Convert to World and chat import. If an extension fails or is too slow, Mezzanine falls back to its own step, so a chat never breaks.',
+        where: 'Settings → Addons → Extensions',
+      },
+      {
+        text: 'Switch each extension on or off globally or for a single chat. Steps an extension handles show "Handled by …" where the built-in setting would be.',
+        where: 'Chat side panel → Addons tab (appears once an extension is installed)',
+      },
+      {
+        text: 'The Pipeline overview shows which addon handles which step, and what went wrong if one failed.',
+        where: 'Settings → Addons → Extensions → Pipeline',
+      },
+      {
+        text: 'Dropping a file Mezzanine can\'t read onto the window opens chat import when an import extension can read it.',
+      },
+      { text: 'The story clock no longer skips a day when a character falls asleep after midnight.' },
+      { text: 'Crossing midnight at the end of a month (or of a made-up month) is no longer seen as the clock going backwards, and a long evening into the night is no longer cut short to a few minutes.' },
+    ],
+  },
+  {
     version: '0.9.1',
     title: 'Scenarios for alternative openings, and fixes',
     items: [
