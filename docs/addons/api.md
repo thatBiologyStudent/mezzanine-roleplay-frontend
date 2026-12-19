@@ -204,6 +204,30 @@ Saved models whose connection was removed, and legacy saved models (no linked
 connection) whose own URL/key matches no listed connection, are left out of
 `models`; a legacy model still runs when you pass just its `model` id.
 
+### `mz.llm.taskDefaults` — per-task model defaults (API v3)
+
+Permission: `llm.chat`. Feature-detect with `mz.supports(3)`.
+
+```ts
+const defaults = await mz.llm.taskDefaults();
+// {
+//   chat: { connectionId, model } | null,
+//   chat_spicy: { connectionId, model } | null,
+//   utility: { connectionId, model } | null,
+//   creation: { connectionId, model } | null,
+//   lorebook: { connectionId, model } | null,
+//   scene_prompt: { connectionId, model } | null,
+// }
+```
+
+Each non-null value can be passed to `mz.llm.chat` as `connectionId` and
+`model`. Helper tasks (`utility`, `creation`, `lorebook`, `scene_prompt`)
+resolve with Spicy Mode off; `chat` and `chat_spicy` report their respective
+Default Models choices, but `chat_spicy` is `null` unless the addon has the
+spicy-chat opt-in. `null` means there is no usable model on a listed
+connection. Only connection ids and model names are returned—never URLs or
+keys.
+
 ## `mz.images.generate` — generate an image
 
 Permission: `images.generate`.

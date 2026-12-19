@@ -5,8 +5,9 @@
 // render, and overrides of uninstalled addons are simply ignored.
 import type { AppSettings, ChatSession } from '../../types';
 import { notifyAddonSettingsChanged } from '../../services/addons/backgroundHost';
-import { effectiveEnabled, effectiveSettings, resolveSlotProvider } from '../../services/addons/extensions';
+import { activeForChat, effectiveSettings, resolveSlotProvider, spicyAllowed } from '../../services/addons/extensions';
 import { slotLabel } from '../../services/addons/labels';
+import { isEffectiveSpicyMode } from '../../services/llm/presets';
 import type { AddonInfo } from '../../services/addons/types';
 import { AddonIcon } from './AddonIcon';
 import { AddonSettingsForm } from './AddonSettingsForm';
@@ -19,10 +20,12 @@ function ChatToggle({
   addon,
   value,
   onPick,
+  disabled = false,
 }: {
   addon: AddonInfo;
   value: boolean | undefined;
   onPick: (value: boolean | undefined) => void;
+  disabled?: boolean;
 }) {
   const options: Array<{ value: boolean | undefined; label: string }> = [
     { value: undefined, label: addon.enabled ? 'Default (On)' : 'Default (Off)' },
@@ -36,10 +39,11 @@ function ChatToggle({
           key={o.label}
           type="button"
           aria-pressed={value === o.value}
+          disabled={disabled}
           onClick={() => onPick(o.value)}
           className={`rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
-            value === o.value ? 'bg-[#252530] text-[#ECEAE4]' : 'text-[#9C988D] hover:text-[#ECEAE4]'
-          }`}
+            disabled ? 'cursor-not-allowed opacity-50' : ''
+          } ${value === o.value ? 'bg-[#252530] text-[#ECEAE4]' : 'text-[#9C988D] hover:text-[#ECEAE4]'}`}
         >
           {o.label}
         </button>
@@ -80,7 +84,9 @@ export function ChatAddonsTab({
       {extensions.map((addon) => {
         const manifest = addon.manifest!;
         const override = chat.addon_overrides?.[addon.id];
-        const on = effectiveEnabled(addon, chat);
+        const on = activeForChat(addon, settings, chat);
+        // Spicy chat + no opt-in: the addon is off here no matter the switch.
+        const spicyBlocked = isEffectiveSpicyMode(settings, chat) && !spicyAllowed(addon.id, settings);
         const chatSettings = (manifest.settings ?? []).filter((d) => d.scope === 'chat');
         const handles = (manifest.slots ?? []).map((slot, i) => {
           const provider = resolveSlotProvider(slot, extensions, settings, chat);
@@ -107,7 +113,12 @@ export function ChatAddonsTab({
               addon={addon}
               value={override?.enabled}
               onPick={(value) => patchOverride(addon.id, (current) => ({ ...current, enabled: value }))}
+              disabled={spicyBlocked}
             />
+
+            {spicyBlocked && (
+              <p className="mt-2 text-[11px] text-[#9C988D]">Off in spicy chats. Allow it in Settings → Addons.</p>
+            )}
 
             {on && handles.length > 0 && (
               <p className="mt-2 text-[11px] text-[#9C988D]">Handles: {handles}</p>

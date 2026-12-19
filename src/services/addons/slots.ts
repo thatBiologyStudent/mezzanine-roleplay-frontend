@@ -2,7 +2,7 @@
 // pipeline log and the slot runner that falls back to the built-in step.
 // Pure except for the log ring buffer; no DB, no DOM.
 import type { AppSettings, ChatSession } from '../../types';
-import { effectiveSettings, resolveSlotProvider } from './extensions';
+import { effectiveSettings, resolveSlotProvider, type AddonRunSettings } from './extensions';
 import { slotLabel } from './labels';
 import type { AddonInfo } from './types';
 
@@ -219,7 +219,7 @@ export function createSlotRunner(deps: SlotRunnerDeps) {
     slot: string,
     ctx: {
       addons: AddonInfo[];
-      settings: Pick<AppSettings, 'addon_extensions'>;
+      settings: AddonRunSettings;
       chat: ChatSession | null;
     },
     input: Record<string, unknown>,

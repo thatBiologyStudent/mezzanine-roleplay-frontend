@@ -119,6 +119,7 @@ export function AddonFrame({
       getOpenChat: () => latest.current.getOpenChat?.() ?? null,
       setTitle: (_addonId, title) => latest.current.onTitle?.(title),
       addonName: manifest.name ?? addon.id,
+      addonId: addon.id,
     });
     const apiHandlers = createApiHandlers(deps);
 

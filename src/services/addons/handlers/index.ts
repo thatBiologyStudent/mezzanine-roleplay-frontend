@@ -613,6 +613,12 @@ export function createApiHandlers(deps: AddonHostDeps): Record<string, AddonHand
       return await deps.listTextConnections();
     },
 
+    'llm.taskDefaults': async (params) => {
+      asRecord(params ?? {});
+      if (!deps.listTextTaskDefaults) notAvailable();
+      return await deps.listTextTaskDefaults();
+    },
+
     'llm.models': async (params) => {
       const p = asRecord(params);
       const connectionId = str(p.connectionId, 'connectionId', 1, 200);

@@ -123,6 +123,7 @@ export interface SlotResultMessage {
 export const METHOD_PERMISSIONS: Record<string, string | null> = {
   'llm.chat': 'llm.chat',
   'llm.connections': 'llm.chat',
+  'llm.taskDefaults': 'llm.chat',
   'llm.models': 'llm.chat',
   'images.generate': 'images.generate',
   'images.connections': 'images.generate',

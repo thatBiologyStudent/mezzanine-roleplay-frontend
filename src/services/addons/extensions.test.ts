@@ -11,6 +11,7 @@ import {
   resolveSlotProvider,
   settingDefault,
   slotConflicts,
+  type AddonChatContext,
 } from './extensions';
 
 function manifest(overrides: Partial<Manifest> = {}): Manifest {
@@ -349,4 +350,48 @@ test('contestedSlots: slots another enabled extension already provides', () => {
   // A disabled other extension provides nothing.
   const yOff = { ...y, enabled: false };
   assert.deepEqual(contestedSlots(x, [yOff, x], {}), []);
+});
+
+test('spicy chats: an addon without the opt-in is off, an allowed one runs', () => {
+  const provider = addon({
+    id: 'com.example.a',
+    grantedPermissions: ['pipeline.provide', 'chat.read', 'memory.write'],
+    manifest: manifest({ id: 'com.example.a', slots: ['summary'] }),
+  });
+  const spicySettings = { global_spicy_mode: true };
+  const spicyChat = { addon_overrides: {}, spicy_override: 'inherit' } satisfies AddonChatContext;
+
+  assert.equal(resolveSlotProvider('summary', [provider], spicySettings, spicyChat), null, 'spicy chat, not allowed');
+  // A chat override that switches the addon on does not bypass the spicy opt-in.
+  const overrideOn = {
+    addon_overrides: { 'com.example.a': { enabled: true } },
+    spicy_override: 'inherit',
+  } satisfies AddonChatContext;
+  assert.equal(resolveSlotProvider('summary', [provider], spicySettings, overrideOn), null, 'override on is still off in a spicy chat');
+
+  const allowed = {
+    global_spicy_mode: true,
+    addon_extensions: { spicy_allowed: { 'com.example.a': true } },
+  };
+  assert.equal(
+    resolveSlotProvider('summary', [provider], allowed, spicyChat)?.addon.id,
+    'com.example.a',
+    'allowed: provider',
+  );
+
+  // A chat whose spicy override is off is not spicy: no opt-in needed.
+  const sfwChat = { addon_overrides: {}, spicy_override: 'off' } satisfies AddonChatContext;
+  assert.equal(
+    resolveSlotProvider('summary', [provider], spicySettings, sfwChat)?.addon.id,
+    'com.example.a',
+    'spicy override off: provider without opt-in',
+  );
+
+  // Global spicy mode with no chat (Settings) hides the addon too.
+  assert.equal(resolveSlotProvider('summary', [provider], spicySettings, null), null, 'global spicy, no opt-in');
+  assert.equal(
+    resolveSlotProvider('summary', [provider], allowed, null)?.addon.id,
+    'com.example.a',
+    'global spicy, allowed: provider',
+  );
 });

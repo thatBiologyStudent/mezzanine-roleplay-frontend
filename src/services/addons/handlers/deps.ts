@@ -8,7 +8,7 @@
  * one is missing. createHostDeps implements all of them.
  */
 import type { TokenUsage } from '../../llm/client';
-import type { LLMMessage, ToolCall, ToolDef } from '../../llm/toolChat';
+import type { LLMMessage, TextTaskDefaults, ToolCall, ToolDef } from '../../llm/toolChat';
 import type { BackendCapabilities, ImageBackend } from '../../image/backends/types';
 
 export type CardKind = 'character' | 'world';
@@ -142,6 +142,9 @@ export interface AddonHostDeps {
       defaultModel?: string;
     }[]
   >;
+
+  /** The default connection and model for every text task, or null when unavailable. No URL or key. */
+  listTextTaskDefaults?(): Promise<TextTaskDefaults>;
 
   /** The model catalog of one text connection (context length when the provider reports it). */
   listTextModels?(connectionId: string): Promise<{ id: string; name?: string; contextLength?: number }[]>;

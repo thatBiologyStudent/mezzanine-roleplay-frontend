@@ -3,7 +3,7 @@
 // Pure except for the injected emit (backgroundHost.emitAddonEvent by default).
 import type { ChatSession } from '../../types';
 import { emitAddonEvent } from './backgroundHost';
-import { effectiveEnabled, isExtension } from './extensions';
+import { activeForChat, isExtension, type AddonRunSettings } from './extensions';
 import type { AddonInfo } from './types';
 
 /** Events that need memory.read besides chat.read. */
@@ -11,6 +11,7 @@ const MEMORY_EVENTS = new Set(['summary.updated', 'memories.changed']);
 
 export function emitExtensionEvent(
   addons: AddonInfo[],
+  settings: AddonRunSettings,
   chat: ChatSession | null,
   name: string,
   data: Record<string, unknown>,
@@ -19,7 +20,8 @@ export function emitExtensionEvent(
   for (const addon of addons) {
     const manifest = addon.manifest;
     if (!isExtension(manifest)) continue;
-    if (!effectiveEnabled(addon, chat)) continue;
+    // Off for this chat (including the spicy opt-in): no events.
+    if (!activeForChat(addon, settings, chat)) continue;
     if (!manifest!.events?.includes(name)) continue;
     if (!addon.grantedPermissions.includes('chat.read')) continue;
     if (MEMORY_EVENTS.has(name) && !addon.grantedPermissions.includes('memory.read')) continue;

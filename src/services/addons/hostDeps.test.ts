@@ -1,7 +1,7 @@
 import 'fake-indexeddb/auto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { db } from '../../db';
+import { db, DEFAULT_SETTINGS, normalizeSettings } from '../../db';
 import type {
   ChatMessage as DbChatMessage,
   ChatSession,
@@ -13,6 +13,8 @@ import type {
 } from '../../types';
 import { defaultPortedConfig, withImageSize } from '../llm/presets';
 import { createHostDeps, mapChatMessagesForAddon, responseHeadersForAddon } from './hostDeps';
+import { createApiHandlers } from './handlers';
+import { BridgeError, type HandlerContext } from './bridge';
 
 function makeProfile(backend: ImageProfileConfig['backend']): ImageProfileConfig {
   return {
@@ -205,6 +207,7 @@ function hostDepsWith(toasts: Omit<ToastItem, 'id'>[]) {
     getOpenChat: () => null,
     setTitle: () => {},
     addonName: 'TestAddon',
+    addonId: 'com.example.test',
   });
 }
 
@@ -439,4 +442,184 @@ test('setChatSummary writes the summary, a state snapshot and last_summary_msg_c
   assert.equal(toasts.length, 0);
 
   assert.equal(await deps.setChatSummary!({ chatId: 'missing-chat', summary: 'x' }), null, 'unknown chat');
+});
+
+test('spicy chats hide chat and memory data from addons that have not opted in', async () => {
+  const toasts: Omit<ToastItem, 'id'>[] = [];
+  const deps = hostDepsWith(toasts);
+  const chat = chatSession({ spicy_override: 'inherit' });
+  await db.chats.put(chat);
+  await db.memories.put({
+    id: 'mem-spicy-test',
+    chat_id: chat.id,
+    content: 'a secret memory',
+    keywords: [],
+    pinned: false,
+    source: 'auto',
+    created_at: 1,
+    updated_at: 1,
+  });
+
+  // Global spicy mode on; this addon has not opted in.
+  await db.settings.put({ ...DEFAULT_SETTINGS, global_spicy_mode: true });
+  assert.equal(await deps.getChat!({ chatId: chat.id, limit: 200 }), null, 'chat.get hidden');
+  assert.equal(await deps.listMemories!(chat.id), null, 'memory.list hidden');
+  assert.equal(await deps.getChatState!(chat.id), null, 'chat.state hidden');
+  assert.equal(await deps.setChatSummary!({ chatId: chat.id, summary: 'x' }), null, 'chat.setState hidden');
+  assert.equal(
+    await deps.addMemory!({ chatId: chat.id, content: 'x', keywords: [], pinned: false, addonId: 'com.example.test' }),
+    null,
+    'memory.add hidden',
+  );
+  assert.equal(await deps.updateMemory!({ chatId: chat.id, id: 'mem-spicy-test' }), null, 'memory.update hidden');
+  assert.equal(await deps.removeMemory!({ chatId: chat.id, id: 'mem-spicy-test' }), null, 'memory.remove hidden');
+
+  // Opting in restores access for this addon.
+  await db.settings.put({
+    ...DEFAULT_SETTINGS,
+    global_spicy_mode: true,
+    addon_extensions: { spicy_allowed: { 'com.example.test': true } },
+  });
+  assert.ok(await deps.getChat!({ chatId: chat.id, limit: 200 }), 'chat.get visible when allowed');
+  assert.equal((await deps.listMemories!(chat.id))?.length, 1, 'memory.list visible when allowed');
+
+  // A chat whose spicy override is off needs no opt-in.
+  const sfw = chatSession({ spicy_override: 'off' });
+  await db.chats.put(sfw);
+  await db.settings.put({ ...DEFAULT_SETTINGS, global_spicy_mode: true });
+  assert.ok(await deps.getChat!({ chatId: sfw.id, limit: 200 }), 'spicy override off: visible without opt-in');
+});
+
+test('handlers answer not_found for a spicy chat when the addon has not opted in', async () => {
+  const toasts: Omit<ToastItem, 'id'>[] = [];
+  const deps = hostDepsWith(toasts);
+  const chat = chatSession({ spicy_override: 'inherit' });
+  await db.chats.put(chat);
+  await db.settings.put({ ...DEFAULT_SETTINGS, global_spicy_mode: true });
+
+  const ctx: HandlerContext = {
+    addon: {
+      id: 'com.example.test',
+      permissions: ['memory.read', 'memory.write', 'chat.read'],
+      network: [],
+    },
+    context: null,
+    theme: { mode: 'dark', tokens: {} },
+    emit: () => {},
+    callId: 'call-spicy',
+    signal: new AbortController().signal,
+  };
+  const handlers = createApiHandlers(deps);
+  const expectNotFound = async (promise: unknown) => {
+    await assert.rejects(Promise.resolve(promise), (err: unknown) => {
+      assert.ok(err instanceof BridgeError, `expected BridgeError, got ${String(err)}`);
+      assert.equal(err.code, 'not_found');
+      return true;
+    });
+  };
+
+  await expectNotFound(handlers['chat.get']({ chatId: chat.id }, ctx));
+  await expectNotFound(handlers['chat.state']({ chatId: chat.id }, ctx));
+  await expectNotFound(handlers['chat.setState']({ chatId: chat.id, summary: 'x' }, ctx));
+  await expectNotFound(handlers['memory.list']({ chatId: chat.id }, ctx));
+  await expectNotFound(handlers['memory.add']({ chatId: chat.id, content: 'x' }, ctx));
+  await expectNotFound(handlers['memory.update']({ chatId: chat.id, id: 'mem-x' }, ctx));
+  await expectNotFound(handlers['memory.remove']({ chatId: chat.id, id: 'mem-x' }, ctx));
+
+  // Opting in restores handler access for this addon.
+  await db.settings.put({
+    ...DEFAULT_SETTINGS,
+    global_spicy_mode: true,
+    addon_extensions: { spicy_allowed: { 'com.example.test': true } },
+  });
+  const visible = (await handlers['chat.get']({ chatId: chat.id }, ctx)) as { chatId: string };
+  assert.equal(visible.chatId, chat.id);
+});
+
+test('listTextTaskDefaults resolves every task without exposing connection credentials', async () => {
+  const toasts: Omit<ToastItem, 'id'>[] = [];
+  const deps = hostDepsWith(toasts);
+  const sfw = { id: 'c-sfw', name: 'SFW', preset: 'custom' as const, base_url: 'https://sfw.example/v1', api_key: 'SECRET-SFW' };
+  const spicy = { id: 'c-spicy', name: 'Spicy', preset: 'custom' as const, base_url: 'https://spicy.example/v1', api_key: 'SECRET-SPICY' };
+  const saved = (id: string, connectionId: string, model: string) => ({
+    id,
+    label: id,
+    connection_id: connectionId,
+    preset: 'custom' as const,
+    base_url: '',
+    api_key: '',
+    model,
+  });
+  await db.settings.put(
+    normalizeSettings({
+      global_spicy_mode: true,
+      text_connections: [sfw, spicy],
+      text_provider: {
+        ...DEFAULT_SETTINGS.text_provider,
+        connection_id: sfw.id,
+        base_url: sfw.base_url,
+        api_key: sfw.api_key,
+        model: 'sfw-raw',
+      },
+      spicy_text_profile: {
+        ...DEFAULT_SETTINGS.spicy_text_profile,
+        provider: {
+          ...DEFAULT_SETTINGS.spicy_text_profile.provider,
+          connection_id: spicy.id,
+          base_url: spicy.base_url,
+          api_key: spicy.api_key,
+          model: 'spicy-raw',
+        },
+      },
+      saved_text_models: [saved('m-sfw', sfw.id, 'sfw-saved'), saved('m-spicy', spicy.id, 'spicy-saved')],
+      task_models: { chat: 'm-sfw', chat_spicy: 'm-spicy', scene_prompt: 'm-spicy' },
+    }),
+  );
+
+  const defaults = await deps.listTextTaskDefaults!();
+  assert.deepEqual(defaults.chat, { connectionId: 'c-sfw', model: 'sfw-saved' });
+  assert.equal(defaults.chat_spicy, null, 'chat_spicy is hidden without the addon opt-in');
+  assert.deepEqual(defaults.utility, { connectionId: 'c-sfw', model: 'sfw-saved' }, 'helper fallback stays SFW');
+  assert.deepEqual(defaults.creation, { connectionId: 'c-sfw', model: 'sfw-saved' });
+  assert.deepEqual(defaults.lorebook, { connectionId: 'c-sfw', model: 'sfw-saved' });
+  assert.deepEqual(defaults.scene_prompt, { connectionId: 'c-spicy', model: 'spicy-saved' });
+  const json = JSON.stringify(defaults);
+  assert.equal(json.includes('SECRET'), false);
+  assert.equal(json.includes('http'), false);
+  assert.equal(json.includes('base_url'), false);
+  assert.equal(json.includes('api_key'), false);
+
+  const allowedSettings = normalizeSettings(await db.settings.get('app_settings'));
+  await db.settings.put({
+    ...allowedSettings,
+    addon_extensions: { spicy_allowed: { 'com.example.test': true } },
+  });
+  const allowed = await deps.listTextTaskDefaults!();
+  assert.deepEqual(
+    allowed.chat_spicy,
+    { connectionId: 'c-spicy', model: 'spicy-saved' },
+    'chat_spicy is visible with the addon opt-in',
+  );
+
+  await db.settings.put(
+    normalizeSettings({
+      text_connections: [],
+      text_provider: { ...DEFAULT_SETTINGS.text_provider, connection_id: undefined, base_url: '', api_key: '', model: '' },
+      spicy_text_profile: {
+        ...DEFAULT_SETTINGS.spicy_text_profile,
+        provider: {
+          ...DEFAULT_SETTINGS.spicy_text_profile.provider,
+          connection_id: undefined,
+          base_url: '',
+          api_key: '',
+          model: '',
+        },
+      },
+      saved_text_models: [],
+      task_models: {},
+      utility_model: { ...DEFAULT_SETTINGS.utility_model, enabled: false },
+    }),
+  );
+  const empty = await deps.listTextTaskDefaults!();
+  assert.ok(Object.values(empty).every((value) => value === null), 'unconfigured tasks are null');
 });

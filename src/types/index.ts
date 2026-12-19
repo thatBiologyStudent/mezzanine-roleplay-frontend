@@ -738,6 +738,8 @@ export interface AppSettings {
     slot_owners?: Record<string, string>;
     /** addonId -> settingId -> global value */
     values?: Record<string, Record<string, unknown>>;
+    /** addonId -> true: the extension may run in chats where Spicy Mode is in effect (default off). */
+    spicy_allowed?: Record<string, boolean>;
   };
 }
 

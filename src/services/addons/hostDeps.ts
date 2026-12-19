@@ -36,6 +36,7 @@ import {
   fetchConnectionModels,
   listTextConnectionsForAddons,
   resolveTextTarget,
+  taskDefaultsForAddons,
 } from '../llm/toolChat';
 import {
   findConnection,
@@ -65,7 +66,7 @@ import {
   addonStorageSet,
   listAddons,
 } from './api';
-import { effectiveSettings } from './extensions';
+import { effectiveSettings, spicyAllowed } from './extensions';
 import type { AddonHostDeps, CardImageEntry, CardSummary, ConnectionModelRef, CurrentChatMessage } from './handlers/deps';
 import { bytesToBase64, MAX_FILE_BYTES } from './handlers/dataUrl';
 
@@ -76,6 +77,8 @@ export interface HostDepsOpts {
   setTitle: (addonId: string, title: string) => void;
   /** Display name used in toasts ("<name> created …"). */
   addonName: string;
+  /** The addon's id: spicy chats hide their chat/memory data unless the addon opted in. */
+  addonId: string;
 }
 
 /** Map stored chat messages to the addon's currentChat shape (pure; exported for tests). */
@@ -262,11 +265,21 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
 
   const loadPersonas = async (): Promise<UserPersona[]> => db.personas.toArray();
 
+  /**
+   * False when the chat is spicy and this addon has not opted in: the addon gets
+   * nothing for that chat — the handlers answer not_found, as if it did not exist.
+   */
+  const chatVisibleToAddon = async (chat: ChatSession): Promise<boolean> => {
+    const settings = await loadSettings();
+    return !isEffectiveSpicyMode(settings, chat) || spicyAllowed(opts.addonId, settings);
+  };
+
   const personaNameFor = (personas: UserPersona[]) => (chat: ChatSession) =>
     personas.find((p) => p.id === chat.persona_id)?.name || 'Traveler';
 
-  /** Any chat's visible branch in the addon shape (shared by currentChat and chat.get). */
+  /** Any chat's visible branch in the addon shape (shared by currentChat and chat.get). Null when the addon may not see the chat. */
   const loadChatForAddon = async (chat: ChatSession, limit: number) => {
+    if (!(await chatVisibleToAddon(chat))) return null;
     const card = await db.cards.get(chat.card_id);
     const all = await db.messages.where('chat_id').equals(chat.id).toArray();
     // The visible branch, like the chat view picks it (active swipe per parent).
@@ -650,6 +663,7 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
     listMemories: async (chatId) => {
       const chat = await db.chats.get(chatId);
       if (!chat) return null;
+      if (!(await chatVisibleToAddon(chat))) return null;
       const memories = await db.memories.where('chat_id').equals(chatId).toArray();
       return memories.map((m) => ({
         id: m.id,
@@ -666,6 +680,7 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
     addMemory: async ({ chatId, content, keywords, pinned, addonId }) => {
       const chat = await db.chats.get(chatId);
       if (!chat) return null;
+      if (!(await chatVisibleToAddon(chat))) return null;
       const now = Date.now();
       const id = `mem-${crypto.randomUUID().slice(0, 10)}`;
       await db.memories.put({
@@ -685,6 +700,7 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
     updateMemory: async ({ chatId, id, content, keywords, pinned }) => {
       const chat = await db.chats.get(chatId);
       if (!chat) return null;
+      if (!(await chatVisibleToAddon(chat))) return null;
       const memory = await db.memories.get(id);
       if (!memory || memory.chat_id !== chatId) return false;
       await db.memories.put({
@@ -700,6 +716,7 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
     removeMemory: async ({ chatId, id }) => {
       const chat = await db.chats.get(chatId);
       if (!chat) return null;
+      if (!(await chatVisibleToAddon(chat))) return null;
       const memory = await db.memories.get(id);
       if (!memory || memory.chat_id !== chatId) return false;
       await db.memories.delete(id);
@@ -716,6 +733,7 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
     getChatState: async (chatId) => {
       const chat = await db.chats.get(chatId);
       if (!chat) return null;
+      if (!(await chatVisibleToAddon(chat))) return null;
       const all = await db.messages.where('chat_id').equals(chatId).toArray();
       const branch = getActiveBranchMessages(all, chat.active_children);
       return {
@@ -733,6 +751,7 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
     setChatSummary: async ({ chatId, summary }) => {
       const chat = await db.chats.get(chatId);
       if (!chat) return null;
+      if (!(await chatVisibleToAddon(chat))) return null;
       const all = await db.messages.where('chat_id').equals(chatId).toArray();
       const branch = getActiveBranchMessages(all, chat.active_children);
       // The same write runRollingSummaryForChat makes in App.tsx: the summary plus
@@ -784,6 +803,13 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
         models: models[c.id]?.models ?? [],
         ...(models[c.id]?.defaultModel ? { defaultModel: models[c.id].defaultModel } : {}),
       }));
+    },
+
+    listTextTaskDefaults: async () => {
+      const settings = await loadSettings();
+      const defaults = taskDefaultsForAddons(settings);
+      if (!spicyAllowed(opts.addonId, settings)) defaults.chat_spicy = null;
+      return defaults;
     },
 
     listTextModels: async (connectionId) => {

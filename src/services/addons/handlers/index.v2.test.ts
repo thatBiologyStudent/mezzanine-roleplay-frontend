@@ -103,6 +103,17 @@ function fakeDepsV2(overrides: Partial<AddonHostDeps> = {}) {
         { id: 'c2', name: 'Second', preset: 'custom', isDefault: false, models: [] },
       ];
     },
+    listTextTaskDefaults: async () => {
+      record('listTextTaskDefaults', null);
+      return {
+        chat: { connectionId: 'c1', model: 'gpt-1' },
+        chat_spicy: null,
+        utility: { connectionId: 'c1', model: 'gpt-1' },
+        creation: { connectionId: 'c2', model: 'raw-model' },
+        lorebook: null,
+        scene_prompt: { connectionId: 'c2', model: 'raw-model' },
+      };
+    },
     listTextModels: async (connectionId) => {
       record('listTextModels', connectionId);
       return [{ id: 'gpt-1', contextLength: 128000 }];
@@ -220,6 +231,7 @@ async function expectBridgeError(promise: unknown, code: string, messagePart?: s
 
 test('v2 methods map to existing permissions; blobs need none', () => {
   assert.equal(METHOD_PERMISSIONS['llm.connections'], 'llm.chat');
+  assert.equal(METHOD_PERMISSIONS['llm.taskDefaults'], 'llm.chat');
   assert.equal(METHOD_PERMISSIONS['llm.models'], 'llm.chat');
   for (const m of [
     'images.connections',
@@ -249,6 +261,23 @@ test('llm.connections returns the dep list; non-object params are rejected', asy
   assert.equal(result.length, 2);
   assert.equal((result[0] as { isDefault: boolean }).isDefault, true);
   await expectBridgeError(handlers['llm.connections']('nope', makeCtx()), 'bad_request');
+});
+
+test('llm.taskDefaults returns the dep map; non-object params are rejected', async () => {
+  const { deps, calls } = fakeDepsV2();
+  const handlers = createApiHandlers(deps);
+  const result = (await handlers['llm.taskDefaults']({}, makeCtx())) as Record<string, unknown>;
+  assert.equal(result.chat && (result.chat as { connectionId: string }).connectionId, 'c1');
+  assert.equal(result.chat_spicy, null);
+  assert.deepEqual(calls[0], { method: 'listTextTaskDefaults', args: null });
+  await expectBridgeError(handlers['llm.taskDefaults']('nope', makeCtx()), 'bad_request');
+
+  const { deps: missing } = fakeDepsV2({ listTextTaskDefaults: undefined });
+  await expectBridgeError(
+    createApiHandlers(missing)['llm.taskDefaults']({}, makeCtx()),
+    'failed',
+    'Not available yet'
+  );
 });
 
 test('llm.models passes the connectionId; a missing one is bad_request', async () => {

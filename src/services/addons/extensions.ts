@@ -1,7 +1,25 @@
 // Pure helpers for addon extensions (background addons that provide pipeline
 // slots and declare settings). No DB, no DOM: everything here is unit-tested.
 import type { AppSettings, ChatSession } from '../../types';
+import { isEffectiveSpicyMode } from '../llm/presets';
 import type { AddonInfo, Manifest, SettingDecl } from './types';
+
+/**
+ * The settings needed to decide whether an extension may run for a chat.
+ * global_spicy_mode is optional so older partial settings objects still work
+ * (undefined behaves as non-spicy).
+ */
+export type AddonRunSettings = Pick<AppSettings, 'addon_extensions'> &
+  Partial<Pick<AppSettings, 'global_spicy_mode'>>;
+
+/** The chat fields the addon run rules read; a missing spicy override means "inherit". */
+export type AddonChatContext = Pick<ChatSession, 'addon_overrides'> &
+  Partial<Pick<ChatSession, 'spicy_override'>>;
+
+/** True when the user allowed this extension to run in spicy chats (default off). */
+export function spicyAllowed(addonId: string, settings: Pick<AppSettings, 'addon_extensions'>): boolean {
+  return settings.addon_extensions?.spicy_allowed?.[addonId] === true;
+}
 
 /** True when the manifest declares at least one slot or event (a background addon). */
 export function isExtension(manifest: Manifest | null | undefined): boolean {
@@ -20,6 +38,22 @@ export function effectiveEnabled(
   if (!addon.manifest) return false;
   const override = chat?.addon_overrides?.[addon.id]?.enabled;
   return typeof override === 'boolean' ? override : addon.enabled;
+}
+
+/**
+ * Whether the addon runs for this chat: the usual enabled rule, plus the spicy
+ * opt-in. In a chat where Spicy Mode is in effect an extension the user has not
+ * allowed is treated as off — its slots fall back to the built-in step, it gets
+ * no events, and its chat and memory calls for that chat fail with not_found.
+ * A null chat uses the global spicy flag (chats inherit it unless overridden).
+ */
+export function activeForChat(
+  addon: AddonInfo,
+  settings: AddonRunSettings,
+  chat?: AddonChatContext | null,
+): boolean {
+  if (!effectiveEnabled(addon, chat)) return false;
+  return !isEffectiveSpicyMode(settings, chat) || spicyAllowed(addon.id, settings);
 }
 
 /**
@@ -132,14 +166,14 @@ export const SLOT_REQUIRED_PERMISSIONS: Record<string, string[]> = {
 export function resolveSlotProvider(
   slot: string,
   addons: AddonInfo[],
-  settings: Pick<AppSettings, 'addon_extensions'>,
-  chat?: Pick<ChatSession, 'addon_overrides'> | null,
+  settings: AddonRunSettings,
+  chat?: AddonChatContext | null,
 ): { addon: AddonInfo; conflict: boolean } | null {
   const required = SLOT_REQUIRED_PERMISSIONS[slot] ?? [];
   const candidates = addons.filter((addon) => {
     if (!addon.manifest?.slots?.includes(slot)) return false;
     if (!required.every((p) => addon.grantedPermissions.includes(p))) return false;
-    return effectiveEnabled(addon, chat);
+    return activeForChat(addon, settings, chat);
   });
   if (candidates.length === 0) return null;
   if (candidates.length === 1) return { addon: candidates[0], conflict: false };
@@ -159,7 +193,7 @@ export function resolveSlotProvider(
 export function contestedSlots(
   addon: AddonInfo,
   addons: AddonInfo[],
-  settings: Pick<AppSettings, 'addon_extensions'>,
+  settings: AddonRunSettings,
 ): Array<{ slot: string; ownerId: string }> {
   const ownerPick = settings.addon_extensions?.slot_owners;
   const others = addons.filter((a) => a.id !== addon.id);

@@ -22,7 +22,7 @@
  * answer text, and <think> blocks are stripped from the returned text (onText deltas stay
  * raw, as streamed).
  */
-import type { AppSettings, TextConnection, TextProviderPresetId } from '../../types';
+import type { AppSettings, TextConnection, TextProviderConfig, TextProviderPresetId, TextTask } from '../../types';
 import { platformFetch, readHttpErrorDetail } from '../platform/http';
 import {
   buildHeaders,
@@ -39,6 +39,7 @@ import {
   hostLabel,
   isEffectiveSpicyMode,
   normalizeBase,
+  resolveActiveTextProvider,
   resolveTaskTextModel,
 } from './presets';
 
@@ -466,6 +467,17 @@ export function listTextConnectionsForAddons(
   return (settings.text_connections ?? []).map((c) => ({ id: c.id, name: c.name, preset: c.preset }));
 }
 
+/** A usable default for one text task; null when no listed connection can run it. */
+export interface TextTaskDefault {
+  connectionId: string;
+  model: string;
+}
+
+/** Per-task defaults for addons. Only ids and model names cross the bridge. */
+export type TextTaskDefaults = Record<TextTask, TextTaskDefault | null>;
+
+const TEXT_TASKS: readonly TextTask[] = ['chat', 'chat_spicy', 'utility', 'creation', 'lorebook', 'scene_prompt'];
+
 /** The connection a resolved base URL belongs to (URL + key matching, like deriveTextConnections). */
 function findConnectionByBase(settings: AppSettings, baseUrl: string, apiKey: string): TextConnection | undefined {
   const norm = normalizeBase(baseUrl);
@@ -484,7 +496,13 @@ function findConnectionByBase(settings: AppSettings, baseUrl: string, apiKey: st
  */
 export function resolveTextTarget(
   settings: AppSettings,
-  opts: { connectionId?: string; model?: string; task?: 'creation' | 'utility' | 'scene_prompt' }
+  opts: {
+    connectionId?: string;
+    model?: string;
+    task?: Exclude<TextTask, 'chat' | 'chat_spicy'>;
+    /** Internal override for callers that need non-spicy defaults. */
+    spicyActive?: boolean;
+  }
 ): { connection: TextConnection; model: string } {
   const modelOpt = opts.model?.trim() ?? '';
   if (opts.connectionId) {
@@ -510,7 +528,7 @@ export function resolveTextTarget(
     return { connection, model: saved.model };
   }
   const task = opts.task ?? 'creation';
-  const spicy = isEffectiveSpicyMode(settings, null);
+  const spicy = opts.spicyActive ?? isEffectiveSpicyMode(settings, null);
   const resolved = resolveTaskTextModel(settings, task, spicy, undefined);
   if (!resolved.baseUrl.trim() || !resolved.model.trim()) {
     throw new Error('No text model is set up in Mezzanine yet. Connect a provider in Settings → Providers.');
@@ -523,6 +541,46 @@ export function resolveTextTarget(
     api_key: resolved.apiKey,
   };
   return { connection, model: resolved.model };
+}
+
+/** Find the listed connection behind a resolved provider, without exposing its credentials. */
+function connectionForTextProvider(
+  settings: AppSettings,
+  provider: Pick<TextProviderConfig, 'connection_id' | 'base_url' | 'api_key'>
+): TextConnection | undefined {
+  if (provider.connection_id) return findConnection(settings, provider.connection_id);
+  if (!provider.base_url.trim()) return undefined;
+  return findConnectionByBase(settings, provider.base_url, provider.api_key);
+}
+
+/**
+ * The default text target for each task, in the addon-safe shape.
+ * Helper tasks always resolve with Spicy Mode off. The two chat tasks use their
+ * own SFW/Spicy Default Models choices. A provider with no listed connection,
+ * or without a usable model, is reported as null rather than a synthetic id.
+ */
+export function taskDefaultsForAddons(settings: AppSettings): TextTaskDefaults {
+  const out = {} as TextTaskDefaults;
+  for (const task of TEXT_TASKS) {
+    if (task === 'chat' || task === 'chat_spicy') {
+      const { provider } = resolveActiveTextProvider(settings, task === 'chat_spicy');
+      const connection = connectionForTextProvider(settings, provider);
+      out[task] =
+        connection?.id && provider.base_url.trim() && provider.model.trim()
+          ? { connectionId: connection.id, model: provider.model }
+          : null;
+      continue;
+    }
+    try {
+      const target = resolveTextTarget(settings, { task, spicyActive: false });
+      out[task] = target.connection.id
+        ? { connectionId: target.connection.id, model: target.model }
+        : null;
+    } catch {
+      out[task] = null;
+    }
+  }
+  return out;
 }
 
 /** Model catalog for a connection (context/output limits when the provider reports them). */

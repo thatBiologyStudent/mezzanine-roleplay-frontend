@@ -274,7 +274,7 @@ function StudioShell() {
   const slotProvider = (slot: string, chat: ChatSession | null) =>
     resolveSlotProvider(slot, addonsRef.current, settingsRef.current, chat);
   const emitEvent = (name: string, chat: ChatSession | null, data: Record<string, unknown>) =>
-    emitExtensionEvent(addonsRef.current, chat, name, data);
+    emitExtensionEvent(addonsRef.current, settingsRef.current, chat, name, data);
 
   /**
    * The memory context for one reply: meaning scores (the memory.embed slot, or the

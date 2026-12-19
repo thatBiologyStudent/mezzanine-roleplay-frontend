@@ -231,6 +231,17 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
     });
   };
 
+  /** Allow (or disallow) an extension in spicy chats; off by default, like the other extension state. */
+  const setSpicyAllowed = async (addonId: string, allowed: boolean) => {
+    const allowedMap = { ...(settings.addon_extensions?.spicy_allowed ?? {}) };
+    if (allowed) allowedMap[addonId] = true;
+    else delete allowedMap[addonId];
+    await db.settings.put({
+      ...settings,
+      addon_extensions: { ...settings.addon_extensions, spicy_allowed: allowedMap },
+    });
+  };
+
   /** After a fresh install that landed enabled: ask about slots another extension provides. */
   const checkInstallConflict = async (addonId: string) => {
     try {
@@ -503,6 +514,18 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
             />
             Enabled
           </label>
+          {isExt && (
+            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[#CFCBC0]">
+              <input
+                type="checkbox"
+                checked={settings.addon_extensions?.spicy_allowed?.[addon.id] === true}
+                disabled={busy !== null}
+                onChange={(e) => void setSpicyAllowed(addon.id, e.target.checked)}
+                className="h-3.5 w-3.5 accent-[#D99B3E]"
+              />
+              Allow in spicy chats
+            </label>
+          )}
           {isGithub && (
             <>
               <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[#CFCBC0]">
@@ -528,6 +551,9 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
             </>
           )}
         </div>
+        {isExt && (
+          <p className="mt-1 text-[11px] text-[#706D64]">Off: this addon is switched off in chats where Spicy Mode is on.</p>
+        )}
 
         <div className="mt-2.5 flex flex-wrap gap-1.5">
           {hasPage && onOpenAddon && (
