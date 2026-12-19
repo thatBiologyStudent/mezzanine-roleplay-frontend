@@ -31,7 +31,7 @@ import { callAddonSlot } from './services/addons/backgroundHost';
 import { isExtension, resolveSlotProvider } from './services/addons/extensions';
 import type { SlotOwnerInfo } from './components/addons/HandledBy';
 import { emitExtensionEvent } from './services/addons/events';
-import { createSlotRunner } from './services/addons/slots';
+import { createSlotRunner, shouldAdvancePlanStep, shouldCheckStoryClock } from './services/addons/slots';
 import { notifyAddonsChanged, useAddons } from './hooks/useAddons';
 import { AddonView } from './components/addons/AddonView';
 import { BackgroundAddonHost } from './components/addons/BackgroundAddonHost';
@@ -97,7 +97,6 @@ import {
   npcMentioned,
   unwrapAsteriskNarration,
   DEFAULT_STORY_TIME,
-  storyTimeVerdict,
   storyClockPrompt,
   storyTimeFromCheck,
   sameStoryTime,
@@ -143,6 +142,8 @@ import type {
   LorebookEntry,
   MemoryEntry,
   StoryCard,
+  StoryPlan,
+  StoryThread,
   StoryTime,
   UserPersona,
   WorldLocation,
@@ -1735,7 +1736,26 @@ function StudioShell() {
     branch: ChatMessage[]
   ): Promise<ChatSession> => {
     const fresh = (await db.cards.get(worldCard.id)) ?? worldCard;
-    const changes = computeScenePresence(getChatRoster(fresh, chat), branch);
+    const roster = getChatRoster(fresh, chat);
+    const recentText = branch
+      .slice(-4)
+      .map((m) => `${speakerLabel(m, fresh, chat)}: ${flattenSpeakerMarkers(m.content)}`)
+      .join('\n\n');
+    const presence = await slotRunner.runSlot(
+      'presence',
+      slotCtx(chat),
+      {
+        roster: roster.map((r) => ({ id: r.npc.id, name: r.npc.name, active: r.active, source: r.source })),
+        recentText,
+      },
+      () => Promise.resolve(computeScenePresence(roster, branch)),
+      (v) =>
+        (v as Array<{ id: string; active: boolean }>).flatMap((c) => {
+          const entry = roster.find((r) => r.npc.id === c.id);
+          return entry ? [{ id: c.id, source: entry.source, active: c.active }] : [];
+        }),
+    );
+    const changes = presence.value;
     if (changes.length === 0) return chat;
     const overrides = { ...(chat.npc_scene_overrides ?? {}) };
     const chatChanges = new Map<string, boolean>();
@@ -1769,7 +1789,8 @@ function StudioShell() {
     if (!message || !chat || !card || card.type !== 'world') return;
     const spicyFlag = isEffectiveSpicyMode(settings, chat);
     const { utility, ok } = utilityReady(spicyFlag, chat);
-    if (!ok) {
+    const discoveryProvider = slotProvider('discovery', chat);
+    if (!ok && !discoveryProvider) {
       if (opts.manual) {
         notify({ type: 'warning', title: 'API key required', description: 'Scanning needs a text model with an API key (Settings → Providers).' });
       }
@@ -1793,12 +1814,11 @@ function StudioShell() {
         ]),
       ].filter((name) => !findKnownNpc(name, roster));
       const candidates = [...new Set([...speakers, ...unknownNameCandidates(content, knownNames)])];
-      // The automatic pass skips the model call when no unfamiliar name turns up.
-      if (!opts.manual && candidates.length === 0) return;
+      // The automatic built-in pass skips the model call when no unfamiliar name turns up.
+      // A discovery provider gets the call instead, even with an empty candidate list.
+      if (!opts.manual && candidates.length === 0 && !discoveryProvider) return;
       const parent = opts.manual && message.parent_id ? await db.messages.get(message.parent_id) : undefined;
-      // If the model call fails, the [Name] speakers still join (without a description).
-      const found = await scanForNewEntries({
-        ...utility,
+      const slotInput = {
         reply: content,
         context: parent ? parent.content.slice(-1500) : undefined,
         knownNames: roster.map((r) => r.npc.name),
@@ -1806,11 +1826,28 @@ function StudioShell() {
         personaName: persona.name,
         candidates,
         speakers,
-      }).catch((err) => {
-        if (speakers.length === 0) throw err;
-        console.warn('NPC scan failed; adding the speakers without a description', err);
-        return { npcs: withSpeakers([], speakers), places: [] };
-      });
+      };
+      const builtin = async (): Promise<Awaited<ReturnType<typeof scanForNewEntries>>> => {
+        if (!ok) {
+          if (opts.manual) throw new Error('Scanning needs a text model with an API key.');
+          return { npcs: withSpeakers([], speakers), places: [] };
+        }
+        // If the model call fails, the [Name] speakers still join (without a description).
+        return scanForNewEntries({ ...utility, ...slotInput }).catch((err) => {
+          if (speakers.length === 0) throw err;
+          console.warn('NPC scan failed; adding the speakers without a description', err);
+          return { npcs: withSpeakers([], speakers), places: [] };
+        });
+      };
+      const discovered = await slotRunner.runSlot<Awaited<ReturnType<typeof scanForNewEntries>>>(
+        'discovery',
+        slotCtx(chat),
+        slotInput,
+        builtin,
+        (v) => v as Awaited<ReturnType<typeof scanForNewEntries>>,
+        { reply: content, speakers },
+      );
+      const found = discovered.value;
 
       const latest = (await db.chats.get(chat.id)) ?? chat;
       const latestRoster = getChatRoster(card, latest);
@@ -2047,36 +2084,52 @@ function StudioShell() {
       const tracking = chat.story_time_enabled !== false;
       // An opening starts the clock: whatever time it gives is taken as the start.
       const baseStoryTime = opening ? null : (chat.current_story_time ?? null);
-      let storyTime = taggedStoryTime;
-      if (tracking && storyTimeVerdict(baseStoryTime, taggedStoryTime, cleanContent) === 'check') {
+      const builtinClock = async (): Promise<StoryTime | null> => {
+        if (!shouldCheckStoryClock(baseStoryTime, taggedStoryTime, cleanContent)) return taggedStoryTime;
         const prev = baseStoryTime ?? taggedStoryTime;
-        if (!prev) {
-          storyTime = null; // No clock yet and no readable tag: nothing to go on.
-        } else {
-          try {
-            const { utility, ok } = utilityReady(spicyFlag, chat);
-            const model = ok
-              ? utility
-              : { baseUrl: provider.base_url, apiKey: provider.api_key, model: provider.model };
-            const answer = await completeText({
-              ...model,
-              messages: storyClockPrompt(prev, taggedStoryTime, cleanContent),
-              temperature: 0.1,
-              maxTokens: 300,
-              reasoningEffort: 'low',
-              timeoutMs: 30000,
-            });
-            storyTime = storyTimeFromCheck(prev, answer, cleanContent);
-          } catch {
-            storyTime = advanceStoryTime(prev, STORY_TIME_FALLBACK_MINUTES);
-          }
+        if (!prev) return null; // No clock yet and no readable tag: nothing to go on.
+        try {
+          const { utility, ok } = utilityReady(spicyFlag, chat);
+          const model = ok
+            ? utility
+            : { baseUrl: provider.base_url, apiKey: provider.api_key, model: provider.model };
+          const answer = await completeText({
+            ...model,
+            messages: storyClockPrompt(prev, taggedStoryTime, cleanContent),
+            temperature: 0.1,
+            maxTokens: 300,
+            reasoningEffort: 'low',
+            timeoutMs: 30000,
+          });
+          return storyTimeFromCheck(prev, answer, cleanContent);
+        } catch {
+          return advanceStoryTime(prev, STORY_TIME_FALLBACK_MINUTES);
         }
+      };
+      let storyTime = taggedStoryTime;
+      let storyTimeBy: string | undefined;
+      if (tracking) {
+        const clock = await slotRunner.runSlot<StoryTime | null>(
+          'clock',
+          slotCtx(chat),
+          {
+            previousTime: baseStoryTime,
+            taggedTime: taggedStoryTime,
+            reply: cleanContent,
+            opening: Boolean(opening),
+          },
+          builtinClock,
+          (v) => v as StoryTime | null,
+        );
+        storyTime = clock.value;
+        storyTimeBy = clock.by?.id;
       }
       const spawnedNames: string[] = [];
       const spawnedLocationNames: string[] = [];
       let freshChat = (await db.chats.get(chat.id)) ?? chat;
       // Characters the model gave a [Name] section but never announced with <new_npc>.
       const npcScanModel = card.type === 'world' ? utilityReady(spicyFlag, chat) : null;
+      const discoveryProvider = card.type === 'world' ? slotProvider('discovery', freshChat) : null;
       const rosterCard = card.type === 'world' ? ((await db.cards.get(card.id)) ?? card) : card;
       const silentSpeakers =
         card.type === 'world'
@@ -2085,8 +2138,8 @@ function StudioShell() {
               announced: spawnedNpcs.map((n) => n.name),
             }).filter((name) => !findKnownNpc(name, getChatRoster(rosterCard, freshChat)))
           : [];
-      // Without a utility model they join right away (no description); otherwise the scan below describes them.
-      if (silentSpeakers.length > 0 && !npcScanModel?.ok) {
+      // Without a utility model or discovery provider they join right away (no description).
+      if (silentSpeakers.length > 0 && !npcScanModel?.ok && !discoveryProvider) {
         for (const name of silentSpeakers) spawnedNpcs.push({ name, desc: '', visual: '' });
       }
       let movedToKnown: string | null = null;
@@ -2193,6 +2246,7 @@ function StudioShell() {
           tracking && storyTime && taggedStoryTime && !sameStoryTime(taggedStoryTime, storyTime) && !opening
             ? true
             : undefined,
+        story_time_by: tracking && storyTime ? storyTimeBy : undefined,
         spawned_npc_names: spawnedNames.length > 0 ? spawnedNames : undefined,
         spawned_location_names: spawnedLocationNames.length > 0 ? spawnedLocationNames : undefined,
         updated_at: Date.now(),
@@ -2203,13 +2257,32 @@ function StudioShell() {
       const planPushed = Boolean(
         plan && planBefore && chat.plan_push?.plan_id === plan.id && chat.plan_push.step === planBefore.current
       );
-      if (
-        plan &&
-        planBefore &&
-        planStepDone &&
-        acceptStepDone(plan, planBefore, tracking ? storyTime : null, tracking, planPushed)
-      ) {
-        finalizedMsg.plan_advance = { plan_id: plan.id, steps: 1 };
+      if (plan && planBefore && !planBefore.done) {
+        const stepIndex = planBefore.current;
+        const planCheck = await slotRunner.runSlot<boolean>(
+          'storyPlan.check',
+          slotCtx(chat),
+          {
+            plan,
+            stepIndex,
+            step: plan.steps[stepIndex],
+            reply: cleanContent,
+            storyTime: tracking ? storyTime : null,
+            tagSaysDone: planStepDone,
+            pushed: planPushed,
+          },
+          () =>
+            Promise.resolve(
+              shouldAdvancePlanStep(
+                planStepDone,
+                acceptStepDone(plan, planBefore, tracking ? storyTime : null, tracking, planPushed),
+              ),
+            ),
+          (v) => v as boolean,
+        );
+        if (planCheck.value) {
+          finalizedMsg.plan_advance = { plan_id: plan.id, steps: 1 };
+        }
       }
       // "Bring this step to its end" applies to one reply.
       if (chat.plan_push) {
@@ -2237,7 +2310,7 @@ function StudioShell() {
       }
 
       // World Mode: catch characters and places the model introduced without a tag, in the background.
-      if (card.type === 'world' && npcScanModel?.ok) {
+      if (card.type === 'world' && (npcScanModel?.ok || discoveryProvider)) {
         void scanMessageForNewEntries(finalizedMsg.id, { manual: false, extraCandidates: silentSpeakers });
       }
 
@@ -2296,27 +2369,58 @@ function StudioShell() {
       // Story threads: plot hooks the reply opened, advanced or settled.
       // Every reply also tidies up: long-untouched threads fade, and the open-thread limit holds.
       const threadLimit = threadLimits(freshChat).maxOpen;
-      if (threadsOpened.length === 0 && threadsResolved.length === 0 && threadsDropped.length === 0) {
-        const before = freshChat.threads ?? [];
-        const tidied = tidyThreads(before, newBranch.length, threadLimit, Date.now());
-        if (tidied !== before) {
-          await db.chats.update(chat.id, { threads: tidied });
-          freshChat = { ...freshChat, threads: tidied };
-        }
-      } else {
-        const before = freshChat.threads ?? [];
-        const threads = applyThreadTags(
-          before,
-          threadsOpened,
-          threadsResolved,
-          newBranch.length,
-          Date.now(),
-          () => `thr-${crypto.randomUUID().slice(0, 8)}`,
-          threadsDropped,
-          threadLimit
+      const before = freshChat.threads ?? [];
+      const hasThreadTags = threadsOpened.length > 0 || threadsResolved.length > 0 || threadsDropped.length > 0;
+      const threadNow = Date.now();
+      const makeThreadId = () => `thr-${crypto.randomUUID().slice(0, 8)}`;
+      const threadResult = await slotRunner.runSlot<StoryThread[]>(
+        'threads',
+        slotCtx(freshChat),
+        {
+          threads: before,
+          opened: threadsOpened,
+          resolved: threadsResolved,
+          dropped: threadsDropped,
+          reply: cleanContent,
+          branchLength: newBranch.length,
+          maxOpen: threadLimit,
+        },
+        () =>
+          Promise.resolve(
+            hasThreadTags
+              ? applyThreadTags(
+                  before,
+                  threadsOpened,
+                  threadsResolved,
+                  newBranch.length,
+                  threadNow,
+                  makeThreadId,
+                  threadsDropped,
+                  threadLimit,
+                )
+              : tidyThreads(before, newBranch.length, threadLimit, threadNow),
+          ),
+        (v) => v as StoryThread[],
+        {
+          threads: before,
+          branchLength: newBranch.length,
+          maxOpen: threadLimit,
+          now: threadNow,
+          makeId: makeThreadId,
+        },
+      );
+      let threads = threadResult.value;
+      const threadProviderId = threadResult.by?.id;
+      if (threadProviderId) {
+        threads = threads.map((t) =>
+          !before.some((b) => b.id === t.id) ? { ...t, by_addon: threadProviderId } : t,
         );
+      }
+      if (hasThreadTags || threads !== before) {
         await db.chats.update(chat.id, { threads });
         freshChat = { ...freshChat, threads };
+      }
+      if (hasThreadTags) {
         const added = threads.filter((t) => !before.some((b) => b.id === t.id));
         const settled = threads.filter(
           (t) => t.status === 'resolved' && before.some((b) => b.id === t.id && b.status !== 'resolved')
@@ -2729,19 +2833,28 @@ function StudioShell() {
   const handleCreatePlan = async (questions: string[], answers: string | null): Promise<void> => {
     const input = planningInput();
     if (!input || !activeChat) return;
-    const raw = await completeText({
-      ...input.model,
-      messages: planPrompt(input.story, questions, answers),
-      temperature: 0.8,
-      maxTokens: 4000,
-      timeoutMs: 180_000,
-    });
-    const plan = parsePlan(
-      parseModelJson(raw),
-      () => `plan-${crypto.randomUUID().slice(0, 8)}`,
-      Date.now(),
-      activeChat.story_time_enabled !== false ? activeChat.current_story_time : undefined
+    const createdAt = Date.now();
+    const startedAt = activeChat.story_time_enabled !== false ? activeChat.current_story_time : undefined;
+    const makeId = () => `plan-${crypto.randomUUID().slice(0, 8)}`;
+    const builtin = async (): Promise<StoryPlan> => {
+      const raw = await completeText({
+        ...input.model,
+        messages: planPrompt(input.story, questions, answers),
+        temperature: 0.8,
+        maxTokens: 4000,
+        timeoutMs: 180_000,
+      });
+      return parsePlan(parseModelJson(raw), makeId, createdAt, startedAt);
+    };
+    const created = await slotRunner.runSlot<StoryPlan>(
+      'storyPlan.create',
+      slotCtx(activeChat),
+      { story: input.story, questions, answers },
+      builtin,
+      (v) => v as StoryPlan,
+      { now: createdAt, makeId, startedAt },
     );
+    const plan = created.by ? { ...created.value, by_addon: created.by.id } : created.value;
     await db.chats.update(activeChat.id, { story_plan: plan, updated_at: Date.now() });
     notify({ type: 'success', title: 'Story arc planned', description: `${plan.steps.length} steps. The first one starts now.` });
   };

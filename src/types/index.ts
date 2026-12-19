@@ -227,6 +227,8 @@ export interface ChatMessage {
   story_time?: StoryTime;
   /** The reply's own time didn't hold up and the app set the clock instead (shown as "Clock corrected"). */
   story_time_corrected?: boolean;
+  /** The addon extension that set this reply's story time, when a pipeline slot provided it. */
+  story_time_by?: string;
   /** Token counts the provider reported for the request that wrote this reply. */
   usage?: { prompt_tokens: number; completion_tokens: number; reasoning_tokens?: number; cached_tokens?: number };
 }
@@ -247,6 +249,8 @@ export interface StoryThread {
   touched_at_msg: number;
   created_at: number;
   updated_at: number;
+  /** The addon extension that created this thread, when a pipeline slot provided it. */
+  by_addon?: string;
 }
 
 /** How one NPC (or character) sees the user's persona in this chat. */
@@ -278,6 +282,8 @@ export interface StoryPlan {
   created_at: number;
   /** Story clock when the plan was made (the first step starts here). */
   started_at?: StoryTime;
+  /** The addon extension that wrote this plan, when a pipeline slot provided it. */
+  by_addon?: string;
 }
 
 export interface StateSnapshot {

@@ -1,5 +1,5 @@
 // The pipeline overview at the top of Settings → Addons → Extensions: one row per
-// phase-1 slot saying who handles it (Built-in or the resolved addon), an owner
+// wired slot saying who handles it (Built-in or the resolved addon), an owner
 // picker when several enabled extensions claim the slot, and the slot's last
 // failure. Live updates through onPipelineLog. Pure presentation: writes go
 // through the onSlotOwner callback.
@@ -16,10 +16,17 @@ const secondary =
 const selectInput =
   'rounded-lg border border-[#282832] bg-[#0E0E12] px-2 py-1 text-[11px] text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none';
 
-/** Phase-1 slots grouped for display (the plan's grouping). */
+/**
+ * Slots grouped for display (the plan's grouping). Phase 2 story-state slots are
+ * all replace slots for now, including the plan's R/E entries: one provider wins.
+ * prompt.block and lorebook.match are registered but wired in phase 2b.
+ */
 const PHASES: Array<{ heading: string; slots: string[] }> = [
   { heading: 'Memory', slots: ['summary', 'memory.extract', 'memory.recall', 'memory.embed', 'memory.keywords'] },
-  { heading: 'Story state', slots: ['relations'] },
+  {
+    heading: 'Story state',
+    slots: ['relations', 'threads', 'storyPlan.create', 'storyPlan.check', 'clock', 'discovery', 'presence'],
+  },
   { heading: 'Images', slots: ['scene.prompt'] },
 ];
 

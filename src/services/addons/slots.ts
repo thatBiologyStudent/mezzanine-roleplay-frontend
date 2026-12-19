@@ -1,10 +1,36 @@
 // Pipeline slot runtime: per-slot timeouts, output validators, the in-memory
 // pipeline log and the slot runner that falls back to the built-in step.
 // Pure except for the log ring buffer; no DB, no DOM.
-import type { AppSettings, ChatSession } from '../../types';
+import type { AppSettings, ChatSession, StoryPlan, StoryThread, StoryTime } from '../../types';
+import {
+  parseStoryTimeTag,
+  storyTimeVerdict,
+  tidyThreads,
+} from '../llm/logic';
+import { parsePlan } from '../llm/storyPlan';
+import { parseScannedEntries } from '../llm/npcScan';
 import { effectiveSettings, resolveSlotProvider, type AddonRunSettings } from './extensions';
 import { slotLabel } from './labels';
 import type { AddonInfo } from './types';
+
+/** All slot names accepted by the manifest validator (mirrors Rust KNOWN_SLOTS). */
+export const KNOWN_SLOTS = [
+  'summary',
+  'memory.extract',
+  'memory.recall',
+  'memory.embed',
+  'memory.keywords',
+  'relations',
+  'scene.prompt',
+  'threads',
+  'storyPlan.create',
+  'storyPlan.check',
+  'clock',
+  'discovery',
+  'presence',
+  'prompt.block',
+  'lorebook.match',
+] as const;
 
 export const SLOT_TIMEOUTS_MS: Record<string, number> = {
   summary: 120000,
@@ -14,7 +40,125 @@ export const SLOT_TIMEOUTS_MS: Record<string, number> = {
   'memory.recall': 5000,
   'memory.embed': 15000,
   'scene.prompt': 60000,
+  clock: 30000,
+  'storyPlan.check': 30000,
+  presence: 10000,
+  threads: 30000,
+  discovery: 60000,
+  'storyPlan.create': 120000,
+  'prompt.block': 5000,
+  'lorebook.match': 5000,
 };
+
+/** Input and output contracts for the phase-2 story-state slots. */
+export interface ClockSlotInput {
+  previousTime: StoryTime | null;
+  taggedTime: StoryTime | null;
+  reply: string;
+  opening: boolean;
+}
+export interface ClockSlotOutput {
+  time: StoryTime | null;
+}
+
+export interface StoryPlanCheckSlotInput {
+  plan: StoryPlan;
+  stepIndex: number;
+  step: StoryPlan['steps'][number];
+  reply: string;
+  storyTime: StoryTime | null;
+  tagSaysDone: boolean;
+  pushed: boolean;
+}
+export interface StoryPlanCheckSlotOutput {
+  done: boolean;
+}
+
+export interface StoryPlanCreateSlotInput {
+  story: string;
+  questions: string[];
+  answers: string | null;
+}
+/** The planner JSON accepted from an addon; the host adds ids and timestamps. */
+export interface StoryPlanCreateSlotOutput {
+  premise?: string;
+  steps: Array<{
+    title: string;
+    detail?: string;
+    duration?: string;
+    minutes?: number;
+  }>;
+}
+
+export interface ThreadsSlotInput {
+  threads: StoryThread[];
+  opened: string[];
+  resolved: string[];
+  dropped: string[];
+  reply: string;
+  branchLength: number;
+  maxOpen: number;
+}
+export interface ThreadsSlotThread {
+  id?: string;
+  title: string;
+  status: StoryThread['status'];
+  pinned?: boolean;
+  touched_at_msg?: number;
+  created_at?: number;
+  updated_at?: number;
+}
+export interface ThreadsSlotOutput {
+  threads: ThreadsSlotThread[];
+}
+
+export interface PresenceSlotInput {
+  roster: Array<{ id: string; name: string; active: boolean; source: 'card' | 'chat' }>;
+  recentText: string;
+}
+export interface PresenceSlotOutput {
+  changes: Array<{ id: string; active: boolean }>;
+}
+
+export interface DiscoverySlotInput {
+  reply: string;
+  context?: string;
+  knownNames: string[];
+  knownPlaces: string[];
+  personaName: string;
+  candidates: string[];
+  speakers: string[];
+}
+export interface DiscoverySlotOutput {
+  npcs: Array<{ name: string; desc?: string; visual?: string }>;
+  places: Array<{ name: string; desc?: string }>;
+}
+
+/** Host values needed by validators that assign ids or enforce chat state. */
+export interface SlotValidationContext {
+  now?: number;
+  makeId?: () => string;
+  startedAt?: StoryTime;
+  threads?: StoryThread[];
+  branchLength?: number;
+  maxOpen?: number;
+  reply?: string;
+  speakers?: string[];
+}
+
+/** The built-in clock decision, kept pure so the fallback can be tested. */
+export function shouldCheckStoryClock(
+  previous: StoryTime | null,
+  tagged: StoryTime | null,
+  reply: string,
+): boolean {
+  return storyTimeVerdict(previous, tagged, reply) === 'check';
+}
+
+/** The built-in plan-check decision: a tag alone is not enough. */
+export function shouldAdvancePlanStep(tagSaysDone: boolean, accept: boolean): boolean {
+  return tagSaysDone && accept;
+}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -35,6 +179,28 @@ function cleanKeywords(raw: unknown, what: string): string[] {
   return out;
 }
 
+function cleanStoryTime(raw: unknown): StoryTime | null {
+  if (raw === null) return null;
+  if (
+    !isRecord(raw) ||
+    typeof raw.month !== 'string' ||
+    typeof raw.day !== 'number' ||
+    !Number.isFinite(raw.day) ||
+    typeof raw.weekday !== 'string' ||
+    typeof raw.time !== 'string'
+  ) {
+    throw new Error('clock: time must be a StoryTime or null.');
+  }
+  const parsed = parseStoryTimeTag({
+    month: raw.month,
+    day: String(raw.day),
+    weekday: raw.weekday,
+    time: raw.time,
+  });
+  if (!parsed) throw new Error('clock: time is not a valid StoryTime.');
+  return parsed;
+}
+
 /**
  * Validate and clean one slot's raw output. Throws an Error with a short message
  * when the shape is wrong (missing fields, wrong types, non-finite numbers);
@@ -42,7 +208,11 @@ function cleanKeywords(raw: unknown, what: string): string[] {
  * empty items are dropped, counts are capped, embed scores are clamped to [0, 1].
  * A required single string that ends up empty also throws.
  */
-export function validateSlotOutput(slot: string, raw: unknown): unknown {
+export function validateSlotOutput(
+  slot: string,
+  raw: unknown,
+  context: SlotValidationContext = {},
+): unknown {
   switch (slot) {
     case 'summary': {
       if (!isRecord(raw) || typeof raw.summary !== 'string') {
@@ -142,6 +312,128 @@ export function validateSlotOutput(slot: string, raw: unknown): unknown {
       }
       return { prompt, negativePrompt, keepArtStyle: raw.keepArtStyle === true };
     }
+    case 'clock': {
+      if (!isRecord(raw) || !('time' in raw)) {
+        throw new Error('clock: expected { time: StoryTime | null }.');
+      }
+      return cleanStoryTime(raw.time);
+    }
+    case 'storyPlan.check': {
+      if (!isRecord(raw) || typeof raw.done !== 'boolean') {
+        throw new Error('storyPlan.check: expected { done: boolean }.');
+      }
+      return raw.done;
+    }
+    case 'storyPlan.create': {
+      // parsePlan is the built-in coercion: it fills durations and rejects unusable plans.
+      // The host supplies the real id/timestamp context at the call site.
+      let id = 0;
+      const makeId = context.makeId ?? (() => `slot-${++id}`);
+      return parsePlan(raw, makeId, context.now ?? 0, context.startedAt);
+    }
+    case 'threads': {
+      if (!isRecord(raw) || !Array.isArray(raw.threads)) {
+        throw new Error('threads: expected { threads: [...] }.');
+      }
+      const before = context.threads ?? [];
+      const beforeById = new Map(before.map((t) => [t.id, t]));
+      const usedIds = new Set(beforeById.keys());
+      const now = context.now ?? 0;
+      const branchLength = context.branchLength ?? 0;
+      let id = 0;
+      const makeId = context.makeId ?? (() => `thr-slot-${++id}`);
+      const newId = () => {
+        for (let attempt = 0; attempt < 100; attempt += 1) {
+          const candidate = makeId();
+          if (!usedIds.has(candidate)) {
+            usedIds.add(candidate);
+            return candidate;
+          }
+        }
+        throw new Error('threads: could not allocate a unique thread id.');
+      };
+      const next: StoryThread[] = [];
+      const seen = new Set<string>();
+      for (const item of raw.threads) {
+        if (!isRecord(item) || typeof item.title !== 'string' || !item.title.trim()) {
+          throw new Error('threads: each thread needs a non-empty title.');
+        }
+        if (!['open', 'resolved', 'dropped', 'faded'].includes(String(item.status))) {
+          throw new Error('threads: invalid thread status.');
+        }
+        if (item.id !== undefined && typeof item.id !== 'string') {
+          throw new Error('threads: id must be a string when present.');
+        }
+        const requestedId = typeof item.id === 'string' && item.id.trim() ? item.id : undefined;
+        const existing = requestedId ? beforeById.get(requestedId) : undefined;
+        if (requestedId && !existing) usedIds.add(requestedId);
+        for (const key of ['touched_at_msg', 'created_at', 'updated_at'] as const) {
+          if (item[key] !== undefined && (typeof item[key] !== 'number' || !Number.isFinite(item[key] as number))) {
+            throw new Error(`threads: ${key} must be a finite number.`);
+          }
+        }
+        if (item.pinned !== undefined && typeof item.pinned !== 'boolean') {
+          throw new Error('threads: pinned must be a boolean.');
+        }
+        const baseId = existing?.id ?? requestedId ?? newId();
+        if (seen.has(baseId)) {
+          throw new Error(`threads: duplicate thread id "${baseId}".`);
+        }
+        seen.add(baseId);
+        const base: StoryThread = existing ?? {
+          id: baseId,
+          title: item.title.trim(),
+          status: item.status as StoryThread['status'],
+          touched_at_msg: branchLength,
+          created_at: now,
+          updated_at: now,
+        };
+        next.push({
+          ...base,
+          title: item.title.trim(),
+          status: item.status as StoryThread['status'],
+          pinned: item.pinned === undefined ? base.pinned : item.pinned,
+          touched_at_msg: (item.touched_at_msg as number | undefined) ?? base.touched_at_msg,
+          created_at: base.created_at,
+          updated_at: (item.updated_at as number | undefined) ?? base.updated_at,
+        });
+      }
+      let tidied = tidyThreads(next, branchLength, context.maxOpen ?? Number.POSITIVE_INFINITY, now);
+      // tidyThreads deliberately keeps pinned threads open; an addon still cannot exceed maxOpen.
+      const maxOpen = context.maxOpen ?? Number.POSITIVE_INFINITY;
+      while (tidied.filter((t) => t.status === 'open').length > maxOpen) {
+        const oldest = tidied
+          .filter((t) => t.status === 'open')
+          .sort((a, b) => a.touched_at_msg - b.touched_at_msg || a.updated_at - b.updated_at)[0];
+        if (!oldest) break;
+        tidied = tidied.map((t) =>
+          t.id === oldest.id ? { ...t, status: 'faded' as const, updated_at: now } : t,
+        );
+      }
+      return tidied;
+    }
+    case 'presence': {
+      if (!isRecord(raw) || !Array.isArray(raw.changes)) {
+        throw new Error('presence: expected { changes: [...] }.');
+      }
+      const changes: Array<{ id: string; active: boolean }> = [];
+      const seen = new Set<string>();
+      for (const item of raw.changes) {
+        if (!isRecord(item) || typeof item.id !== 'string' || !item.id || typeof item.active !== 'boolean') {
+          throw new Error('presence: each change needs a string id and boolean active.');
+        }
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        changes.push({ id: item.id, active: item.active });
+      }
+      return changes;
+    }
+    case 'discovery': {
+      if (!isRecord(raw) || !Array.isArray(raw.npcs) || !Array.isArray(raw.places)) {
+        throw new Error('discovery: expected { npcs: [...], places: [...] }.');
+      }
+      return parseScannedEntries(raw, context.reply, context.speakers ?? []);
+    }
     default:
       throw new Error(`Unknown slot "${slot}".`);
   }
@@ -225,6 +517,7 @@ export function createSlotRunner(deps: SlotRunnerDeps) {
     input: Record<string, unknown>,
     builtin: () => Promise<T>,
     adapt: (validated: unknown) => T,
+    validation: SlotValidationContext = {},
   ): Promise<SlotRunResult<T>> {
     const provider = resolveSlotProvider(slot, ctx.addons, ctx.settings, ctx.chat);
     if (!provider) {
@@ -244,7 +537,7 @@ export function createSlotRunner(deps: SlotRunnerDeps) {
     const started = now();
     try {
       const raw = await deps.callSlot(addon, slot, addonInput, SLOT_TIMEOUTS_MS[slot] ?? 30000);
-      const value = adapt(validateSlotOutput(slot, raw));
+      const value = adapt(validateSlotOutput(slot, raw, validation));
       recordPipelineRun({
         at: started,
         slot,

@@ -100,17 +100,31 @@ Answer with JSON only: {"npcs":[{"name":"Full Name","desc":"…","visual":"…"}
     ],
   });
   const parsed = parseModelJson<{ npcs?: Array<Partial<ScannedNpc>>; places?: Array<Partial<ScannedPlace>> }>(raw);
-  const text = params.reply.toLowerCase();
+  return parseScannedEntries(parsed, params.reply, speakers);
+}
+
+/**
+ * Clean a scan result with the same rules as the built-in model path. When `reply`
+ * is supplied, names must occur in it; omitted speakers are always added.
+ */
+export function parseScannedEntries(
+  parsed: unknown,
+  reply?: string,
+  speakers: string[] = [],
+): { npcs: ScannedNpc[]; places: ScannedPlace[] } {
+  const raw = parsed as { npcs?: Array<Partial<ScannedNpc>>; places?: Array<Partial<ScannedPlace>> };
+  const text = reply?.toLowerCase();
   // The name has to be in the reply: guards against invented entries.
   const inReply = (name: string) => {
+    if (text === undefined) return true;
     const words = name.toLowerCase().replace(/^(the|a|an)\s+/, '').split(/\s+/);
     return text.includes(words[0]);
   };
-  const npcs = (Array.isArray(parsed.npcs) ? parsed.npcs : [])
+  const npcs = (Array.isArray(raw?.npcs) ? raw.npcs : [])
     .filter((n) => typeof n?.name === 'string' && n.name.trim().length > 1)
     .map((n) => ({ name: String(n.name).trim(), desc: String(n.desc ?? '').trim(), visual: String(n.visual ?? '').trim() }))
     .filter((n) => inReply(n.name));
-  const places = (Array.isArray(parsed.places) ? parsed.places : [])
+  const places = (Array.isArray(raw?.places) ? raw.places : [])
     .filter((l) => typeof l?.name === 'string' && l.name.trim().length > 1)
     .map((l) => ({ name: String(l.name).trim(), desc: String(l.desc ?? '').trim() }))
     .filter((l) => inReply(l.name));

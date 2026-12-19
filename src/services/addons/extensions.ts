@@ -155,6 +155,14 @@ export const SLOT_REQUIRED_PERMISSIONS: Record<string, string[]> = {
   'memory.keywords': ['pipeline.provide', 'memory.read', 'memory.write'],
   relations: ['pipeline.provide', 'chat.read', 'memory.write'],
   'scene.prompt': ['pipeline.provide', 'chat.read'],
+  threads: ['pipeline.provide', 'chat.read', 'memory.write'],
+  'storyPlan.create': ['pipeline.provide', 'chat.read', 'memory.write'],
+  'storyPlan.check': ['pipeline.provide', 'chat.read', 'memory.write'],
+  clock: ['pipeline.provide', 'chat.read', 'memory.write'],
+  discovery: ['pipeline.provide', 'chat.read', 'memory.write'],
+  presence: ['pipeline.provide', 'chat.read', 'memory.write'],
+  'prompt.block': ['pipeline.provide', 'chat.read', 'prompt.write'],
+  'lorebook.match': ['pipeline.provide', 'chat.read', 'prompt.write'],
 };
 
 /**

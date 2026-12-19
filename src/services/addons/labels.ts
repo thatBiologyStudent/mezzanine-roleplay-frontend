@@ -38,6 +38,14 @@ export const SLOT_LABELS: Record<string, string> = {
   'memory.keywords': 'Memory keywords',
   relations: 'Relationships and progress',
   'scene.prompt': 'Scene image prompts',
+  threads: 'Story threads',
+  'storyPlan.create': 'Writing the story plan',
+  'storyPlan.check': 'Story plan progress',
+  clock: 'In-story clock',
+  discovery: 'Finding new characters and places',
+  presence: 'Who is in the scene',
+  'prompt.block': 'Prompt blocks',
+  'lorebook.match': 'Choosing lorebook entries',
 };
 
 /** Plain words for a slot; unknown slots show their raw name. */

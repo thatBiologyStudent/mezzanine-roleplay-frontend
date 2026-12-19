@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ChatSession } from '../../types';
+import type { ChatSession, StoryPlan, StoryThread, StoryTime } from '../../types';
 import type { AddonInfo, Manifest } from './types';
 import {
   createSlotRunner,
@@ -8,6 +8,8 @@ import {
   lastPipelineError,
   onPipelineLog,
   recordPipelineRun,
+  shouldAdvancePlanStep,
+  shouldCheckStoryClock,
   validateSlotOutput,
   type PipelineEntry,
   type SlotRunnerDeps,
@@ -207,6 +209,140 @@ test('validateSlotOutput: scene.prompt', () => {
   assert.throws(() => validateSlotOutput('scene.prompt', { prompt: 'p', negativePrompt: 5 }), /negativePrompt/);
 });
 
+test('validateSlotOutput: clock', () => {
+  const time: StoryTime = {
+    month: 'october',
+    day: 13,
+    weekday: 'friday',
+    time: '07:20',
+    label: 'ignored',
+  };
+  assert.deepEqual(validateSlotOutput('clock', { time }), {
+    month: 'October',
+    day: 13,
+    weekday: 'Friday',
+    time: '07:20',
+    label: 'October - Day 13 - Friday - 07:20',
+  });
+  assert.equal(validateSlotOutput('clock', { time: null }), null);
+  assert.throws(() => validateSlotOutput('clock', {}), /clock/);
+  assert.throws(() => validateSlotOutput('clock', { time: { ...time, time: '25:00' } }), /valid StoryTime/);
+  assert.throws(() => validateSlotOutput('clock', { time: { ...time, day: '13' } }), /StoryTime/);
+});
+
+test('validateSlotOutput: storyPlan.check', () => {
+  assert.equal(validateSlotOutput('storyPlan.check', { done: true }), true);
+  assert.equal(validateSlotOutput('storyPlan.check', { done: false }), false);
+  assert.throws(() => validateSlotOutput('storyPlan.check', {}), /storyPlan.check/);
+  assert.throws(() => validateSlotOutput('storyPlan.check', { done: 'yes' }), /boolean/);
+});
+
+test('validateSlotOutput: storyPlan.create uses the built-in plan parser', () => {
+  let id = 0;
+  const plan = validateSlotOutput(
+    'storyPlan.create',
+    {
+      premise: 'A new arc',
+      steps: [
+        { title: 'First', detail: 'Begin', duration: 'about an hour', minutes: 60 },
+        { title: 'Second', duration: 'about a day' },
+      ],
+    },
+    { now: 100, makeId: () => `plan-${++id}` },
+  ) as StoryPlan;
+  assert.equal(plan.created_at, 100);
+  assert.equal(plan.premise, 'A new arc');
+  assert.equal(plan.steps.length, 2);
+  assert.equal(plan.steps[0].duration_minutes, 60);
+  assert.equal(plan.steps[1].duration_minutes, 1440);
+  assert.equal(plan.steps[0].id, 'plan-1');
+  assert.equal(plan.id, 'plan-3');
+  assert.throws(
+    () => validateSlotOutput('storyPlan.create', { steps: [{ title: 'Only one' }] }),
+    /usable plan/,
+  );
+  assert.throws(() => validateSlotOutput('storyPlan.create', { steps: 'no' }), /usable plan/);
+});
+
+test('validateSlotOutput: threads keeps ids stable and enforces maxOpen', () => {
+  const old: StoryThread = {
+    id: 'thr-old',
+    title: 'Old thread',
+    status: 'open',
+    touched_at_msg: 1,
+    created_at: 5,
+    updated_at: 5,
+  };
+  const threads = validateSlotOutput(
+    'threads',
+    {
+      threads: [
+        { id: 'thr-old', title: 'Old updated', status: 'open', touched_at_msg: 2, updated_at: 20 },
+        { title: 'New thread', status: 'open' },
+      ],
+    },
+    { threads: [old], now: 10, branchLength: 3, maxOpen: 1, makeId: () => 'thr-new' },
+  ) as StoryThread[];
+  assert.equal(threads.length, 2);
+  assert.equal(threads[0].id, 'thr-old');
+  assert.equal(threads[0].created_at, 5);
+  assert.equal(threads[0].status, 'faded');
+  assert.equal(threads[1].id, 'thr-new');
+  assert.equal(threads[1].status, 'open');
+  assert.equal(threads.filter((t) => t.status === 'open').length, 1);
+  const custom = validateSlotOutput(
+    'threads',
+    { threads: [{ id: 'thr-custom', title: 'Custom', status: 'open' }] },
+    { threads: [old] },
+  ) as StoryThread[];
+  assert.equal(custom[0].id, 'thr-custom');
+  assert.throws(
+    () =>
+      validateSlotOutput('threads', {
+        threads: [
+          { id: 'thr-same', title: 'One', status: 'open' },
+          { id: 'thr-same', title: 'Two', status: 'open' },
+        ],
+      }),
+    /duplicate thread id/,
+  );
+  assert.throws(
+    () => validateSlotOutput('threads', { threads: [{ title: 'X', status: 'invalid' }] }),
+    /status/,
+  );
+  assert.throws(
+    () => validateSlotOutput('threads', { threads: [{ id: 4, title: 'X', status: 'open' }] }),
+    /id must be a string/,
+  );
+});
+
+test('validateSlotOutput: presence', () => {
+  assert.deepEqual(
+    validateSlotOutput('presence', { changes: [{ id: 'a', active: true }, { id: 'a', active: false }, { id: 'b', active: false }] }),
+    [{ id: 'a', active: true }, { id: 'b', active: false }],
+  );
+  assert.throws(() => validateSlotOutput('presence', { changes: 'x' }), /presence/);
+  assert.throws(() => validateSlotOutput('presence', { changes: [{ id: 'a', active: 'yes' }] }), /boolean/);
+});
+
+test('validateSlotOutput: discovery reuses scan cleaning', () => {
+  const found = validateSlotOutput(
+    'discovery',
+    {
+      npcs: [
+        { name: 'Lira', desc: ' A guide ', visual: ' red coat ' },
+        { name: 'Invented', desc: 'not in the reply' },
+      ],
+      places: [{ name: 'Quay', desc: ' A harbour ' }],
+    },
+    { reply: 'Lira enters the Quay.', speakers: ['Tobin'] },
+  ) as { npcs: Array<{ name: string; desc: string }>; places: Array<{ name: string }> };
+  assert.deepEqual(found.npcs.map((n) => n.name), ['Lira', 'Tobin']);
+  assert.equal(found.npcs[0].desc, 'A guide');
+  assert.deepEqual(found.places, [{ name: 'Quay', desc: 'A harbour' }]);
+  assert.throws(() => validateSlotOutput('discovery', { npcs: 'x', places: [] }), /discovery/);
+});
+
 test('validateSlotOutput: unknown slot throws', () => {
   assert.throws(() => validateSlotOutput('nope', {}), /Unknown slot/);
 });
@@ -260,14 +396,16 @@ test('pipeline log: ring buffer of 200, listeners, lastPipelineError', () => {
 function setup(overrides: Partial<SlotRunnerDeps> = {}) {
   const notifications: Array<{ type: string; title: string; description?: string }> = [];
   const calls: Array<{ addon: AddonInfo; slot: string; input: unknown; timeoutMs: number }> = [];
+  const callSlot =
+    overrides.callSlot ?? (async () => ({ summary: 'from addon' }));
   const runner = createSlotRunner({
+    ...overrides,
     callSlot: async (addon, slot, input, timeoutMs) => {
       calls.push({ addon, slot, input, timeoutMs });
-      return { summary: 'from addon' };
+      return callSlot(addon, slot, input, timeoutMs);
     },
-    notify: (t) => notifications.push(t),
-    now: () => 1000,
-    ...overrides,
+    notify: overrides.notify ?? ((t) => notifications.push(t)),
+    now: overrides.now ?? (() => 1000),
   });
   return { runner, notifications, calls };
 }
@@ -419,6 +557,117 @@ test('runSlot: a failing builtin propagates its error', async () => {
     ),
     /builtin broke/,
   );
+});
+
+test('story decisions: clock check and plan tag rules stay pure', () => {
+  const previous: StoryTime = {
+    month: 'October',
+    day: 13,
+    weekday: 'Friday',
+    time: '07:00',
+    label: 'October - Day 13 - Friday - 07:00',
+  };
+  assert.equal(shouldCheckStoryClock(previous, previous, 'They talk.'), false);
+  assert.equal(shouldCheckStoryClock(previous, null, 'They talk.'), true);
+  assert.equal(shouldAdvancePlanStep(false, true), false);
+  assert.equal(shouldAdvancePlanStep(true, false), false);
+  assert.equal(shouldAdvancePlanStep(true, true), true);
+});
+
+test('runSlot: clock uses a provider or the builtin without one', async () => {
+  const time: StoryTime = {
+    month: 'October',
+    day: 13,
+    weekday: 'Friday',
+    time: '07:20',
+    label: 'October - Day 13 - Friday - 07:20',
+  };
+  const provider = providerAddon({ manifest: manifest({ slots: ['clock'] }) });
+  const withProvider = setup({ callSlot: async () => ({ time }) });
+  const provided = await withProvider.runner.runSlot<StoryTime | null>(
+    'clock',
+    { addons: [provider], settings: {}, chat: null },
+    {},
+    async () => null,
+    (v) => v as StoryTime | null,
+  );
+  assert.equal(provided.value?.time, '07:20');
+  assert.equal(provided.by?.id, provider.id);
+  assert.equal(withProvider.calls[0].timeoutMs, 30000);
+
+  const withoutProvider = setup();
+  const builtin = await withoutProvider.runner.runSlot<StoryTime | null>(
+    'clock',
+    { addons: [], settings: {}, chat: null },
+    {},
+    async () => time,
+    (v) => v as StoryTime | null,
+  );
+  assert.equal(builtin.value, time);
+  assert.equal(builtin.by, null);
+  assert.equal(withoutProvider.calls.length, 0);
+});
+
+test('runSlot: storyPlan.check uses a provider or the builtin and rejects bad output', async () => {
+  const provider = providerAddon({ manifest: manifest({ slots: ['storyPlan.check'] }) });
+  const withProvider = setup({ callSlot: async () => ({ done: true }) });
+  const provided = await withProvider.runner.runSlot<boolean>(
+    'storyPlan.check',
+    { addons: [provider], settings: {}, chat: null },
+    {},
+    async () => false,
+    (v) => v as boolean,
+  );
+  assert.equal(provided.value, true);
+  assert.equal(provided.by?.id, provider.id);
+  assert.equal(withProvider.calls[0].timeoutMs, 30000);
+
+  const withoutProvider = setup();
+  const builtin = await withoutProvider.runner.runSlot<boolean>(
+    'storyPlan.check',
+    { addons: [], settings: {}, chat: null },
+    {},
+    async () => false,
+    (v) => v as boolean,
+  );
+  assert.equal(builtin.value, false);
+  assert.equal(builtin.by, null);
+
+  const invalid = setup({ callSlot: async () => ({ done: 'yes' }) });
+  const fallback = await invalid.runner.runSlot<boolean>(
+    'storyPlan.check',
+    { addons: [provider], settings: {}, chat: null },
+    {},
+    async () => false,
+    (v) => v as boolean,
+  );
+  assert.equal(fallback.value, false);
+  assert.equal(fallback.by, null);
+  assert.match(fallback.fallbackReason ?? '', /boolean/);
+});
+
+test('runSlot: invalid phase-2 outputs fall back for every wired story slot', async () => {
+  const cases: Array<{ slot: string; raw: unknown }> = [
+    { slot: 'clock', raw: {} },
+    { slot: 'storyPlan.check', raw: { done: 'yes' } },
+    { slot: 'storyPlan.create', raw: { steps: [] } },
+    { slot: 'threads', raw: { threads: 'no' } },
+    { slot: 'presence', raw: { changes: 'no' } },
+    { slot: 'discovery', raw: { npcs: 'no', places: [] } },
+  ];
+  for (const c of cases) {
+    const provider = providerAddon({ manifest: manifest({ slots: [c.slot] }) });
+    const { runner } = setup({ callSlot: async () => c.raw });
+    const result = await runner.runSlot<string>(
+      c.slot,
+      { addons: [provider], settings: {}, chat: null },
+      {},
+      async () => 'builtin',
+      (v) => v as string,
+    );
+    assert.equal(result.value, 'builtin', c.slot);
+    assert.equal(result.by, null, c.slot);
+  }
 });
 
 test('runSlot: log entries are recorded and lastPipelineError follows them', async () => {

@@ -25,7 +25,7 @@ pub const KNOWN_PERMISSIONS: [&str; 10] = [
 
 /// Slots a background addon can provide (API v2). Each needs `pipeline.provide`
 /// plus the permissions from [`slot_permissions`].
-pub const KNOWN_SLOTS: [&str; 7] = [
+pub const KNOWN_SLOTS: [&str; 15] = [
     "summary",
     "memory.extract",
     "memory.recall",
@@ -33,6 +33,14 @@ pub const KNOWN_SLOTS: [&str; 7] = [
     "memory.keywords",
     "relations",
     "scene.prompt",
+    "threads",
+    "storyPlan.create",
+    "storyPlan.check",
+    "clock",
+    "discovery",
+    "presence",
+    "prompt.block",
+    "lorebook.match",
 ];
 
 /// Events a background addon can subscribe to (API v2).
@@ -55,6 +63,10 @@ pub fn slot_permissions(slot: &str) -> &'static [&'static str] {
         "memory.keywords" => &["memory.read", "memory.write"],
         "relations" => &["chat.read", "memory.write"],
         "scene.prompt" => &["chat.read"],
+        "threads" | "storyPlan.create" | "storyPlan.check" | "clock" | "discovery" | "presence" => {
+            &["chat.read", "memory.write"]
+        }
+        "prompt.block" | "lorebook.match" => &["chat.read", "prompt.write"],
         _ => &[],
     }
 }
@@ -876,6 +888,43 @@ mod tests {
         assert!(
             expect_err(&m, "0.3.2")
                 .contains("The slot \"summary\" needs the permission \"memory.write\".")
+        );
+    }
+
+    #[test]
+    fn phase_two_slots_validate_their_permissions() {
+        let mut m = extension();
+        m.slots = vec![
+            "threads".to_string(),
+            "storyPlan.create".to_string(),
+            "storyPlan.check".to_string(),
+            "clock".to_string(),
+            "discovery".to_string(),
+            "presence".to_string(),
+            "prompt.block".to_string(),
+            "lorebook.match".to_string(),
+        ];
+        m.permissions = vec![
+            "chat.read".to_string(),
+            "memory.read".to_string(),
+            "memory.write".to_string(),
+            "pipeline.provide".to_string(),
+            "prompt.write".to_string(),
+        ];
+        assert!(m.validate("0.3.2").is_ok());
+
+        m.permissions.retain(|p| p != "memory.write");
+        assert!(
+            expect_err(&m, "0.3.2")
+                .contains("The slot \"threads\" needs the permission \"memory.write\".")
+        );
+
+        let mut prompt = extension();
+        prompt.slots = vec!["prompt.block".to_string()];
+        prompt.permissions.retain(|p| p != "prompt.write");
+        assert!(
+            expect_err(&prompt, "0.3.2")
+                .contains("The slot \"prompt.block\" needs the permission \"prompt.write\".")
         );
     }
 
