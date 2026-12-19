@@ -79,6 +79,7 @@ Left alone, models wander or rush. Give the story a plan, a clock and a pace, an
 
 ### Addons
 - **Apps inside Mezzanine** that use your connections: install from the built-in Discover list, a GitHub link (updates itself) or a `.mzaddon` file. Each addon runs sandboxed and asks before it can read or change your cards, chats or AI.
+- **Extensions** change how your chats run: an extension can take over or add to summaries, memories, story tracking, the prompt, replies, scene pictures, the story clock, AI Assist and chat import. Switch each one on or off per chat; if one fails, Mezzanine runs its own step instead.
 - **[Alembic](https://github.com/thatBiologyStudent/alembic-generative-studio)**: an image studio with an assistant. Design a character's portrait, or all NPC portraits and location backdrops of a world.
 - **[Dramatis](https://github.com/thatBiologyStudent/dramatis-webapp)**: build character and world cards step by step.
 - **Build your own** with the [addon template](https://github.com/thatBiologyStudent/mezzanine-addon-template) and the [addon docs](docs/addons/README.md), then [apply for verification](https://discord.gg/xmERHKqrb5) in **#addon-verification** on our Discord to get listed in Discover.
