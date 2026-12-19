@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BridgeError, createBridge, MAX_PARAMS_BYTES, MAX_PARAMS_BYTES_LARGE, type BridgeOpts, type HandlerContext } from './bridge';
+import { KNOWN_SLOTS } from './slots';
 
 type Listener = (event: { data: unknown; source: unknown }) => unknown;
 
@@ -63,6 +64,7 @@ test('hello gets a welcome with the granted permissions', async () => {
   assert.equal(welcome.apiVersion, 3);
   assert.equal(welcome.addonId, 'dev.test.addon');
   assert.deepEqual(welcome.permissions, ['cards.read']);
+  assert.deepEqual(welcome.slots, [...KNOWN_SLOTS]);
   assert.deepEqual(welcome.network, ['api.example.com']);
   assert.deepEqual(welcome.context, { action: 'edit', cardId: 'c1' });
   assert.deepEqual(welcome.theme, { mode: 'dark', tokens: {} });

@@ -31,6 +31,8 @@ export interface WelcomeMessage {
   apiVersion: 3;
   addonId: string;
   permissions: string[];
+  /** Pipeline slot names known by this host. */
+  slots: string[];
   /** The sites the user granted (checked by net.fetch). Additive in API v1. */
   network: string[];
   context: unknown;

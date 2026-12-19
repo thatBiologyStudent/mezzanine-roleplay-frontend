@@ -493,6 +493,10 @@ unregister function. Every slot input also carries `chatId` (null when no chat
 is open) and `settings` (your declared settings: defaults plus the stored
 values, with per-chat overrides for chat-scoped ones).
 
+`mz.slots.available()` returns a copy of the slot names this host knows.
+`mz.slots.available(slot)` returns whether it knows that slot. Hosts that do not
+send a slot list return `[]` or `false`; names from newer hosts are preserved.
+
 ```ts
 const off = mz.slots.handle('summary', (input) => {
   // input: { chatId, settings, previousSummary, recentTranscript, maxWords, messageCount }

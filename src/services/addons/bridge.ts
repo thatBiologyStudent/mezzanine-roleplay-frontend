@@ -11,6 +11,7 @@ import {
   type ErrorCode,
   type HostToAddonMessage,
 } from './protocol';
+import { KNOWN_SLOTS } from './slots';
 
 /** Params over this many bytes (JSON length estimate) are refused. */
 export const MAX_PARAMS_BYTES = 10 * 1024 * 1024;
@@ -160,6 +161,7 @@ export function createBridge(opts: BridgeOpts): Bridge {
         apiVersion: 3,
         addonId: opts.addon.id,
         permissions: opts.addon.permissions,
+        slots: [...KNOWN_SLOTS],
         network: opts.addon.network,
         context: opts.context ?? null,
         theme,
