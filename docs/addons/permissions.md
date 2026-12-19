@@ -5,8 +5,9 @@ consent panel at install time. Version 1 is all-or-nothing: the user accepts
 all of them or installs nothing. Every API call is checked against the granted
 list — a call whose permission was not granted fails with `permission_denied`.
 
-These are all the permissions the API knows (versions 1 and 2 — v2 added no
-new permission names). Anything else in the manifest is rejected at install.
+These are all the permissions the API knows (versions 1–3 — v3 added
+`memory.read`, `memory.write`, `pipeline.provide` and `prompt.write` for
+background extensions). Anything else in the manifest is rejected at install.
 
 | Permission | What the user sees on the consent panel | What it allows |
 |---|---|---|
@@ -15,10 +16,15 @@ new permission names). Anything else in the manifest is rejected at install.
 | `cards.read` | "Read your character and world cards" | `cards.list`, `cards.get` — read card summaries and full card objects (V3) with portraits. No chats, memories or persona progress. API v2 adds `cards.images`: a world card's portrait plus its NPC and location entries with their images. Entries discovered in the card's chats (`source: 'chat'`) are included only when the addon also holds `chat.read`; without it they are omitted silently. |
 | `cards.write` | "Create and change cards" | `cards.save`, `cards.setPortrait` — create cards and update existing ones. The app shows an undo toast after each change. API v2 adds `cards.setImage`: set a card portrait, an NPC portrait or a location backdrop, on the card or — when `chatId` is passed, which also requires `chat.read` — on one of its chats. |
 | `personas.read` | "Read your personas" | `personas.list` — names and descriptions of the user's personas. |
-| `chat.read` | "Read the chat you have open" | `chat.current` — the currently open chat: card, and the last 200 messages. Also gates the chat-discovered entries in `cards.images` (API v2) and chat targets (`chatId`) in `cards.setImage` (API v2). |
+| `chat.read` | "Read the chat you have open" | `chat.current` — the currently open chat: card, and the last 200 messages. API v3 adds `chat.get`: any chat's branch by id. Also gates the chat-discovered entries in `cards.images` (API v2), chat targets (`chatId`) in `cards.setImage` (API v2), every pipeline event, and the `summary`, `memory.extract`, `relations` and `scene.prompt` slots. |
+| `memory.read` | "Read what the AI remembers" (memories, summary, story notes, relationships) | `memory.list` and `chat.state` (API v3). Also needed for the `memory.recall` and `memory.embed` slots and the `summary.updated` / `memories.changed` events. |
+| `memory.write` | "Change what the AI remembers" | `memory.add`, `memory.update`, `memory.remove` and `chat.setState` (API v3). Also needed for the `summary`, `memory.extract`, `memory.keywords` and `relations` slots. |
+| `pipeline.provide` | "Take over parts of how your chats run" | Required for every slot a background extension declares in `slots`. When the extension is on, Mezzanine calls your handler instead of its built-in step (with a fallback per call). |
+| `prompt.write` | "Change what is sent to the AI" | Reserved for extensions that rewrite prompts. No current API method or slot requires it — the `scene.prompt` slot needs `chat.read` instead. |
 
 Always allowed (no permission needed): `storage.get/set/remove/keys`,
-`blobs.put/get/remove/list/usage` (API v2), `ui.toast`, `ui.theme`,
+`blobs.put/get/remove/list/usage` (API v2), `settings.get` (API v3),
+`ui.toast`, `ui.theme`,
 `ui.setTitle`, `files.open`, `files.save`, `context.get`, `addon.done`,
 `net.fetch` (the site check below applies), `call.cancel`.
 

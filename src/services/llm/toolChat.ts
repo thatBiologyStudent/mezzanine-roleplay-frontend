@@ -484,7 +484,7 @@ function findConnectionByBase(settings: AppSettings, baseUrl: string, apiKey: st
  */
 export function resolveTextTarget(
   settings: AppSettings,
-  opts: { connectionId?: string; model?: string; task?: 'creation' | 'utility' }
+  opts: { connectionId?: string; model?: string; task?: 'creation' | 'utility' | 'scene_prompt' }
 ): { connection: TextConnection; model: string } {
   const modelOpt = opts.model?.trim() ?? '';
   if (opts.connectionId) {

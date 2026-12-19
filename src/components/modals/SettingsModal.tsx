@@ -20,6 +20,7 @@ import {
 import { db, DEFAULT_SETTINGS, ensureDatabaseSeeded, normalizeSettings } from '../../db';
 import { isTauriRuntime } from '../../services/platform/http';
 import { exportFullBackup, importFullBackup } from '../../services/backup';
+import { mergeSaveSettings } from '../../services/saveSettings';
 import { resetSyncCursors } from '../../services/sync/state';
 import { fetchAvailableModels } from '../../services/llm/client';
 import {
@@ -40,6 +41,7 @@ import type {
 import { FileDropTarget, isJsonFile } from '../ui/FileDropTarget';
 import { useToast } from '../ui/ToastProvider';
 import { AdvancedPromptPanel } from './AdvancedPromptPanel';
+import type { SlotOwnerInfo } from '../addons/HandledBy';
 import { ImageProfileEditor } from './ImageProfileEditor';
 import { ImageConnectionsPanel } from './ImageConnectionsPanel';
 import { ArtStylesPanel } from './ArtStylesPanel';
@@ -71,6 +73,8 @@ interface SettingsModalProps {
   initialTab?: SettingsTab;
   /** Opens an addon's page view (used by the Addons panel's Open button). */
   onOpenAddon?: (id: string) => void;
+  /** Global pipeline-slot owners (Settings has no active chat): pills on addon-run jobs. */
+  slotOwners?: Partial<Record<string, SlotOwnerInfo>>;
 }
 
 export function SettingsModal({
@@ -80,6 +84,7 @@ export function SettingsModal({
   onDatabaseRestored,
   initialTab,
   onOpenAddon,
+  slotOwners,
 }: SettingsModalProps) {
   const { notify, confirm } = useToast();
   const hasAddons = isTauriRuntime();
@@ -263,15 +268,21 @@ export function SettingsModal({
     }));
   };
 
+  /** Save the draft, keeping addon_extensions from the stored record (AddonsPanel writes it directly while this dialog is open). */
+  const saveDraft = async () => {
+    const stored = await db.settings.get('app_settings');
+    await onSaveSettings(normalizeSettings(mergeSaveSettings(draft, stored)));
+  };
+
   const handleSaveAndClose = async () => {
-    await onSaveSettings(normalizeSettings(draft));
+    await saveDraft();
     notify({ type: 'success', title: 'Settings saved locally' });
     onClose();
   };
 
   const handleExportBackup = async () => {
     try {
-      await onSaveSettings(normalizeSettings(draft));
+      await saveDraft();
       await exportFullBackup();
       notify({
         type: 'success',
@@ -852,11 +863,11 @@ export function SettingsModal({
           {tab === 'models' && <ModelLibraryPanel draft={draft} setDraft={setDraft} />}
 
           {tab === 'defaults' && (
-            <DefaultModelsPanel draft={draft} setDraft={setDraft} onOpenModels={() => setTab('models')} />
+            <DefaultModelsPanel draft={draft} setDraft={setDraft} onOpenModels={() => setTab('models')} slotOwners={slotOwners} />
           )}
 
           {tab === 'advanced' && (
-            <AdvancedPromptPanel draft={draft} setDraft={setDraft} />
+            <AdvancedPromptPanel draft={draft} setDraft={setDraft} slotOwners={slotOwners} />
           )}
 
           {tab === 'image' && (

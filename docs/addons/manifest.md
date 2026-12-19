@@ -40,7 +40,7 @@ pointing at a JSON Schema for editor completion — the app ignores it.
 | `id` | string | yes | Lowercase reverse-domain: `^[a-z0-9]+(\.[a-z0-9-]+)+$`, max 100 characters. The first segment is lowercase letters and digits only; later segments may also contain `-`. Example: `com.example.namegen`. |
 | `name` | string | yes | Shown to the user everywhere. |
 | `version` | string | yes | Semver `x.y.z` (numeric parts), with an optional `-pre` suffix made of letters, digits, `.` and `-`. Examples: `1.2.3`, `0.0.1`, `1.2.3-beta.1`. |
-| `apiVersion` | number | yes | Must be `1`. Anything else means the addon needs a newer Mezzanine. |
+| `apiVersion` | number | yes | Must be `1` or `2`. `2` is needed for `background`, `slots`, `events` or `settings`. Anything else means the addon needs a newer Mezzanine. |
 | `minMezzanine` | string | no | Oldest app version that can run this addon, same format as `version`. The app refuses the install if it is older. |
 | `author` | string | yes | Shown in the consent panel. |
 | `description` | string | no | Shown in the consent panel and the addon list. Defaults to empty. |
@@ -48,6 +48,10 @@ pointing at a JSON Schema for editor completion — the app ignores it.
 | `entry` | string | no | Relative path to the HTML page, default `"index.html"`. |
 | `permissions` | string[] | no | The permissions the addon needs. See [Permissions](permissions.md). Unknown names are rejected. |
 | `network` | string[] | no | The sites the addon may talk to. See the rules below. |
+| `background` | boolean | no | `true` runs the addon as a background **extension** (API v2): Mezzanine keeps its frame alive to answer slot calls and events. Slots and events also require it. |
+| `slots` | string[] | no | Pipeline slots the addon takes over: `summary`, `memory.extract`, `memory.recall`, `memory.embed`, `memory.keywords`, `relations`, `scene.prompt`. Each needs `pipeline.provide` plus the slot's own permissions (see [Extensions](api.md#extensions-api-v3)). Needs apiVersion 2 and `background: true`. |
+| `events` | string[] | no | Pipeline events the addon listens to: `chat.opened`, `message.added`, `reply.finished`, `message.edited`, `message.deleted`, `chat.rewound`, `summary.updated`, `memories.changed`. Every event needs `chat.read`; `summary.updated` and `memories.changed` also need `memory.read`. Needs apiVersion 2 and `background: true`. |
+| `settings` | object[] | no | Settings Mezzanine renders itself (at most 50). See below. Needs apiVersion 2. |
 | `contributes` | object | no | Where the addon appears in the app's own UI. See below. |
 | `repository` | string | no | Link to the source, e.g. a GitHub URL. |
 
@@ -107,6 +111,70 @@ the user opens it from Settings → Addons.
 Only enabled addons contribute, and only addons whose manifest could be read.
 Note: `kinds` is not validated by the app — list the types explicitly, because
 an action with an empty `kinds` list never matches any card.
+
+## Extensions and settings
+
+An extension manifest sets `"background": true` (with `apiVersion: 2`) and
+lists `slots` and/or `events` — see [the API doc](api.md#extensions-api-v3)
+for what each slot receives and returns, and the events' payloads.
+
+`settings` declares the controls Mezzanine renders for the addon, in Settings
+→ Addons and (for chat-scoped settings) in the chat's Addons tab. Each entry:
+
+- `id` — 1–64 characters of letters, digits, `.`, `_` and `-`; unique in the
+  manifest;
+- `label` — shown on the field, at most 80 characters; `help?` — muted text
+  under it;
+- `type` — `boolean`, `number`, `select`, `text`, `textarea` or `connection`;
+- `default?` — must have the JSON type matching the type (boolean, number or
+  string);
+- `number` only: `min?` / `max?` (min must not exceed max, and a numeric
+  default must lie inside them) and `step?` (values are rounded to step
+  multiples from min, or 0);
+- `select` only: `options` — at least one `{ value, label }`; a default must
+  equal one option value;
+- `text` / `textarea` only: `maxLength?` — 1–10000 (default 10000);
+- `connection` only: `connection` — `"text"` or `"image"`; Mezzanine offers the
+  user's connections of that kind and stores the connection id;
+- `scope?` — `"global"` (default) or `"chat"` (overridable per chat);
+- `section?` — groups fields under a heading; `slot?` — must be one of this
+  manifest's own slots.
+
+```json
+"settings": [
+  {
+    "id": "detail",
+    "label": "Detail level",
+    "type": "number",
+    "min": 1,
+    "max": 5,
+    "step": 1,
+    "default": 3,
+    "section": "Summary"
+  },
+  {
+    "id": "style",
+    "label": "Prompt style",
+    "type": "select",
+    "options": [
+      { "value": "natural", "label": "Natural language" },
+      { "value": "tags", "label": "Tags" }
+    ],
+    "default": "natural",
+    "scope": "chat"
+  },
+  {
+    "id": "model",
+    "label": "Prompt model",
+    "type": "connection",
+    "connection": "text",
+    "help": "Leave unset to use my default model."
+  }
+]
+```
+
+The values reach you as `settings` in every slot input and through
+`mz.settings.get()`; changes arrive as `settings.changed` events.
 
 ## Package limits
 

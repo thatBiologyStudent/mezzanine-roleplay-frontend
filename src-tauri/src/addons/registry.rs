@@ -40,6 +40,8 @@ pub struct PendingUpdate {
     pub new_permissions: Vec<String>,
     #[serde(default)]
     pub new_network: Vec<String>,
+    #[serde(default)]
+    pub new_slots: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -407,6 +409,7 @@ mod tests {
                 version: "2.0.0".to_string(),
                 new_permissions: vec!["llm.chat".to_string()],
                 new_network: vec![],
+                new_slots: vec![],
             })
         };
         // Committing an older version keeps the pending update.
@@ -422,6 +425,20 @@ mod tests {
         records[0].pending_update = pending();
         upsert(&mut records, record("com.example.a", "2.1.0", None));
         assert!(records[0].pending_update.is_none());
+    }
+
+    #[test]
+    fn pending_update_without_new_slots_still_loads() {
+        // Registries written before new_slots existed keep loading (default empty).
+        let json = r#"{
+            "version": "2.0.0",
+            "newPermissions": ["llm.chat"],
+            "newNetwork": []
+        }"#;
+        let pending: PendingUpdate = serde_json::from_str(json).unwrap();
+        assert!(pending.new_slots.is_empty());
+        let value = serde_json::to_value(&pending).unwrap();
+        assert_eq!(value["newSlots"], serde_json::json!([]));
     }
 
 }

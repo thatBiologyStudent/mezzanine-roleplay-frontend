@@ -414,3 +414,29 @@ test('cardImages: card entries always, chat entries only when includeChat, bad i
 
   assert.equal(await deps.cardImages!({ id: 'missing-card', includeChat: true }), null);
 });
+
+test('setChatSummary writes the summary, a state snapshot and last_summary_msg_count', async () => {
+  const toasts: Omit<ToastItem, 'id'>[] = [];
+  const deps = hostDepsWith(toasts);
+  const chat = chatSession({ rolling_summary: 'old summary', last_summary_msg_count: 0, updated_at: 1 });
+  await db.chats.put(chat);
+  await db.messages.put(msg({ id: 'm1', chat_id: chat.id, role: 'user', content: 'hi', parent_id: null, created_at: 1 }));
+  await db.messages.put(msg({ id: 'm2', chat_id: chat.id, role: 'assistant', content: 'hello', parent_id: 'm1', created_at: 2 }));
+
+  const before = Date.now();
+  const result = await deps.setChatSummary!({ chatId: chat.id, summary: 'A fresh summary' });
+  assert.equal(result, true);
+
+  const after = await db.chats.get(chat.id);
+  assert.equal(after!.rolling_summary, 'A fresh summary');
+  assert.equal(after!.last_summary_msg_count, 2, 'the addon covered both active-branch messages');
+  assert.ok(after!.updated_at >= before, 'updated_at bumped');
+  const history = after!.state_history ?? [];
+  assert.equal(history.length, 1, 'one snapshot appended');
+  assert.equal(history[0].msg_count, 2);
+  assert.equal(history[0].summary, 'A fresh summary');
+  assert.ok(history[0].at >= before);
+  assert.equal(toasts.length, 0);
+
+  assert.equal(await deps.setChatSummary!({ chatId: 'missing-chat', summary: 'x' }), null, 'unknown chat');
+});

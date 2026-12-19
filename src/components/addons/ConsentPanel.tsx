@@ -10,7 +10,7 @@
  */
 import { Loader2, Puzzle } from 'lucide-react';
 import type { AddonInfo, InspectResult, Manifest } from '../../services/addons/types';
-import { permissionLabel, sourceLabel } from '../../services/addons/labels';
+import { eventLabel, permissionLabel, slotLabel, sourceLabel } from '../../services/addons/labels';
 
 export interface ConsentView {
   name: string;
@@ -26,6 +26,13 @@ export interface ConsentView {
   network: string[];
   newPermissions: string[];
   newNetwork: string[];
+  /** Pipeline slots this extension takes over (API v2/v3 extension fields). */
+  slots: string[];
+  newSlots: string[];
+  /** Pipeline events this extension listens to. */
+  events: string[];
+  /** The manifest runs as a background addon. */
+  background: boolean;
 }
 
 /** The consent view for a staged package (file or GitHub install/update). */
@@ -46,6 +53,10 @@ export function consentViewFromInspect(result: InspectResult): ConsentView {
     network: result.manifest.network,
     newPermissions: result.newPermissions,
     newNetwork: result.newNetwork,
+    slots: result.manifest.slots ?? [],
+    newSlots: result.newSlots,
+    events: result.manifest.events ?? [],
+    background: result.manifest.background === true,
   };
 }
 
@@ -76,6 +87,12 @@ export function consentViewFromDev(
     newNetwork: reloading
       ? manifest.network.filter((h) => !existing.grantedNetwork.includes(h))
       : [],
+    slots: manifest.slots ?? [],
+    newSlots: reloading
+      ? (manifest.slots ?? []).filter((s) => !(existing.manifest?.slots ?? []).includes(s))
+      : [],
+    events: manifest.events ?? [],
+    background: manifest.background === true,
   };
 }
 
@@ -151,6 +168,27 @@ export function ConsentPanel({
           </li>
         ))}
       </ul>
+
+      {view.slots.length > 0 && (
+        <>
+          <div className="mt-3 text-[11px] font-medium text-[#9C988D]">Takes over</div>
+          <ul className="mt-1 space-y-0.5 text-xs text-[#CFCBC0]">
+            {view.slots.map((s) => (
+              <li key={s}>
+                {slotLabel(s)}
+                <span className="ml-1.5 font-mono text-[10px] text-[#706D64]">{s}</span>
+                {showNew && view.newSlots.includes(s) && <NewTag />}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {view.events.length > 0 && (
+        <p className="mt-2 text-xs text-[#CFCBC0]">Notified when: {view.events.map(eventLabel).join(', ')}</p>
+      )}
+      {view.background && (
+        <p className="mt-1 text-xs text-[#CFCBC0]">Runs in the background while Mezzanine is open.</p>
+      )}
 
       <p className="mt-3 text-[11px] leading-relaxed text-[#706D64]">
         All or nothing: v1 addons can&apos;t be installed with only some permissions.

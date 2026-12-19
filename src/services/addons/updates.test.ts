@@ -25,6 +25,7 @@ test('outcomeToast: needsConsent asks for OK', () => {
     version: '2.0.0',
     newPermissions: ['llm.chat'],
     newNetwork: [],
+    newSlots: [],
     token: 't',
   };
   assert.deepEqual(outcomeToast(outcome), {
@@ -76,6 +77,7 @@ function inspect(overrides: Partial<InspectResult> = {}): InspectResult {
     installed: null,
     newPermissions: ['llm.chat'],
     newNetwork: [],
+    newSlots: [],
     ...overrides,
   };
 }

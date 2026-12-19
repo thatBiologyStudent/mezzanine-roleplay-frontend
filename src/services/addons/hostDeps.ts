@@ -30,7 +30,7 @@ import {
 import { generateImageWithProfile } from '../image';
 import { defaultImageConnection, getImageEngineForConnection, listImageConnectionsForEngine } from '../image/engine';
 import { completeTextWithReason, streamChatCompletion } from '../llm/client';
-import { getActiveBranchMessages, type OpenAIMessage } from '../llm/logic';
+import { getActiveBranchMessages, withStateSnapshot, type OpenAIMessage } from '../llm/logic';
 import {
   chatWithTools,
   fetchConnectionModels,
@@ -63,7 +63,9 @@ import {
   addonStorageKeys,
   addonStorageRemove,
   addonStorageSet,
+  listAddons,
 } from './api';
+import { effectiveSettings } from './extensions';
 import type { AddonHostDeps, CardImageEntry, CardSummary, ConnectionModelRef, CurrentChatMessage } from './handlers/deps';
 import { bytesToBase64, MAX_FILE_BYTES } from './handlers/dataUrl';
 
@@ -200,7 +202,7 @@ export function imageConnectionModels(settings: AppSettings): Record<string, Con
  */
 function omitSamplingForTask(
   settings: AppSettings,
-  task: 'creation' | 'utility',
+  task: 'creation' | 'utility' | 'scene_prompt',
   spicy: boolean,
   chat: ChatSession | null
 ): boolean {
@@ -263,12 +265,30 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
   const personaNameFor = (personas: UserPersona[]) => (chat: ChatSession) =>
     personas.find((p) => p.id === chat.persona_id)?.name || 'Traveler';
 
+  /** Any chat's visible branch in the addon shape (shared by currentChat and chat.get). */
+  const loadChatForAddon = async (chat: ChatSession, limit: number) => {
+    const card = await db.cards.get(chat.card_id);
+    const all = await db.messages.where('chat_id').equals(chat.id).toArray();
+    // The visible branch, like the chat view picks it (active swipe per parent).
+    const branch = getActiveBranchMessages(all, chat.active_children);
+    const personas = await loadPersonas();
+    return {
+      chatId: chat.id,
+      cardId: chat.card_id,
+      cardName: card?.name ?? '',
+      messages: mapChatMessagesForAddon(branch.slice(-limit), {
+        personaName: personas.find((p) => p.id === chat.persona_id)?.name,
+        cardName: card?.name,
+      }),
+    };
+  };
+
   return {
     chat: async ({ messages, maxTokens, temperature, task, signal, onDelta }) => {
       const settings = await loadSettings();
       const chat = await loadOpenChat();
       const spicy = isEffectiveSpicyMode(settings, chat);
-      const taskKind = task === 'creation' ? 'creation' : 'utility';
+      const taskKind = task ?? 'utility';
       const model = resolveTaskTextModel(settings, taskKind, spicy, chat);
       if (!model.baseUrl.trim() || !model.model.trim()) {
         throw new Error('No text model is set up in Mezzanine yet. Connect a provider in Settings → Providers.');
@@ -622,20 +642,124 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
     currentChat: async () => {
       const chat = await loadOpenChat();
       if (!chat) return null;
-      const card = await db.cards.get(chat.card_id);
-      const all = await db.messages.where('chat_id').equals(chat.id).toArray();
-      // The visible branch, like the chat view picks it (active swipe per parent).
+      return loadChatForAddon(chat, 200);
+    },
+
+    // --- API v3: memory, chat state and extension settings ---
+
+    listMemories: async (chatId) => {
+      const chat = await db.chats.get(chatId);
+      if (!chat) return null;
+      const memories = await db.memories.where('chat_id').equals(chatId).toArray();
+      return memories.map((m) => ({
+        id: m.id,
+        content: m.content,
+        keywords: m.keywords,
+        pinned: m.pinned,
+        source: m.source,
+        ...(m.addon_id ? { addonId: m.addon_id } : {}),
+        createdAt: m.created_at,
+        updatedAt: m.updated_at,
+      }));
+    },
+
+    addMemory: async ({ chatId, content, keywords, pinned, addonId }) => {
+      const chat = await db.chats.get(chatId);
+      if (!chat) return null;
+      const now = Date.now();
+      const id = `mem-${crypto.randomUUID().slice(0, 10)}`;
+      await db.memories.put({
+        id,
+        chat_id: chatId,
+        content,
+        keywords,
+        pinned,
+        source: 'auto',
+        addon_id: addonId,
+        created_at: now,
+        updated_at: now,
+      });
+      return { id };
+    },
+
+    updateMemory: async ({ chatId, id, content, keywords, pinned }) => {
+      const chat = await db.chats.get(chatId);
+      if (!chat) return null;
+      const memory = await db.memories.get(id);
+      if (!memory || memory.chat_id !== chatId) return false;
+      await db.memories.put({
+        ...memory,
+        ...(content !== undefined ? { content } : {}),
+        ...(keywords !== undefined ? { keywords } : {}),
+        ...(pinned !== undefined ? { pinned } : {}),
+        updated_at: Date.now(),
+      });
+      return true;
+    },
+
+    removeMemory: async ({ chatId, id }) => {
+      const chat = await db.chats.get(chatId);
+      if (!chat) return null;
+      const memory = await db.memories.get(id);
+      if (!memory || memory.chat_id !== chatId) return false;
+      await db.memories.delete(id);
+      await db.memoryVectors.delete(id);
+      return true;
+    },
+
+    getChat: async ({ chatId, limit }) => {
+      const chat = await db.chats.get(chatId);
+      if (!chat) return null;
+      return loadChatForAddon(chat, limit);
+    },
+
+    getChatState: async (chatId) => {
+      const chat = await db.chats.get(chatId);
+      if (!chat) return null;
+      const all = await db.messages.where('chat_id').equals(chatId).toArray();
       const branch = getActiveBranchMessages(all, chat.active_children);
-      const personas = await loadPersonas();
       return {
-        chatId: chat.id,
-        cardId: chat.card_id,
-        cardName: card?.name ?? '',
-        messages: mapChatMessagesForAddon(branch.slice(-200), {
-          personaName: personas.find((p) => p.id === chat.persona_id)?.name,
-          cardName: card?.name,
-        }),
+        summary: chat.rolling_summary,
+        summaryMaxWords: chat.summary_max_words ?? 800,
+        messageCount: branch.length,
+        relations: Object.entries(chat.npc_relations ?? {}).map(([key, relation]) => ({
+          key,
+          note: relation.note,
+          updatedAt: relation.updated_at,
+        })),
       };
+    },
+
+    setChatSummary: async ({ chatId, summary }) => {
+      const chat = await db.chats.get(chatId);
+      if (!chat) return null;
+      const all = await db.messages.where('chat_id').equals(chatId).toArray();
+      const branch = getActiveBranchMessages(all, chat.active_children);
+      // The same write runRollingSummaryForChat makes in App.tsx: the summary plus
+      // a state snapshot so a rewind can restore the story as of this point. The
+      // addon covered these messages, so the next auto summary starts after them.
+      await db.chats.update(chatId, {
+        rolling_summary: summary,
+        last_summary_msg_count: branch.length,
+        state_history: withStateSnapshot(chat.state_history ?? chat.summary_history, branch.length, Date.now(), {
+          summary,
+        }),
+        updated_at: Date.now(),
+      });
+      return true;
+    },
+
+    getAddonSettings: async (addonId, chatId) => {
+      const addons = await listAddons();
+      const manifest = addons.find((a) => a.id === addonId)?.manifest;
+      if (!manifest) return {};
+      const settings = await loadSettings();
+      let chatValues: Record<string, unknown> | undefined;
+      if (chatId) {
+        const chat = await db.chats.get(chatId);
+        chatValues = chat?.addon_overrides?.[addonId]?.values;
+      }
+      return effectiveSettings(manifest, settings.addon_extensions?.values?.[addonId], chatValues);
     },
 
     storageGet: (addonId, key) => addonStorageGet(addonId, key),

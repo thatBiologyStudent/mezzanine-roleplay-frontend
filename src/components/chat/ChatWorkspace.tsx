@@ -91,6 +91,8 @@ interface ChatWorkspaceProps {
   backgroundBlobId?: string;
   /** How replies look (prose, text thread, journal, …). */
   messageStyle?: MessageStyle;
+  /** Addon id -> display name, for the "by X" badge on addon-written scene images. */
+  addonNames?: Record<string, string>;
 }
 
 export function ChatWorkspace({
@@ -142,6 +144,7 @@ export function ChatWorkspace({
   onRenameChat,
   backgroundBlobId,
   messageStyle = 'prose',
+  addonNames,
 }: ChatWorkspaceProps) {
   const [composer, setComposer] = useState('');
   const [directorMode, setDirectorMode] = useState(false);
@@ -309,6 +312,7 @@ export function ChatWorkspace({
                 onScan={scan}
                 onSaveSceneImage={saveSceneImage}
                 onRemoveSceneImage={removeSceneImage}
+                addonNames={addonNames}
               />
             );
           })

@@ -29,6 +29,16 @@ export interface AddonFrameProps {
   onTitle?: (title: string) => void;
   /** The chat the user currently has open (for chat.current and model resolution). */
   getOpenChat?: () => { chatId: string } | null;
+  /** Called with the bridge right after createBridge, and with null in the effect cleanup. */
+  onBridge?: (bridge: Bridge | null) => void;
+  /** Called when the addon's hello arrives (the bridge's onHello). */
+  onReady?: () => void;
+  /** Keep the iframe running but out of layout (background addons). Never display:none. */
+  hidden?: boolean;
+  /** Run even when the addon is disabled globally: a chat override can switch it
+   *  on for one chat, so background frames skip the disabled placeholder and the
+   *  bridge effect's `!addon.enabled` early return. */
+  runWhenDisabled?: boolean;
 }
 
 /** Mezzanine's CSS custom properties (src/index.css @theme) as a flat name → value map. */
@@ -54,12 +64,16 @@ export function AddonFrame({
   extraMethods,
   onTitle,
   getOpenChat,
+  onBridge,
+  onReady,
+  hidden,
+  runWhenDisabled,
 }: AddonFrameProps) {
   const { notify } = useToast();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   // Always-current props for the bridge created once per addon.
-  const latest = useRef({ context, handlers, onDone, notify, onTitle, getOpenChat });
-  latest.current = { context, handlers, onDone, notify, onTitle, getOpenChat };
+  const latest = useRef({ context, handlers, onDone, notify, onTitle, getOpenChat, onBridge, onReady, runWhenDisabled });
+  latest.current = { context, handlers, onDone, notify, onTitle, getOpenChat, onBridge, onReady, runWhenDisabled };
 
   // Dev records carry no files on disk, so their manifest comes from the dev
   // server itself (fetched live, like the page). Installed addons read theirs
@@ -95,7 +109,7 @@ export function AddonFrame({
   }, [addon, manifest, isDev]);
 
   useEffect(() => {
-    if (!addon.enabled || !manifest) return;
+    if ((!addon.enabled && !latest.current.runWhenDisabled) || !manifest) return;
     const theme = { mode: 'dark' as const, tokens: readThemeTokens() };
 
     // The real API handlers, built once per addon identity; their deps read settings
@@ -131,13 +145,18 @@ export function AddonFrame({
       context: latest.current.context,
       theme,
       extraMethods,
+      onHello: () => latest.current.onReady?.(),
     });
-    return () => bridge.dispose();
+    latest.current.onBridge?.(bridge);
+    return () => {
+      latest.current.onBridge?.(null);
+      bridge.dispose();
+    };
     // Recreate only when the addon identity changes; props flow through `latest`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [addon.id, addon.enabled, manifest, addon.grantedPermissions]);
 
-  if (!addon.enabled) {
+  if (!addon.enabled && !runWhenDisabled) {
     return (
       <div className={`flex h-full w-full items-center justify-center bg-[#0B0B0D] text-sm text-[#9C988D] ${className ?? ''}`}>
         {manifest?.name ?? addon.id} is disabled.
@@ -167,7 +186,13 @@ export function AddonFrame({
       sandbox="allow-scripts allow-forms allow-popups"
       referrerPolicy="no-referrer"
       allow=""
-      className={`h-full w-full border-0 bg-[#101014] ${className ?? ''}`}
+      aria-hidden={hidden || undefined}
+      tabIndex={hidden ? -1 : undefined}
+      className={
+        hidden
+          ? `pointer-events-none absolute h-0 w-0 opacity-0 ${className ?? ''}`
+          : `h-full w-full border-0 bg-[#101014] ${className ?? ''}`
+      }
     />
   );
 }

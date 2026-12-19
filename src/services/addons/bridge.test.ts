@@ -60,7 +60,7 @@ test('hello gets a welcome with the granted permissions', async () => {
   const welcome = frame.posted[0] as Record<string, unknown>;
   assert.equal(welcome.mz, 1);
   assert.equal(welcome.kind, 'welcome');
-  assert.equal(welcome.apiVersion, 2);
+  assert.equal(welcome.apiVersion, 3);
   assert.equal(welcome.addonId, 'dev.test.addon');
   assert.deepEqual(welcome.permissions, ['cards.read']);
   assert.deepEqual(welcome.network, ['api.example.com']);
@@ -170,6 +170,86 @@ test('emit posts an event to the frame', () => {
   assert.deepEqual(frame.posted[0], { mz: 1, kind: 'event', name: 'refresh', data: { a: 1 } });
 });
 
+test('callSlot: posts a slot message and resolves on the addon slotResult', async () => {
+  const { win, frame, bridge } = setup();
+  const pending = bridge.callSlot('summary', { chatText: 'hi' }, 1000);
+  const slotMsg = frame.posted.find(
+    (m) => (m as Record<string, unknown>).kind === 'slot',
+  ) as Record<string, unknown>;
+  assert.equal(slotMsg.id, 'slot-1');
+  assert.equal(slotMsg.slot, 'summary');
+  assert.deepEqual(slotMsg.input, { chatText: 'hi' });
+  await win.dispatch({ mz: 1, kind: 'slotResult', id: 'slot-1', ok: true, output: { summary: 'done' } }, frame);
+  assert.deepEqual(await pending, { summary: 'done' });
+});
+
+test('callSlot: a missing output resolves with null; ids increment per bridge', async () => {
+  const { win, frame, bridge } = setup();
+  const a = bridge.callSlot('summary', null, 1000);
+  const b = bridge.callSlot('summary', null, 1000);
+  const ids = frame.posted
+    .filter((m) => (m as Record<string, unknown>).kind === 'slot')
+    .map((m) => (m as Record<string, unknown>).id);
+  assert.deepEqual(ids, ['slot-1', 'slot-2']);
+  await win.dispatch({ mz: 1, kind: 'slotResult', id: 'slot-1', ok: true }, frame);
+  assert.equal(await a, null, 'undefined output becomes null');
+  await win.dispatch({ mz: 1, kind: 'slotResult', id: 'slot-2', ok: true, output: 0 }, frame);
+  assert.equal(await b, 0);
+});
+
+test('callSlot: an addon error rejects with BridgeError; unknown codes fall back to failed', async () => {
+  const { win, frame, bridge } = setup();
+  const a = bridge.callSlot('summary', null, 1000);
+  const b = bridge.callSlot('summary', null, 1000);
+  const pa = assert.rejects(a, (err) => err instanceof BridgeError && err.code === 'failed' && err.message === 'boom');
+  const pb = assert.rejects(b, (err) => err instanceof BridgeError && err.code === 'failed' && err.message === 'weird');
+  await win.dispatch({ mz: 1, kind: 'slotResult', id: 'slot-1', ok: false, error: { code: 'failed', message: 'boom' } }, frame);
+  await win.dispatch({ mz: 1, kind: 'slotResult', id: 'slot-2', ok: false, error: { code: 'nonsense', message: 'weird' } }, frame);
+  await pa;
+  await pb;
+});
+
+test('callSlot: timeout rejects and a late answer is ignored', async () => {
+  const { win, frame, bridge } = setup();
+  const pending = bridge.callSlot('summary', null, 20);
+  const assertion = assert.rejects(
+    pending,
+    (err) => err instanceof BridgeError && err.code === 'timeout' && err.message === 'The addon did not answer in time.',
+  );
+  await assertion;
+  // A late answer for the dropped id is ignored silently (no crash, no reply).
+  await win.dispatch({ mz: 1, kind: 'slotResult', id: 'slot-1', ok: true, output: 'late' }, frame);
+  assert.equal(frame.posted.filter((m) => (m as Record<string, unknown>).kind === 'result').length, 0);
+});
+
+test('callSlot: dispose rejects every pending call; later calls reject immediately', async () => {
+  const { win, frame, bridge } = setup();
+  const a = bridge.callSlot('summary', null, 10000);
+  const b = bridge.callSlot('summary', null, 10000);
+  const pa = assert.rejects(a, (err) => err instanceof BridgeError && err.code === 'cancelled');
+  const pb = assert.rejects(b, (err) => err instanceof BridgeError && err.code === 'cancelled');
+  bridge.dispose();
+  await pa;
+  await pb;
+  await assert.rejects(bridge.callSlot('summary', null, 10), (err) => err instanceof BridgeError && err.code === 'cancelled');
+  // Late answers are ignored.
+  await win.dispatch({ mz: 1, kind: 'slotResult', id: 'slot-1', ok: true }, frame);
+});
+
+test('callSlot: slotResult from another window is ignored', async () => {
+  const { win, frame, bridge } = setup();
+  const pending = bridge.callSlot('summary', null, 1000);
+  await win.dispatch({ mz: 1, kind: 'slotResult', id: 'slot-1', ok: true, output: 'fake' }, { notTheFrame: true });
+  // Still pending: race against a short timer.
+  const winner = await Promise.race([
+    pending.then(() => 'settled'),
+    new Promise((resolve) => setTimeout(() => resolve('pending'), 30)),
+  ]);
+  assert.equal(winner, 'pending', 'the fake answer from another window did not settle the call');
+  await win.dispatch({ mz: 1, kind: 'slotResult', id: 'slot-1', ok: true, output: 'real' }, frame);
+  assert.equal(await pending, 'real');
+});
+
 test('malformed messages are ignored silently', async () => {
   const { win, frame } = setup();
   for (const data of [
@@ -180,6 +260,8 @@ test('malformed messages are ignored silently', async () => {
     { mz: 2, kind: 'hello', sdk: 'x' },
     { mz: 1, kind: 'call' },
     { mz: 1, kind: 'call', id: 5, method: 'cards.list' },
+    { mz: 1, kind: 'slotResult', id: 5, ok: true },
+    { mz: 1, kind: 'slotResult', id: 's1', ok: 'yes' },
     { mz: 1, kind: 'weird' },
   ]) {
     await win.dispatch(data, frame);

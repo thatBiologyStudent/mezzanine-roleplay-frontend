@@ -25,6 +25,34 @@ export interface Contributes {
   cardActions: CardActionContribution[];
 }
 
+/** One option of a select setting. */
+export interface SettingOption {
+  value: string;
+  label: string;
+}
+
+/**
+ * A setting an extension declares; Mezzanine renders the control itself.
+ * Field names match the Rust SettingDecl wire shape (`type`, `maxLength`).
+ * Optional because serde skips them when empty/absent.
+ */
+export interface SettingDecl {
+  id: string;
+  label: string;
+  help?: string;
+  type: string;
+  default?: unknown;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: SettingOption[];
+  maxLength?: number;
+  scope?: string;
+  section?: string;
+  slot?: string;
+  connection?: string;
+}
+
 /** manifest.json at the root of every .mzaddon file. */
 export interface Manifest {
   id: string;
@@ -40,6 +68,11 @@ export interface Manifest {
   network: string[];
   contributes: Contributes;
   repository?: string;
+  /** API v2 extension fields; optional because serde skips them when empty. */
+  background?: boolean;
+  slots?: string[];
+  events?: string[];
+  settings?: SettingDecl[];
 }
 
 /**
@@ -59,6 +92,8 @@ export interface PendingUpdate {
   version: string;
   newPermissions: string[];
   newNetwork: string[];
+  /** Optional: registry.json written before newSlots existed lacks it. */
+  newSlots?: string[];
 }
 
 /** registry.json row (snake_case, as serde emits it). Not sent over IPC. */
@@ -100,6 +135,7 @@ export interface AddonInfo {
 export interface PermissionDiff {
   addedPermissions: string[];
   addedNetwork: string[];
+  addedSlots: string[];
 }
 
 /** Where a staged package came from, for the consent dialog. */
@@ -124,6 +160,8 @@ export interface InspectResult {
   /** Requested permissions minus the installed grants (all of them when new). */
   newPermissions: string[];
   newNetwork: string[];
+  /** Slots the new manifest declares that the installed manifest did not. */
+  newSlots: string[];
 }
 
 /** The outcome of an update check for one addon (serde tag: "outcome"). */
@@ -137,6 +175,7 @@ export type UpdateOutcome =
       version: string;
       newPermissions: string[];
       newNetwork: string[];
+      newSlots: string[];
       token: string;
     }
   | { outcome: 'incompatible'; id: string; name: string; message: string }

@@ -72,6 +72,8 @@ interface MessageItemProps {
   onScan?: (message: ChatMessage) => void;
   onSaveSceneImage: (message: ChatMessage) => void;
   onRemoveSceneImage: (messageId: string) => void;
+  /** Addon id -> display name, for the "by X" badge on addon-written scene images. */
+  addonNames?: Record<string, string>;
 }
 
 /** Memoized: a message only redraws when its own data or props change, not on every keystroke or streamed word elsewhere. */
@@ -102,6 +104,7 @@ export const MessageItem = memo(function MessageItem({
   onScan,
   onSaveSceneImage,
   onRemoveSceneImage,
+  addonNames,
 }: MessageItemProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(message.content);
@@ -456,14 +459,21 @@ export const MessageItem = memo(function MessageItem({
       <StoryNotes message={message} />
 
       {message.scene_image && (
-        <SceneImageCard
-          attachment={message.scene_image}
-          blurEnabled={spicyBlurImages}
-          isGenerating={isVisualizing}
-          onRegenerate={(customPrompt) => onVisualize(message, customPrompt)}
-          onSave={() => onSaveSceneImage(message)}
-          onRemove={() => onRemoveSceneImage(message.id)}
-        />
+        <>
+          <SceneImageCard
+            attachment={message.scene_image}
+            blurEnabled={spicyBlurImages}
+            isGenerating={isVisualizing}
+            onRegenerate={(customPrompt) => onVisualize(message, customPrompt)}
+            onSave={() => onSaveSceneImage(message)}
+            onRemove={() => onRemoveSceneImage(message.id)}
+          />
+          {message.scene_image.by_addon && (
+            <p className="mt-1 text-[11px] text-[#706D64]">
+              by {addonNames?.[message.scene_image.by_addon] ?? message.scene_image.by_addon}
+            </p>
+          )}
+        </>
       )}
 
       {!isEditing && !isStreaming && (

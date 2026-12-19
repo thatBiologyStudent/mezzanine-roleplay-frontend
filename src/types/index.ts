@@ -172,6 +172,8 @@ export interface SceneImageAttachment {
   is_spicy: boolean;
   backend: ImageBackendType;
   created_at: number;
+  /** The addon extension that wrote the prompt, when a pipeline slot provided it. */
+  by_addon?: string;
 }
 
 export type MessageRole = 'user' | 'assistant' | 'system';
@@ -303,6 +305,8 @@ export interface ChatSession {
   last_memory_msg_count: number;
   last_summary_msg_count: number;
   rolling_summary: string;
+  /** The addon extension that wrote the current rolling summary, when a pipeline slot provided it. */
+  summary_by?: string;
   /** How long the story summary may grow, in words (Story tab slider). Default 800. */
   summary_max_words?: number;
   auto_visualize_every: number;
@@ -355,6 +359,8 @@ export interface ChatSession {
   state_history?: StateSnapshot[];
   /** @deprecated use state_history; older builds stored only the summary text here. */
   summary_history?: { msg_count: number; text: string; at: number }[];
+  /** Per-chat addon extension overrides: addon on/off and chat-scoped setting values (addon id keyed). */
+  addon_overrides?: Record<string, { enabled?: boolean; values?: Record<string, unknown> }>;
   created_at: number;
   updated_at: number;
 }
@@ -366,6 +372,8 @@ export interface MemoryEntry {
   keywords: string[];
   pinned: boolean;
   source: 'auto' | 'manual';
+  /** The extension that wrote this memory (for a "by X" badge). */
+  addon_id?: string;
   created_at: number;
   updated_at: number;
 }
@@ -724,6 +732,13 @@ export interface AppSettings {
   /** Saved-model id per task. Missing/empty = fall back to the provider settings. */
   task_models: Partial<Record<TextTask | ImageTask, string>>;
   advanced: AdvancedPromptSettings;
+  /** Addon extension state (API v3): slot owner picks and per-addon global setting values. */
+  addon_extensions?: {
+    /** slot name -> addon id the user picked when two extensions want the same slot */
+    slot_owners?: Record<string, string>;
+    /** addonId -> settingId -> global value */
+    values?: Record<string, Record<string, unknown>>;
+  };
 }
 
 export interface SerializedMediaBlob {

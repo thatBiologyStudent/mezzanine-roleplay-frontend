@@ -1406,12 +1406,14 @@ export interface RankedMemory {
 /** Why a memory goes with the next reply, for the Memory tab's recall log. */
 export interface RecallEntry {
   id: string;
-  via: 'pinned' | RankedMemory['via'];
+  via: 'pinned' | RankedMemory['via'] | 'addon';
   keywordHit: boolean;
   similarity?: number;
   /** The ranking score (0–1): the word share alone, or half words and half meaning when the model ran. */
   score?: number;
   words?: number;
+  /** Why an addon extension chose this memory (memory.recall slot). */
+  reason?: string;
 }
 
 export interface MemoryRecall {
@@ -1599,6 +1601,54 @@ export function recallMemories(
   };
 }
 
+/** An addon extension's pick for this turn (the memory.recall slot override). */
+export interface MemoryRecallOverride {
+  ids: string[];
+  reasons?: Record<string, string>;
+  /** The addon id that made the pick. */
+  by: string;
+}
+
+/**
+ * The memories a reply gets when an addon extension chose them (memory.recall slot):
+ * every pinned one, plus the override's ids that exist in `memories`, at most `limit`
+ * non-pinned ones, kept in stored order. Unknown or duplicate ids are dropped; pinned
+ * ids in the override are already covered by the pinned entries.
+ */
+export function recallMemoriesFromIds(
+  memories: MemoryEntry[],
+  override: MemoryRecallOverride,
+  limit: number = DEFAULT_MEMORY_LIMIT,
+  similarity?: Map<string, number>
+): MemoryRecall {
+  const byId = new Map(memories.map((m) => [m.id, m]));
+  const valid = [...new Set(override.ids)].filter((id) => {
+    const memory = byId.get(id);
+    return memory !== undefined && !memory.pinned;
+  });
+  const kept = valid.slice(0, Math.max(0, limit));
+  const keptSet = new Set(kept);
+  const log: RecallEntry[] = [
+    ...memories.filter((m) => m.pinned).map((m) => ({ id: m.id, via: 'pinned' as const, keywordHit: false, similarity: similarity?.get(m.id) })),
+    ...memories
+      .filter((m) => keptSet.has(m.id))
+      .map((m) => ({
+        id: m.id,
+        via: 'addon' as const,
+        keywordHit: false,
+        similarity: similarity?.get(m.id),
+        reason: override.reasons?.[m.id],
+      })),
+  ];
+  return {
+    // Keep the stored order, so the prompt reads the same from turn to turn.
+    memories: memories.filter((mem) => mem.pinned || keptSet.has(mem.id)),
+    log,
+    overLimit: valid.length - kept.length,
+    usedMeaning: false,
+  };
+}
+
 /** The memories a reply gets: every pinned one, plus the best-ranked others up to the limit. */
 export function matchMemories(
   memories: MemoryEntry[],
@@ -1723,6 +1773,8 @@ export interface AssemblePromptInput {
   opening?: string;
   /** Meaning similarity of each memory to the scene (semantic recall), when available. */
   memorySimilarity?: Map<string, number>;
+  /** An addon extension chose the recalled memories this turn (memory.recall slot). */
+  memoryRecallOverride?: MemoryRecallOverride;
 }
 
 export interface AssembledPromptResult {
@@ -1800,7 +1852,9 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
     branchMessages,
     chat.scan_depth
   );
-  const recall = recallMemories(memories, branchMessages, chat.scan_depth, chat.memory_limit ?? DEFAULT_MEMORY_LIMIT, input.memorySimilarity);
+  const recall = input.memoryRecallOverride
+    ? recallMemoriesFromIds(memories, input.memoryRecallOverride, chat.memory_limit ?? DEFAULT_MEMORY_LIMIT, input.memorySimilarity)
+    : recallMemories(memories, branchMessages, chat.scan_depth, chat.memory_limit ?? DEFAULT_MEMORY_LIMIT, input.memorySimilarity);
   const matchedMems = recall.memories;
   /** What NPC and location keywords are looked for in: the same recent messages as lorebooks. */
   const recentText = branchMessages

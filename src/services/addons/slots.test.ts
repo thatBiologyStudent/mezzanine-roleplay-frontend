@@ -1,0 +1,451 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import type { ChatSession } from '../../types';
+import type { AddonInfo, Manifest } from './types';
+import {
+  createSlotRunner,
+  getPipelineLog,
+  lastPipelineError,
+  onPipelineLog,
+  recordPipelineRun,
+  validateSlotOutput,
+  type PipelineEntry,
+  type SlotRunnerDeps,
+} from './slots';
+
+function manifest(overrides: Partial<Manifest> = {}): Manifest {
+  return {
+    id: 'com.example.a',
+    name: 'A',
+    version: '1.0.0',
+    apiVersion: 2,
+    author: 'me',
+    description: '',
+    entry: 'index.html',
+    permissions: [],
+    network: [],
+    contributes: { newCard: [], cardActions: [] },
+    ...overrides,
+  };
+}
+
+function addon(overrides: Partial<AddonInfo> = {}): AddonInfo {
+  return {
+    id: 'com.example.a',
+    activeVersion: '1.0.0',
+    previousVersion: null,
+    source: { kind: 'file' },
+    enabled: true,
+    grantedPermissions: [],
+    grantedNetwork: [],
+    installedAt: 1000,
+    updatedAt: 1000,
+    autoUpdate: false,
+    beta: false,
+    pendingUpdate: null,
+    manifest: manifest(),
+    ...overrides,
+  };
+}
+
+function providerAddon(overrides: Partial<AddonInfo> = {}): AddonInfo {
+  return addon({
+    id: 'com.example.provider',
+    grantedPermissions: ['pipeline.provide', 'chat.read', 'memory.write'],
+    manifest: manifest({
+      id: 'com.example.provider',
+      name: 'Provider',
+      slots: ['summary'],
+      settings: [
+        {
+          id: 'mode',
+          label: 'Mode',
+          type: 'select',
+          scope: 'chat',
+          options: [
+            { value: 'a', label: 'A' },
+            { value: 'b', label: 'B' },
+          ],
+        },
+      ],
+    }),
+    ...overrides,
+  });
+}
+
+function chat(overrides: Partial<ChatSession> = {}): ChatSession {
+  return { id: 'chat-1', ...overrides } as ChatSession;
+}
+
+// ---------------------------------------------------------------------------
+// Output validators
+// ---------------------------------------------------------------------------
+
+test('validateSlotOutput: summary', () => {
+  assert.equal(validateSlotOutput('summary', { summary: '  Hello world  ' }), 'Hello world');
+  assert.equal((validateSlotOutput('summary', { summary: 'x'.repeat(25000) }) as string).length, 20000);
+  assert.throws(() => validateSlotOutput('summary', {}), /summary/);
+  assert.throws(() => validateSlotOutput('summary', { summary: 5 }), /summary/);
+  assert.throws(() => validateSlotOutput('summary', { summary: '   ' }), /empty/);
+});
+
+test('validateSlotOutput: memory.extract', () => {
+  assert.deepEqual(
+    validateSlotOutput('memory.extract', {
+      memories: [{ content: '  first  ', keywords: [' k1 ', '', 'k2'] }, { content: 'second' }],
+    }),
+    [
+      { content: 'first', keywords: ['k1', 'k2'] },
+      { content: 'second', keywords: [] },
+    ],
+  );
+  // Empty contents are dropped; at most 50 items; content cut at 4000.
+  assert.deepEqual(validateSlotOutput('memory.extract', { memories: [{ content: '  ' }] }), []);
+  const many = validateSlotOutput('memory.extract', {
+    memories: Array.from({ length: 60 }, (_, i) => ({ content: `m${i}` })),
+  }) as unknown[];
+  assert.equal(many.length, 50);
+  const long = validateSlotOutput('memory.extract', { memories: [{ content: 'x'.repeat(5000) }] }) as Array<{
+    content: string;
+  }>;
+  assert.equal(long[0].content.length, 4000);
+  // Keywords: trimmed, empties dropped, max 20, each cut at 60.
+  const kw = validateSlotOutput('memory.extract', {
+    memories: [
+      {
+        content: 'c',
+        keywords: [...Array.from({ length: 25 }, (_, i) => `k${i}`), '   ', 'y'.repeat(70)],
+      },
+    ],
+  }) as Array<{ keywords: string[] }>;
+  assert.equal(kw[0].keywords.length, 20);
+  assert.ok(kw[0].keywords.every((k) => k.length <= 60 && k.length > 0));
+  assert.throws(() => validateSlotOutput('memory.extract', { memories: 'x' }), /memory.extract/);
+  assert.throws(() => validateSlotOutput('memory.extract', { memories: [{ content: 5 }] }), /content/);
+  assert.throws(
+    () => validateSlotOutput('memory.extract', { memories: [{ content: 'c', keywords: 'x' }] }),
+    /keywords/,
+  );
+});
+
+test('validateSlotOutput: memory.recall', () => {
+  assert.deepEqual(validateSlotOutput('memory.recall', { ids: ['a', 'b'], reasons: { a: 'why' } }), {
+    ids: ['a', 'b'],
+    reasons: { a: 'why' },
+  });
+  assert.deepEqual(validateSlotOutput('memory.recall', { ids: ['a'] }), { ids: ['a'], reasons: undefined });
+  const many = validateSlotOutput('memory.recall', {
+    ids: Array.from({ length: 600 }, (_, i) => `id${i}`),
+  }) as { ids: string[] };
+  assert.equal(many.ids.length, 500);
+  assert.throws(() => validateSlotOutput('memory.recall', { ids: 'x' }), /memory.recall/);
+  assert.throws(() => validateSlotOutput('memory.recall', { ids: [1] }), /strings/);
+  assert.throws(() => validateSlotOutput('memory.recall', { ids: [], reasons: { a: 1 } }), /reasons/);
+});
+
+test('validateSlotOutput: memory.embed', () => {
+  const scores = validateSlotOutput('memory.embed', { scores: { a: 0.5, b: 2, c: -1 } }) as Map<string, number>;
+  assert.ok(scores instanceof Map);
+  assert.deepEqual([...scores.entries()], [
+    ['a', 0.5],
+    ['b', 1],
+    ['c', 0],
+  ]);
+  assert.throws(() => validateSlotOutput('memory.embed', { scores: 'x' }), /memory.embed/);
+  assert.throws(() => validateSlotOutput('memory.embed', { scores: { a: 'x' } }), /finite/);
+  assert.throws(() => validateSlotOutput('memory.embed', { scores: { a: NaN } }), /finite/);
+});
+
+test('validateSlotOutput: memory.keywords', () => {
+  assert.deepEqual(validateSlotOutput('memory.keywords', { keywords: { m1: [' a ', '', 'b'] } }), {
+    m1: ['a', 'b'],
+  });
+  assert.throws(() => validateSlotOutput('memory.keywords', { keywords: [] }), /memory.keywords/);
+  assert.throws(() => validateSlotOutput('memory.keywords', { keywords: { m1: 'x' } }), /keywords/);
+});
+
+test('validateSlotOutput: relations', () => {
+  assert.deepEqual(
+    validateSlotOutput('relations', { relations: { npc1: ' likes you ', npc2: '   ' }, progress: 'p' }),
+    { relations: { npc1: 'likes you' }, progress: 'p' },
+  );
+  assert.deepEqual(validateSlotOutput('relations', { relations: {} }), { relations: {}, progress: '' });
+  const long = validateSlotOutput('relations', {
+    relations: { npc1: 'n'.repeat(3000) },
+    progress: 'p'.repeat(5000),
+  }) as { relations: Record<string, string>; progress: string };
+  assert.equal(long.relations.npc1.length, 2000);
+  assert.equal(long.progress.length, 4000);
+  assert.throws(() => validateSlotOutput('relations', { relations: 'x' }), /relations/);
+  assert.throws(() => validateSlotOutput('relations', { relations: { npc1: 5 } }), /string/);
+  assert.throws(() => validateSlotOutput('relations', { relations: {}, progress: 5 }), /progress/);
+});
+
+test('validateSlotOutput: scene.prompt', () => {
+  assert.deepEqual(
+    validateSlotOutput('scene.prompt', { prompt: ' a prompt ', negativePrompt: 'neg', keepArtStyle: true }),
+    { prompt: 'a prompt', negativePrompt: 'neg', keepArtStyle: true },
+  );
+  assert.deepEqual(validateSlotOutput('scene.prompt', { prompt: 'p' }), {
+    prompt: 'p',
+    negativePrompt: '',
+    keepArtStyle: false,
+  });
+  assert.equal(
+    (validateSlotOutput('scene.prompt', { prompt: 'p', keepArtStyle: 'yes' }) as { keepArtStyle: boolean })
+      .keepArtStyle,
+    false,
+  );
+  const long = validateSlotOutput('scene.prompt', {
+    prompt: 'p'.repeat(5000),
+    negativePrompt: 'n'.repeat(3000),
+  }) as { prompt: string; negativePrompt: string };
+  assert.equal(long.prompt.length, 4000);
+  assert.equal(long.negativePrompt.length, 2000);
+  assert.throws(() => validateSlotOutput('scene.prompt', {}), /scene.prompt/);
+  assert.throws(() => validateSlotOutput('scene.prompt', { prompt: '  ' }), /empty/);
+  assert.throws(() => validateSlotOutput('scene.prompt', { prompt: 'p', negativePrompt: 5 }), /negativePrompt/);
+});
+
+test('validateSlotOutput: unknown slot throws', () => {
+  assert.throws(() => validateSlotOutput('nope', {}), /Unknown slot/);
+});
+
+// ---------------------------------------------------------------------------
+// Pipeline log
+// ---------------------------------------------------------------------------
+
+function entry(overrides: Partial<PipelineEntry> = {}): PipelineEntry {
+  return {
+    at: 1,
+    slot: 'summary',
+    addonId: 'com.example.a',
+    addonName: 'A',
+    ms: 5,
+    ok: true,
+    ...overrides,
+  };
+}
+
+test('pipeline log: ring buffer of 200, listeners, lastPipelineError', () => {
+  const before = getPipelineLog().length;
+  for (let i = 0; i < 205; i++) recordPipelineRun(entry({ slot: 'test.ring', at: i }));
+  const log = getPipelineLog();
+  assert.equal(log.length, 200, 'the ring buffer keeps the last 200 entries');
+  assert.equal(log[log.length - 1].at, 204);
+  assert.ok(log.length >= before);
+
+  const seen: number[] = [];
+  const unsubscribe = onPipelineLog((entries) => seen.push(entries.length));
+  recordPipelineRun(entry({ slot: 'test.ring' }));
+  assert.equal(seen.length, 1, 'the listener is called on each record');
+  unsubscribe();
+  recordPipelineRun(entry({ slot: 'test.ring' }));
+  assert.equal(seen.length, 1, 'unsubscribed listeners are not called');
+
+  // lastPipelineError: most recent entry for the slot, unless a later one succeeded.
+  recordPipelineRun(entry({ slot: 'test.err', ok: false, error: 'boom' }));
+  assert.equal(lastPipelineError('test.err')?.error, 'boom');
+  recordPipelineRun(entry({ slot: 'test.err', ok: true }));
+  assert.equal(lastPipelineError('test.err'), undefined, 'a later ok entry supersedes the failure');
+  recordPipelineRun(entry({ slot: 'test.err', ok: false, error: 'again' }));
+  assert.equal(lastPipelineError('test.err')?.error, 'again');
+  assert.equal(lastPipelineError('test.never'), undefined);
+});
+
+// ---------------------------------------------------------------------------
+// runSlot
+// ---------------------------------------------------------------------------
+
+function setup(overrides: Partial<SlotRunnerDeps> = {}) {
+  const notifications: Array<{ type: string; title: string; description?: string }> = [];
+  const calls: Array<{ addon: AddonInfo; slot: string; input: unknown; timeoutMs: number }> = [];
+  const runner = createSlotRunner({
+    callSlot: async (addon, slot, input, timeoutMs) => {
+      calls.push({ addon, slot, input, timeoutMs });
+      return { summary: 'from addon' };
+    },
+    notify: (t) => notifications.push(t),
+    now: () => 1000,
+    ...overrides,
+  });
+  return { runner, notifications, calls };
+}
+
+const identity = (v: unknown) => v as string;
+
+test('runSlot: no provider -> the builtin runs, no callSlot', async () => {
+  const { runner, calls } = setup();
+  const result = await runner.runSlot(
+    'summary',
+    { addons: [], settings: {}, chat: null },
+    { chatText: 'hi' },
+    async () => 'builtin',
+    identity,
+  );
+  assert.equal(result.value, 'builtin');
+  assert.equal(result.by, null);
+  assert.equal(result.fallbackReason, undefined);
+  assert.equal(calls.length, 0);
+});
+
+test('runSlot: provider ok -> value, by, addon input with settings and timeout', async () => {
+  const { runner, calls } = setup();
+  const provider = providerAddon();
+  const result = await runner.runSlot(
+    'summary',
+    { addons: [provider], settings: {}, chat: null },
+    { chatText: 'hi' },
+    async () => 'builtin',
+    identity,
+  );
+  assert.equal(result.value, 'from addon');
+  assert.equal(result.by?.id, 'com.example.provider');
+  assert.equal(result.fallbackReason, undefined);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].timeoutMs, 120000, 'summary timeout');
+  const input = calls[0].input as Record<string, unknown>;
+  assert.equal(input.chatText, 'hi', 'the caller input is passed through');
+  assert.equal(input.chatId, null);
+  assert.deepEqual(input.settings, { mode: 'a' }, 'settings default to the first option value');
+});
+
+test('runSlot: chat id and chat-scoped setting values reach the addon input', async () => {
+  const { runner, calls } = setup();
+  const provider = providerAddon();
+  await runner.runSlot(
+    'summary',
+    {
+      addons: [provider],
+      settings: { addon_extensions: { values: { 'com.example.provider': { mode: 'a' } } } },
+      chat: chat({ addon_overrides: { 'com.example.provider': { values: { mode: 'b' } } } }),
+    },
+    {},
+    async () => 'builtin',
+    identity,
+  );
+  const input = calls[0].input as Record<string, unknown>;
+  assert.equal(input.chatId, 'chat-1');
+  assert.deepEqual(input.settings, { mode: 'b' }, 'the chat-scoped value wins');
+});
+
+test('runSlot: provider throws -> builtin + fallbackReason + one notify', async () => {
+  const { runner, notifications } = setup({
+    callSlot: async () => {
+      throw new Error('boom');
+    },
+  });
+  const provider = providerAddon();
+  const result = await runner.runSlot(
+    'summary',
+    { addons: [provider], settings: {}, chat: null },
+    {},
+    async () => 'builtin',
+    identity,
+  );
+  assert.equal(result.value, 'builtin');
+  assert.equal(result.by, null);
+  assert.equal(result.fallbackReason, 'boom');
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].type, 'warning');
+  assert.equal(notifications[0].title, 'Provider failed: Story summary');
+  assert.match(notifications[0].description ?? '', /Used Mezzanine's built-in step instead\. boom/);
+});
+
+test('runSlot: a second failure of the same addon+slot does not notify again', async () => {
+  const { runner, notifications } = setup({
+    callSlot: async () => {
+      throw new Error('boom');
+    },
+  });
+  const provider = providerAddon();
+  const ctx = { addons: [provider], settings: {}, chat: null };
+  await runner.runSlot('summary', ctx, {}, async () => 'builtin', identity);
+  await runner.runSlot('summary', ctx, {}, async () => 'builtin', identity);
+  assert.equal(notifications.length, 1);
+});
+
+test('runSlot: invalid output and a throwing adapt both fall back', async () => {
+  const { runner, notifications } = setup({
+    callSlot: async () => ({ summary: 42 }), // wrong shape
+  });
+  const provider = providerAddon();
+  const ctx = { addons: [provider], settings: {}, chat: null };
+  const invalid = await runner.runSlot('summary', ctx, {}, async () => 'builtin', identity);
+  assert.equal(invalid.value, 'builtin');
+  assert.equal(invalid.by, null);
+  assert.match(invalid.fallbackReason ?? '', /summary/);
+
+  const { runner: runner2 } = setup({
+    callSlot: async () => ({ summary: 'ok' }),
+  });
+  const adapted = await runner2.runSlot(
+    'summary',
+    { addons: [provider], settings: {}, chat: null },
+    {},
+    async () => 'builtin',
+    () => {
+      throw new Error('adapt failed');
+    },
+  );
+  assert.equal(adapted.value, 'builtin');
+  assert.equal(adapted.fallbackReason, 'adapt failed');
+  assert.equal(notifications.length >= 1, true);
+});
+
+test('runSlot: a failing builtin propagates its error', async () => {
+  const { runner } = setup();
+  await assert.rejects(
+    runner.runSlot('summary', { addons: [], settings: {}, chat: null }, {}, async () => {
+      throw new Error('builtin broke');
+    }, identity),
+    /builtin broke/,
+  );
+  // ...and when the provider failed first, the builtin error still propagates.
+  const { runner: runner2 } = setup({
+    callSlot: async () => {
+      throw new Error('addon broke');
+    },
+  });
+  await assert.rejects(
+    runner2.runSlot(
+      'summary',
+      { addons: [providerAddon()], settings: {}, chat: null },
+      {},
+      async () => {
+        throw new Error('builtin broke');
+      },
+      identity,
+    ),
+    /builtin broke/,
+  );
+});
+
+test('runSlot: log entries are recorded and lastPipelineError follows them', async () => {
+  const { runner } = setup();
+  const provider = providerAddon();
+  const ctx = { addons: [provider], settings: {}, chat: null };
+
+  await runner.runSlot('summary', ctx, {}, async () => 'builtin', identity);
+  assert.equal(lastPipelineError('summary'), undefined, 'the ok run clears any previous error');
+  let log = getPipelineLog();
+  assert.equal(log[log.length - 1].ok, true);
+  assert.equal(log[log.length - 1].addonId, 'com.example.provider');
+  assert.equal(log[log.length - 1].addonName, 'Provider');
+
+  const { runner: failing } = setup({
+    callSlot: async () => {
+      throw new Error('boom');
+    },
+  });
+  await failing.runSlot('summary', ctx, {}, async () => 'builtin', identity);
+  const err = lastPipelineError('summary');
+  assert.equal(err?.ok, false);
+  assert.equal(err?.error, 'boom');
+  assert.equal(err?.slot, 'summary');
+
+  await runner.runSlot('summary', ctx, {}, async () => 'builtin', identity);
+  assert.equal(lastPipelineError('summary'), undefined, 'a later ok run clears the error again');
+  log = getPipelineLog();
+  assert.equal(log[log.length - 1].ok, true);
+});

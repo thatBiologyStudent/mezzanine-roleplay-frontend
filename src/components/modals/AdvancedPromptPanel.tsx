@@ -11,10 +11,13 @@ import { DEFAULT_ADVANCED_SETTINGS, PROMPT_BLOCK_META } from '../../services/llm
 import type { AdvancedPromptSettings, AppSettings, FinalInstructionsPlacement } from '../../types';
 import { useEmbedderState } from '../../services/memory/recall';
 import { EMBEDDING_MODEL_LABEL, loadEmbedder } from '../../services/memory/semantic';
+import { HandledBy, type SlotOwnerInfo } from '../addons/HandledBy';
 
 interface AdvancedPromptPanelProps {
   draft: AppSettings;
   setDraft: React.Dispatch<React.SetStateAction<AppSettings>>;
+  /** Global pipeline-slot owners (no active chat in Settings): pills on addon-run jobs. */
+  slotOwners?: Partial<Record<string, SlotOwnerInfo>>;
 }
 
 type TextKey = {
@@ -26,7 +29,7 @@ type TextKey = {
 const textareaCls =
   'mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] p-2.5 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#6B6860] focus:border-[#D99B3E] focus:outline-none';
 
-export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProps) {
+export function AdvancedPromptPanel({ draft, setDraft, slotOwners }: AdvancedPromptPanelProps) {
   const adv = draft.advanced;
   const embedder = useEmbedderState();
   const patch = (p: Partial<AdvancedPromptSettings>) =>
@@ -74,20 +77,28 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
     checked: boolean,
     onChange: (v: boolean) => void,
     extra?: React.ReactNode,
+    /** An addon owns this job: pill on the title, the switch greyed out, a muted note. */
+    opts?: { owner?: SlotOwnerInfo; note?: string },
   ) => (
     <div className="rounded-lg border border-[#24242E] bg-[#15151B] p-3.5">
       <label className="flex cursor-pointer items-start justify-between gap-3">
         <span>
-          <span className="block text-xs font-semibold text-[#ECEAE4]">{title}</span>
+          <span className="flex items-center gap-2">
+            <span className="block text-xs font-semibold text-[#ECEAE4]">{title}</span>
+            {opts?.owner && <HandledBy owner={opts.owner} />}
+          </span>
           <span className="mt-0.5 block text-[11px] leading-relaxed text-[#9C988D]">{hint}</span>
         </span>
         <input
           type="checkbox"
           checked={checked}
+          disabled={opts?.owner !== undefined}
+          aria-disabled={opts?.owner !== undefined || undefined}
           onChange={(e) => onChange(e.target.checked)}
-          className="mt-0.5 h-4 w-4 shrink-0 accent-[#D99B3E]"
+          className={`mt-0.5 h-4 w-4 shrink-0 accent-[#D99B3E] ${opts?.owner ? 'opacity-50 pointer-events-none' : ''}`}
         />
       </label>
+      {opts?.owner && opts.note && <p className="mt-1 text-[11px] text-[#706D64]">{opts.note}</p>}
       {extra}
     </div>
   );
@@ -156,6 +167,9 @@ export function AdvancedPromptPanel({ draft, setDraft }: AdvancedPromptPanelProp
               Model: {EMBEDDING_MODEL_LABEL}. Runtime: transformers.js by Hugging Face (Apache-2.0).
             </span>
           </>,
+          // An addon owning memory.embed scores memories by meaning: the toggle is
+          // greyed out (the addon's call falls back to this setting when it fails).
+          { owner: slotOwners?.['memory.embed'], note: 'An addon scores memories by meaning.' },
         )}
         {toggle(
           'AI scene visualization',

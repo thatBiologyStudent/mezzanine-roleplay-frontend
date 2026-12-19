@@ -8,11 +8,14 @@ import {
   savedModelLabel,
 } from '../../services/llm/presets';
 import type { AppSettings, ImageTask, TextTask } from '../../types';
+import { HandledBy, type SlotOwnerInfo } from '../addons/HandledBy';
 
 interface DefaultModelsPanelProps {
   draft: AppSettings;
   setDraft: React.Dispatch<React.SetStateAction<AppSettings>>;
   onOpenModels: () => void;
+  /** Global pipeline-slot owners: a pill on the scene_prompt row (the picker stays usable). */
+  slotOwners?: Partial<Record<string, SlotOwnerInfo>>;
 }
 
 const TEXT_ROWS: Array<{ task: TextTask; label: string; hint: string }> = [
@@ -32,7 +35,7 @@ const IMAGE_ROWS: Array<{ task: ImageTask; label: string }> = [
 const selectCls =
   'mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] px-2.5 py-2 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none';
 
-export function DefaultModelsPanel({ draft, setDraft, onOpenModels }: DefaultModelsPanelProps) {
+export function DefaultModelsPanel({ draft, setDraft, onOpenModels, slotOwners }: DefaultModelsPanelProps) {
   const setTask = (task: TextTask | ImageTask, id: string) =>
     setDraft((prev) => ({ ...prev, task_models: { ...prev.task_models, [task]: id || undefined } }));
 
@@ -101,6 +104,7 @@ export function DefaultModelsPanel({ draft, setDraft, onOpenModels }: DefaultMod
               <span className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
                 {row.task === 'creation' && <Wand2 className="h-3.5 w-3.5 text-[#D99B3E]" />}
                 {row.label}
+                {row.task === 'scene_prompt' && <HandledBy owner={slotOwners?.['scene.prompt']} />}
               </span>
               <span className="mt-0.5 block text-[11px] text-[#706D64]">{row.hint}</span>
               <select

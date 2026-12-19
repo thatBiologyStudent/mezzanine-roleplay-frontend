@@ -24,8 +24,9 @@ From `welcome` you get:
 - `mz.addonId` — the manifest id;
 - `mz.permissions` — the permissions the user granted;
 - `mz.network` — the sites the user granted;
-- `mz.apiVersion` — `2` on current Mezzanine, `1` on older hosts. Use
-  `mz.supports(2)` to feature-detect the API v2 calls marked below.
+- `mz.apiVersion` — `3` on current Mezzanine, `2` or `1` on older hosts. Use
+  `mz.supports(2)` / `mz.supports(3)` to feature-detect the API v2 and v3 calls
+  marked below.
 
 The welcome also carries the app's theme; the SDK applies its tokens as CSS
 variables on `<html>` automatically (see [The theme](#the-theme)).
@@ -49,6 +50,8 @@ Responses are not size-capped.
 | `failed` | The call was valid but could not be completed (no model configured, card not found, network error, a capability the connection lacks, …). |
 | `too_large` | The params are over the method's limit (10 MB, or 80 MB for the image and blob methods). |
 | `cancelled` | The call was cancelled via `call.cancel` (the SDK sends this when you pass an `AbortSignal` that aborts). |
+| `timeout` | The host did not get an answer in time (a slot call the addon did not answer within its slot's time limit). |
+| `not_found` | The chat or memory the call named does not exist (or does not belong to that chat). |
 
 ## `mz.llm.chat` — generate text
 
@@ -76,7 +79,8 @@ Params:
 - `temperature?` — number, 0–2.
 - `stream?` — boolean; see below.
 - `task?` — `'creation'` or `'utility'`; picks which of the user's text
-  connections to use.
+  connections to use. API v3 adds `'scene_prompt'`: the model that writes scene
+  image prompts.
 - `connectionId?` (v2) — run on this connection (see
   [`mz.llm.connections`](#mzllmconnections--mzllmmodels--text-connections-and-models-api-v2)).
 - `model?` (v2) — run this model.
@@ -446,6 +450,122 @@ const chat = await mz.chat.current();
 ```
 
 `messages` are the last 200 messages in order, on the active branch.
+
+## Extensions (API v3)
+
+An **App** has a page or card buttons and calls the API when you open it. An
+**extension** is a background addon: its manifest sets `"background": true`
+(and `apiVersion: 2`) and declares `slots` and/or `events`. Mezzanine keeps its
+frame alive and calls you — you never open a page.
+
+**The on/off rule:** when an extension is on, it is *in charge* of the slots it
+declares — Mezzanine calls your handler instead of its built-in step. When the
+call fails, times out or returns an invalid output, Mezzanine falls back to the
+built-in step **for that call only**; the next call tries you again. A chat can
+also switch an extension on or off individually (the chat's Addons tab).
+
+`mz.slots.handle(slot, handler)` registers a handler and returns an
+unregister function. Every slot input also carries `chatId` (null when no chat
+is open) and `settings` (your declared settings: defaults plus the stored
+values, with per-chat overrides for chat-scoped ones).
+
+```ts
+const off = mz.slots.handle('summary', (input) => {
+  // input: { chatId, settings, previousSummary, recentTranscript, maxWords, messageCount }
+  return { summary: summarize(input.previousSummary, input.recentTranscript) };
+});
+// Later, to stop handling the slot: off();
+```
+
+Slot calls that arrive before your handler registers (right after the hello)
+are queued for up to 10 seconds, then answered "No handler for \<slot\>." The
+host validates your output: strings are trimmed and cut to their limits, empty
+items dropped, embed scores clamped to 0–1. A wrong shape means the built-in
+fallback — keep to the shapes below.
+
+Every slot needs the `pipeline.provide` permission plus the ones listed here.
+
+| Slot | Input (beyond `chatId`, `settings`) | Output | Timeout |
+|---|---|---|---|
+| `summary` | `previousSummary`, `recentTranscript`, `maxWords`, `messageCount` | `{ summary }` — 1–20000 chars | 120 s |
+| `memory.extract` | `recentTranscript`, `existingMemories: [{ id, content, keywords }]`, `messageCount` | `{ memories: [{ content (1–4000), keywords? }] }` — max 50; keywords max 20 × 60 chars | 120 s |
+| `memory.recall` | `recentText`, `memories: [{ id, content, keywords, pinned }]`, `limit`, `similarity` (object or null, from `memory.embed`) | `{ ids }` (max 500) + `reasons?` — the app filters the ids against the candidates | 5 s |
+| `memory.embed` | `query` (the recent messages, last 4000 chars), `memories` (non-pinned) | `{ scores: { [id]: number } }` — clamped to 0–1 | 15 s |
+| `memory.keywords` | `memories: [{ id, content, keywords }]` | `{ keywords: { [id]: string[] } }` | 120 s |
+| `relations` | `userName`, `worldName`, `people: [{ name, previous }]`, `previousProgress`, `recentTranscript` | `{ relations: { [name]: note } }` (notes max 2000 chars, empty dropped) + `progress?` (max 4000) | 120 s |
+| `scene.prompt` | `moment`, `recentText`, `cast: [{ name, look }]`, `persona`, `location`, `artStyle`, `imageBackend`, `tagBased` | `{ prompt }` (1–4000 chars) + `negativePrompt?` (max 2000), `keepArtStyle?` | 60 s |
+
+Slot permissions besides `pipeline.provide`: `summary`, `memory.extract` and
+`relations` need `chat.read` + `memory.write`; `memory.recall` and
+`memory.embed` need `memory.read`; `memory.keywords` needs `memory.read` +
+`memory.write`; `scene.prompt` needs `chat.read`. When an extension provides
+`memory.embed`, its scores replace the app's meaning scores even when semantic
+memory is off in Settings.
+
+### Events
+
+`mz.events.on(name, fn)` subscribes and returns an unsubscribe function. The
+manifest's `events` list declares what you listen to; every event needs
+`chat.read`, and `summary.updated` / `memories.changed` also need
+`memory.read`. **Never put message text in event data** — call `mz.chat.get`
+when you need it.
+
+| Event | Payload |
+|---|---|
+| `chat.opened` | `{ chatId, cardId }` |
+| `message.added` | `{ chatId, messageId, role: 'user' }` |
+| `reply.finished` | `{ chatId, messageId }` |
+| `message.edited` / `message.deleted` | `{ chatId, messageId }` |
+| `chat.rewound` | `{ chatId, messageCount }` |
+| `summary.updated` | `{ chatId, by }` — `by` is the addon id, or null for the built-in step |
+| `memories.changed` | `{ chatId, added }` — how many memories were stored |
+| `settings.changed` | `{ chatId }` — null when the global settings changed; also fired when you change your own settings in Settings → Addons |
+
+### Memories and chat state
+
+```ts
+const memories = await mz.memory.list(chatId);
+// [{ id, content, keywords, pinned, source, addonId?, createdAt, updatedAt }]
+// oldest first, at most 2000. Needs memory.read.
+
+const { id } = await mz.memory.add({ chatId, content, keywords: ['harbour'], pinned: false });
+// content 1–4000 chars; keywords up to 20 strings of 1–60 chars. Needs memory.write.
+
+await mz.memory.update({ chatId, id, content: 'new content' }); // -> { ok: true }
+await mz.memory.remove({ chatId, id });                         // -> { ok: true }
+// update/remove: the memory must belong to that chat, else not_found.
+
+const chat = await mz.chat.get({ chatId, limit: 50 });
+// like mz.chat.current() but for any chat; limit 1–200, default 200. Needs chat.read.
+
+const state = await mz.chat.state(chatId);
+// { summary, summaryMaxWords, messageCount, relations: [{ key, note, updatedAt }] }
+// Needs memory.read.
+
+await mz.chat.setState({ chatId, summary }); // -> { ok: true }
+// summary at most 20000 chars; stores a state snapshot like the app's own
+// summary runs. Needs memory.write.
+```
+
+An unknown chat or memory fails with `not_found`.
+
+### Settings
+
+Declare `settings` in the manifest (see [the manifest doc](manifest.md));
+Mezzanine renders the controls itself in Settings → Addons and, for
+chat-scoped settings, in the chat's Addons tab.
+
+```ts
+const values = await mz.settings.get();        // global effective values
+const forChat = await mz.settings.get(chatId); // including chat-scoped overrides
+// No permission needed. Keys are your declared setting ids.
+
+const off = mz.settings.onChange((data) => {
+  // data.chatId is null for global changes; same as events.on('settings.changed', ...)
+});
+```
+
+The same effective values arrive as `settings` in every slot input.
 
 ## Storage
 

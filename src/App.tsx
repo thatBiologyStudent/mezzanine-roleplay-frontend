@@ -27,13 +27,19 @@ import {
   refreshGreetingsInUntouchedChats,
 } from './services/cards/cardSessions';
 import { startAddonUpdateChecks } from './services/addons/updates';
+import { callAddonSlot } from './services/addons/backgroundHost';
+import { isExtension, resolveSlotProvider } from './services/addons/extensions';
+import type { SlotOwnerInfo } from './components/addons/HandledBy';
+import { emitExtensionEvent } from './services/addons/events';
+import { createSlotRunner } from './services/addons/slots';
 import { notifyAddonsChanged, useAddons } from './hooks/useAddons';
 import { AddonView } from './components/addons/AddonView';
+import { BackgroundAddonHost } from './components/addons/BackgroundAddonHost';
 import { addonIconUrl } from './components/addons/AddonIcon';
 import { cardActionsFor, newCardEntries, pageAddons } from './services/addons/contributions';
 import type { SettingsTab } from './components/modals/SettingsModal';
 import { classifyImportFile, hasFiles } from './services/platform/fileDrop';
-import { buildPortraitPrompt, extractSceneImagePrompt, generateImageWithProfile } from './services/image';
+import { applyArtStyleToPrompt, buildPortraitPrompt, extractSceneImagePrompt, generateImageWithProfile, isTagBasedImageBackend } from './services/image';
 import {
   completeText,
   parseModelJson,
@@ -43,6 +49,8 @@ import {
   runMemoryExtraction,
   runRollingSummary,
   streamChatCompletion,
+  type CharacterStateUpdate,
+  type ExtractedMemoryDraft,
 } from './services/llm/client';
 import { scanForNewEntries, unknownNameCandidates, withSpeakers } from './services/llm/npcScan';
 import {
@@ -95,6 +103,8 @@ import {
   sameStoryTime,
   advanceStoryTime,
   STORY_TIME_FALLBACK_MINUTES,
+  DEFAULT_MEMORY_LIMIT,
+  type MemoryRecallOverride,
 } from './services/llm/logic';
 import { conflictFields, findPromptConflicts, removeConflicts, type PromptConflict } from './services/llm/promptConflicts';
 import { PromptConflictReview } from './components/modals/PromptConflictReview';
@@ -140,6 +150,9 @@ import type {
 } from './types';
 import { useWindowDragging, usesCustomTitleBar } from './components/layout/WindowTitleBar';
 import { useFrozenWhile, useStableList } from './hooks/renderStability';
+
+/** The phase-1 pipeline slots, for the "Handled by X" markers on built-in controls. */
+const PHASE1_SLOTS = ['summary', 'memory.extract', 'memory.recall', 'memory.embed', 'memory.keywords', 'relations', 'scene.prompt'] as const;
 
 function StudioShell() {
   const { notify, confirm } = useToast();
@@ -248,6 +261,87 @@ function StudioShell() {
   // Reactive IndexedDB queries
   const settingsRec = useLiveQuery(() => db.settings.get('app_settings'), []);
   const settings: AppSettings = useMemo(() => normalizeSettings(settingsRec), [settingsRec]);
+
+  // Addon extension slots & events: the latest addon list and settings live in
+  // refs, so the slot runner and event helpers below never go stale and the
+  // maintenance callbacks don't need them as dependencies.
+  const addonsRef = useRef(addons);
+  addonsRef.current = addons;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const slotRunner = useMemo(() => createSlotRunner({ callSlot: callAddonSlot, notify }), [notify]);
+  const slotCtx = (chat: ChatSession | null) => ({ addons: addonsRef.current, settings: settingsRef.current, chat });
+  const slotProvider = (slot: string, chat: ChatSession | null) =>
+    resolveSlotProvider(slot, addonsRef.current, settingsRef.current, chat);
+  const emitEvent = (name: string, chat: ChatSession | null, data: Record<string, unknown>) =>
+    emitExtensionEvent(addonsRef.current, chat, name, data);
+
+  /**
+   * The memory context for one reply: meaning scores (the memory.embed slot, or the
+   * built-in recallSimilarity) and, when an addon provides memory.recall, its pick.
+   * Both slots run on every reply, so each goes through the slot runner with the
+   * built-in step as fallback. Reads settings through refs like the other helpers.
+   */
+  const recallForTurn = async (
+    chat: ChatSession,
+    memories: MemoryEntry[],
+    branch: ChatMessage[]
+  ): Promise<{ memorySimilarity?: Map<string, number>; memoryRecallOverride?: MemoryRecallOverride }> => {
+    const nonPinned = memories.filter((m) => !m.pinned);
+    // The last scan_depth messages as the query, cut to the last 4000 characters.
+    const query = branch
+      .slice(-Math.max(1, chat.scan_depth))
+      .map((m) => `${m.role}: ${m.content}`)
+      .join('\n')
+      .slice(-4000);
+    const builtinSimilarity = () =>
+      recallSimilarity(settingsRef.current.advanced.semantic_memory === true, memories, branch, chat.scan_depth);
+
+    let memorySimilarity: Map<string, number> | undefined;
+    if (nonPinned.length === 0) {
+      // No non-pinned memories: nothing to score (pinned ones always go, unscored).
+      memorySimilarity = undefined;
+    } else if (!slotProvider('memory.embed', chat)) {
+      memorySimilarity = await builtinSimilarity();
+    } else {
+      const candidateIds = new Set(nonPinned.map((m) => m.id));
+      const embedded = await slotRunner.runSlot<Map<string, number> | undefined>(
+        'memory.embed',
+        slotCtx(chat),
+        { query, memories: nonPinned.map((m) => ({ id: m.id, content: m.content, keywords: m.keywords })) },
+        builtinSimilarity,
+        (v) => {
+          // Drop ids that are not in the candidate list.
+          const scores = v as Map<string, number>;
+          const out = new Map<string, number>();
+          for (const [id, score] of scores) if (candidateIds.has(id)) out.set(id, score);
+          return out;
+        }
+      );
+      memorySimilarity = embedded.value;
+    }
+
+    let memoryRecallOverride: MemoryRecallOverride | undefined;
+    if (nonPinned.length > 0 && slotProvider('memory.recall', chat)) {
+      const recalled = await slotRunner.runSlot<{ ids: string[]; reasons?: Record<string, string> } | null>(
+        'memory.recall',
+        slotCtx(chat),
+        {
+          recentText: query,
+          memories: memories.map((m) => ({ id: m.id, content: m.content, keywords: m.keywords, pinned: m.pinned })),
+          limit: chat.memory_limit ?? DEFAULT_MEMORY_LIMIT,
+          similarity: memorySimilarity ? Object.fromEntries(memorySimilarity) : null,
+        },
+        () => Promise.resolve(null), // no override: the normal ranking applies
+        (v) => v as { ids: string[]; reasons?: Record<string, string> } | null
+      );
+      // A fallback run (by === null) means no override.
+      if (recalled.by && recalled.value) {
+        memoryRecallOverride = { ...recalled.value, by: recalled.by.id };
+      }
+    }
+    return { memorySimilarity, memoryRecallOverride };
+  };
   const lorebooks = useLiveQuery(() => db.lorebooks.toArray(), []) ?? [];
 
   const cards = useLiveQuery(() => db.cards.orderBy('updated_at').reverse().toArray(), []) ?? [];
@@ -325,6 +419,48 @@ function StudioShell() {
   const activeChat = useMemo(
     () => chats.find((c) => c.id === activeChatId) ?? null,
     [chats, activeChatId]
+  );
+
+  // Extension event: a chat was opened.
+  useEffect(() => {
+    if (!activeChatId) return;
+    const chat = chats.find((c) => c.id === activeChatId);
+    if (!chat) return;
+    emitEvent('chat.opened', chat, { chatId: chat.id, cardId: chat.card_id });
+    // Only when the open chat changes, not when the chat list refreshes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeChatId]);
+
+  // Installed extensions drive the inspector's Addons tab (enabled or not: a chat
+  // override can switch one on for just this chat). Apps never count.
+  const installedExtensions = useMemo(() => addons.filter((a) => isExtension(a.manifest)), [addons]);
+  // The Addons tab hides when no extension is installed: fall back to the Story tab.
+  useEffect(() => {
+    if (inspectorTab === 'addons' && installedExtensions.length === 0) setInspectorTab('story');
+  }, [inspectorTab, installedExtensions.length]);
+
+  /** Who handles each phase-1 slot for the active chat (undefined = built-in). */
+  const slotOwners = useMemo(() => {
+    const owners: Partial<Record<string, SlotOwnerInfo>> = {};
+    for (const slot of PHASE1_SLOTS) {
+      const provider = resolveSlotProvider(slot, addons, settings, activeChat);
+      if (provider) owners[slot] = { id: provider.addon.id, name: provider.addon.manifest?.name ?? provider.addon.id };
+    }
+    return owners;
+  }, [addons, settings, activeChat]);
+  /** Same, globally (Settings has no active chat). */
+  const globalSlotOwners = useMemo(() => {
+    const owners: Partial<Record<string, SlotOwnerInfo>> = {};
+    for (const slot of PHASE1_SLOTS) {
+      const provider = resolveSlotProvider(slot, addons, settings, null);
+      if (provider) owners[slot] = { id: provider.addon.id, name: provider.addon.manifest?.name ?? provider.addon.id };
+    }
+    return owners;
+  }, [addons, settings]);
+  /** Addon id -> display name, for "by X" badges. */
+  const addonNames = useMemo(
+    () => Object.fromEntries(addons.map((a) => [a.id, a.manifest?.name ?? a.id])),
+    [addons]
   );
 
   /**
@@ -411,6 +547,8 @@ function StudioShell() {
       setPreviewSimilarity(undefined);
       return;
     }
+    // The live preview stays on the built-in path: it re-runs on every keystroke and
+    // branch change, so it never calls addons (no memory.embed/memory.recall slots here).
     void recallSimilarity(true, chatMemories, previewBranch, activeChat.scan_depth).then((sims) => {
       if (!cancelled) setPreviewSimilarity(sims);
     });
@@ -864,6 +1002,10 @@ function StudioShell() {
         const imgProfile = resolveActiveImageProfile(settings, spicyFlag, targetChat);
         const artStyle = resolveChatArtStyle(settings, targetChat, targetCard);
         let finalPrompt = customPrompt?.trim() || '';
+        // Set when the scene.prompt step produced the prompt: the addon's negative
+        // prompt and who wrote it (for the by_addon badge).
+        let imageNegativePrompt: string | undefined;
+        let imagePromptAddon: string | undefined;
 
         // Everyone who can be on screen, described by look (image models know no names).
         const lookOf = (tags: string, desc: string) =>
@@ -902,33 +1044,66 @@ function StudioShell() {
               )?.location
             : undefined;
 
-          const extracted = await extractSceneImagePrompt({
-            utilityProvider: promptModel,
-            imageProfile: imgProfile,
-            card: worldCard ?? targetCard,
-            recentMessagesText: recentText,
-            cast,
-            persona: {
-              name: chatPersona.name,
-              look: lookOf(chatPersona.appearance ?? '', chatPersona.bio ?? ''),
+          const personaInput = {
+            name: chatPersona.name,
+            look: lookOf(chatPersona.appearance ?? '', chatPersona.bio ?? ''),
+          };
+          const locationInput = currentLocation
+            ? { name: currentLocation.name, description: currentLocation.description }
+            : null;
+          const tagBased = isTagBasedImageBackend(imgProfile.backend);
+          const extracted = await slotRunner.runSlot<{ prompt: string; fallbackReason?: string; negativePrompt?: string }>(
+            'scene.prompt',
+            slotCtx(targetChat ?? null),
+            {
+              moment,
+              recentText,
+              cast,
+              persona: personaInput,
+              location: locationInput,
+              artStyle: artStyle ? { id: artStyle.id, label: artStyle.label, prompt: artStyle.prompt } : null,
+              imageBackend: imgProfile.backend,
+              tagBased,
             },
-            moment,
-            location: currentLocation
-              ? { name: currentLocation.name, description: currentLocation.description }
-              : null,
-            artStyle,
-          });
-          finalPrompt = extracted.prompt;
-          if (extracted.fallbackReason) {
+            () =>
+              extractSceneImagePrompt({
+                utilityProvider: promptModel,
+                imageProfile: imgProfile,
+                card: worldCard ?? targetCard,
+                recentMessagesText: recentText,
+                cast,
+                persona: personaInput,
+                moment,
+                location: locationInput,
+                artStyle,
+              }),
+            (v) => {
+              const validated = v as { prompt: string; negativePrompt: string; keepArtStyle: boolean };
+              return {
+                prompt:
+                  validated.keepArtStyle && artStyle
+                    ? applyArtStyleToPrompt(validated.prompt, artStyle, tagBased)
+                    : validated.prompt,
+                negativePrompt: validated.negativePrompt || undefined,
+              };
+            }
+          );
+          finalPrompt = extracted.value.prompt;
+          imageNegativePrompt = extracted.value.negativePrompt;
+          imagePromptAddon = extracted.by?.id;
+          if (extracted.value.fallbackReason) {
             notify({
               type: 'warning',
               title: 'Used a basic image prompt',
-              description: extracted.fallbackReason,
+              description: extracted.value.fallbackReason,
             });
           }
         }
 
-        const result = await generateImageWithProfile(imgProfile, { prompt: finalPrompt });
+        const result = await generateImageWithProfile(imgProfile, {
+          prompt: finalPrompt,
+          negativePromptOverride: imageNegativePrompt,
+        });
         const blobId = await saveMediaBlob(result.blob);
         await db.messages.update(message.id, {
           scene_image: {
@@ -938,6 +1113,7 @@ function StudioShell() {
             is_spicy: spicyFlag,
             backend: imgProfile.backend,
             created_at: Date.now(),
+            ...(imagePromptAddon ? { by_addon: imagePromptAddon } : {}),
           },
           updated_at: Date.now(),
         });
@@ -1006,14 +1182,26 @@ function StudioShell() {
           .map((m) => `${speakerLabel(m, card, chat)}: ${flattenSpeakerMarkers(m.content)}`)
           .join('\n\n');
 
-        const drafts = await runMemoryExtraction({
-          baseUrl: utility.baseUrl,
-          apiKey: utility.apiKey,
-          model: utility.model,
-          recentTranscript,
-          existingMemoriesSummary: existingMems.map((m) => `- ${m.content}`).join('\n'),
-          maxOutputTokens: utility.maxOutputTokens,
-        });
+        const extracted = await slotRunner.runSlot<ExtractedMemoryDraft[]>(
+          'memory.extract',
+          slotCtx(chat),
+          {
+            recentTranscript,
+            existingMemories: existingMems.map((m) => ({ id: m.id, content: m.content, keywords: m.keywords })),
+            messageCount: branch.length,
+          },
+          () =>
+            runMemoryExtraction({
+              baseUrl: utility.baseUrl,
+              apiKey: utility.apiKey,
+              model: utility.model,
+              recentTranscript,
+              existingMemoriesSummary: existingMems.map((m) => `- ${m.content}`).join('\n'),
+              maxOutputTokens: utility.maxOutputTokens,
+            }),
+          (v) => v as ExtractedMemoryDraft[]
+        );
+        const drafts = extracted.value;
 
         const now = Date.now();
         if (drafts.length > 0) {
@@ -1025,10 +1213,12 @@ function StudioShell() {
               keywords: d.keywords,
               pinned: false,
               source: 'auto' as const,
+              ...(extracted.by ? { addon_id: extracted.by.id } : {}),
               created_at: now,
               updated_at: now,
             }))
           );
+          emitEvent('memories.changed', chat, { chatId: chat.id, added: drafts.length });
         }
         await db.chats.update(chat.id, { last_memory_msg_count: branch.length });
         if (batch) return drafts.length;
@@ -1087,25 +1277,45 @@ function StudioShell() {
           .join('\n\n');
 
         const freshChat = (await db.chats.get(chat.id)) ?? chat;
-        const updated = await runRollingSummary({
-          baseUrl: utility.baseUrl,
-          apiKey: utility.apiKey,
-          model: utility.model,
-          previousSummary: freshChat.rolling_summary,
-          recentTranscript,
-          maxWords: freshChat.summary_max_words,
-          maxOutputTokens: utility.maxOutputTokens,
-        });
+        const result = await slotRunner.runSlot<string>(
+          'summary',
+          slotCtx(freshChat),
+          {
+            previousSummary: freshChat.rolling_summary,
+            recentTranscript,
+            maxWords: freshChat.summary_max_words,
+            messageCount: branch.length,
+          },
+          () =>
+            runRollingSummary({
+              baseUrl: utility.baseUrl,
+              apiKey: utility.apiKey,
+              model: utility.model,
+              previousSummary: freshChat.rolling_summary,
+              recentTranscript,
+              maxWords: freshChat.summary_max_words,
+              maxOutputTokens: utility.maxOutputTokens,
+            }),
+          (v) => v as string
+        );
+        const updated = result.value;
 
         await db.chats.update(chat.id, {
           rolling_summary: updated || freshChat.rolling_summary,
           last_summary_msg_count: branch.length,
           // Snapshot the new summary so a rewind can restore the story as of this point.
           ...(updated
-            ? { state_history: withStateSnapshot(freshChat.state_history ?? freshChat.summary_history, branch.length, Date.now(), { summary: updated }) }
+            ? {
+                state_history: withStateSnapshot(freshChat.state_history ?? freshChat.summary_history, branch.length, Date.now(), { summary: updated }),
+                // Who wrote the summary: the addon, or undefined when the built-in step ran.
+                summary_by: result.by?.id,
+              }
             : {}),
           updated_at: Date.now(),
         });
+        if (updated) {
+          emitEvent('summary.updated', freshChat, { chatId: chat.id, by: result.by?.id ?? null });
+        }
         notify({
           type: 'success',
           title: manual ? 'Rolling story summary updated' : 'Story summary auto-updated',
@@ -1174,17 +1384,34 @@ function StudioShell() {
           }
         }
         const progressCard = (await db.cards.get(scene.id)) ?? scene;
-        const update = await runCharacterStateUpdate({
-          baseUrl: utility.baseUrl,
-          apiKey: utility.apiKey,
-          model: utility.model,
-          maxOutputTokens: utility.maxOutputTokens,
-          userName: persona.name,
-          worldName: scene.name,
-          people: people.map((p) => ({ name: p.name, previous: relations[p.key]?.note ?? '' })),
-          previousProgress: progressCard.persona_progress?.[persona.id] ?? '',
-          recentTranscript,
-        });
+        const peopleInput = people.map((p) => ({ name: p.name, previous: relations[p.key]?.note ?? '' }));
+        const previousProgress = progressCard.persona_progress?.[persona.id] ?? '';
+        const result = await slotRunner.runSlot<CharacterStateUpdate>(
+          'relations',
+          slotCtx(freshChat),
+          {
+            userName: persona.name,
+            worldName: scene.name,
+            people: peopleInput,
+            previousProgress,
+            recentTranscript,
+          },
+          () =>
+            runCharacterStateUpdate({
+              baseUrl: utility.baseUrl,
+              apiKey: utility.apiKey,
+              model: utility.model,
+              maxOutputTokens: utility.maxOutputTokens,
+              userName: persona.name,
+              worldName: scene.name,
+              people: peopleInput,
+              previousProgress,
+              recentTranscript,
+            }),
+          // The validated slot output is already { relations, progress }.
+          (v) => v as CharacterStateUpdate
+        );
+        const update = result.value;
         const now = Date.now();
         const nextRelations = { ...relations };
         let changed = 0;
@@ -1399,6 +1626,7 @@ function StudioShell() {
               updated_at: now,
             }))
           );
+          emitEvent('memories.changed', chat, { chatId: chat.id, added: result.memories.length });
         }
         const patch: Partial<ChatSession> = {};
         if (Object.keys(result.relations).length > 0) {
@@ -1424,6 +1652,11 @@ function StudioShell() {
           }
         }
         await db.chats.update(chat.id, patch);
+        // The consolidated scan is always the built-in step (a slot provider would
+        // have rerouted to the separate runners), so the summary is by nobody.
+        if (sumDue && result.summary) {
+          emitEvent('summary.updated', freshChat, { chatId: chat.id, by: null });
+        }
         if (result.progress) {
           await db.cards.update(scene.id, {
             persona_progress: {
@@ -1468,7 +1701,13 @@ function StudioShell() {
       const memDue = chat.memory_interval > 0 && len - memBase >= chat.memory_interval;
       const sumDue = chat.summary_interval > 0 && len - sumBase >= chat.summary_interval;
       if (!memDue && !sumDue) return;
-      if (settings.advanced.consolidate_maintenance !== false) {
+      // A slot provider takes over its own step: run the separate runners even when
+      // consolidated maintenance is on, so each part comes from its own provider.
+      const slotTaken =
+        slotProvider('summary', chat) !== null ||
+        slotProvider('memory.extract', chat) !== null ||
+        slotProvider('relations', chat) !== null;
+      if (settings.advanced.consolidate_maintenance !== false && !slotTaken) {
         void runConsolidatedMaintenance(chat, branch, card, spicyFlag, memDue, sumDue);
         return;
       }
@@ -1704,9 +1943,10 @@ function StudioShell() {
 
     const memories = await db.memories.where('chat_id').equals(chat.id).toArray();
     const freshBooks = await db.lorebooks.toArray();
-    const memorySimilarity = await recallSimilarity(settings.advanced.semantic_memory === true, memories, historyBranch, chat.scan_depth);
+    const { memorySimilarity, memoryRecallOverride } = await recallForTurn(chat, memories, historyBranch);
     const assembled = assemblePromptMessages({
       memorySimilarity,
+      memoryRecallOverride,
       card,
       chat,
       branchMessages: historyBranch,
@@ -2143,6 +2383,9 @@ function StudioShell() {
         freshChat = await applyScenePresence(card, freshChat, newBranch);
       }
 
+      // Extension event: the assistant reply is done. Every send/regenerate/continue
+      // path shares streamAssistantTurn, so this one spot covers them all.
+      emitEvent('reply.finished', freshChat, { chatId: chat.id, messageId: finalizedMsg.id });
       runAutoMaintenance(freshChat, newBranch, card, spicyFlag);
 
       // Scene images: fixed cadence (per chat) and/or AI-directed (opt-in in Advanced settings).
@@ -2246,6 +2489,7 @@ function StudioShell() {
 
     await db.messages.put(userMsg);
     await db.chats.put(updatedChat);
+    emitEvent('message.added', updatedChat, { chatId: activeChat.id, messageId: userMsg.id, role: 'user' });
 
     await streamAssistantTurn(updatedChat, activeCard, [...branchMessages, userMsg], userMsg.id, {
       respondAs,
@@ -2310,9 +2554,10 @@ function StudioShell() {
     }
     const memories = await db.memories.where('chat_id').equals(activeChat.id).toArray();
     const freshBooks = await db.lorebooks.toArray();
-    const memorySimilarity = await recallSimilarity(settings.advanced.semantic_memory === true, memories, history, activeChat.scan_depth);
+    const { memorySimilarity, memoryRecallOverride } = await recallForTurn(activeChat, memories, history);
     const assembled = assemblePromptMessages({
       memorySimilarity,
+      memoryRecallOverride,
       card,
       chat: activeChat,
       branchMessages: history,
@@ -2579,6 +2824,12 @@ function StudioShell() {
       updated_at: Date.now(),
       ...(prev?.banned_hits ? { banned_hits: stillBanned.length > 0 ? stillBanned : undefined } : {}),
     });
+    if (prev) {
+      emitEvent('message.edited', chats.find((c) => c.id === prev.chat_id) ?? null, {
+        chatId: prev.chat_id,
+        messageId,
+      });
+    }
     notify({ type: 'success', title: 'Message updated' });
   };
 
@@ -2651,6 +2902,7 @@ function StudioShell() {
     }
 
     await db.messages.bulkDelete(Array.from(toDelete));
+    emitEvent('message.deleted', activeChat, { chatId: activeChat.id, messageId: message.id });
 
     // The story clock follows the branch: deleting the latest reply rewinds it to the last
     // remaining message's time, so the next reply advances from there instead of the deleted one.
@@ -2726,6 +2978,7 @@ function StudioShell() {
       });
       if (staleMemIds.length > 0) await db.memories.bulkDelete(staleMemIds);
     });
+    emitEvent('chat.rewound', activeChat, { chatId: activeChat.id, messageCount: freshBranch.length });
     if (st.progress !== undefined && sceneCard) {
       await db.cards.update(sceneCard.id, {
         persona_progress: { ...(sceneCard.persona_progress ?? {}), [activeChat.persona_id]: st.progress },
@@ -2943,13 +3196,30 @@ function StudioShell() {
     }
     setIsFixingKeywords(true);
     try {
-      const results = await runKeywordFixScan({
-        baseUrl: utility.baseUrl,
-        apiKey: utility.apiKey,
-        model: utility.model,
-        memories: mems.map((m) => ({ id: m.id, content: m.content })),
-        maxOutputTokens: utility.maxOutputTokens,
-      });
+      const result = await slotRunner.runSlot(
+        'memory.keywords',
+        slotCtx(activeChat),
+        {
+          memories: mems.map((m) => ({ id: m.id, content: m.content, keywords: m.keywords })),
+        },
+        () =>
+          runKeywordFixScan({
+            baseUrl: utility.baseUrl,
+            apiKey: utility.apiKey,
+            model: utility.model,
+            memories: mems.map((m) => ({ id: m.id, content: m.content })),
+            maxOutputTokens: utility.maxOutputTokens,
+          }),
+        (v) => {
+          // The validated slot output is a record id -> keywords; keep only this chat's memories.
+          const record = v as Record<string, string[]>;
+          const ids = new Set(mems.map((m) => m.id));
+          return Object.entries(record)
+            .filter(([id]) => ids.has(id))
+            .map(([id, keywords]) => ({ id, keywords }));
+        }
+      );
+      const results = result.value;
       const byId = new Map(results.map((r) => [r.id, r.keywords]));
       const now = Date.now();
       let fixed = 0;
@@ -2965,7 +3235,9 @@ function StudioShell() {
       notify({
         type: 'success',
         title: `Keywords refreshed for ${fixed} of ${mems.length} ${mems.length === 1 ? 'memory' : 'memories'}`,
-        description: 'Distinctive, non-shared trigger keywords re-extracted with the utility model.',
+        description: result.by
+          ? `Done by ${result.by.manifest?.name}.`
+          : 'Distinctive, non-shared trigger keywords re-extracted with the utility model.',
       });
     } catch (err) {
       notify({
@@ -3138,6 +3410,14 @@ function StudioShell() {
         sceneCard && activeChat && void generateLocationBackground(location, source, sceneCard, activeChat, effectiveSpicy)
       }
       onCloseMobile={() => setRightDrawerOpen(false)}
+      extensions={installedExtensions}
+      appSettings={settings}
+      slotOwners={slotOwners}
+      addonNames={addonNames}
+      onOpenAddonSettings={() => {
+        setSettingsTab('addons');
+        setSettingsOpen(true);
+      }}
     />
   );
 
@@ -3178,6 +3458,7 @@ function StudioShell() {
         sceneCard={sceneCard}
         groupCards={activeCast?.group ?? []}
         chat={activeChat}
+        addonNames={addonNames}
         allChatMessages={allChatMessages}
         branchMessages={branchMessages}
         personas={personas}
@@ -3284,6 +3565,7 @@ function StudioShell() {
         <SettingsModal
           settings={settings}
           initialTab={settingsTab}
+          slotOwners={globalSlotOwners}
           onOpenAddon={(id) => {
             setSettingsOpen(false);
             setSettingsTab('text');
@@ -3421,6 +3703,10 @@ function StudioShell() {
           onClose={closeWhatsNew}
         />
       )}
+      <BackgroundAddonHost
+        addons={addons}
+        getOpenChat={() => (activeChatId ? { chatId: activeChatId } : null)}
+      />
     </div>
     </div>
   );
