@@ -13,3 +13,9 @@ export function HandledBy({ owner }: { owner?: SlotOwnerInfo | null }) {
     </span>
   );
 }
+
+/** Display name for a "by X" badge: the installed addon's name, or the id's last segment (reverse-domain) when uninstalled. */
+export function addonName(names: Record<string, string> | undefined, id: string | undefined): string | undefined {
+  if (!id) return undefined;
+  return names?.[id] ?? id.split('.').pop() ?? id;
+}

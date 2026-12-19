@@ -160,6 +160,9 @@ import { useFrozenWhile, useStableList } from './hooks/renderStability';
 /** The phase-1 pipeline slots, for the "Handled by X" markers on built-in controls. */
 const PHASE1_SLOTS = ['summary', 'memory.extract', 'memory.recall', 'memory.embed', 'memory.keywords', 'relations', 'scene.prompt'] as const;
 
+/** Phase-2 slots that also get a marker in the chat UI (threads, clock, plan, lorebook). */
+const MARKER_SLOTS = [...PHASE1_SLOTS, 'threads', 'clock', 'storyPlan.create', 'lorebook.match'] as const;
+
 function StudioShell() {
   const { notify, confirm } = useToast();
 
@@ -448,10 +451,10 @@ function StudioShell() {
     if (inspectorTab === 'addons' && installedExtensions.length === 0) setInspectorTab('story');
   }, [inspectorTab, installedExtensions.length]);
 
-  /** Who handles each phase-1 slot for the active chat (undefined = built-in). */
+  /** Who handles each marked slot for the active chat (undefined = built-in). */
   const slotOwners = useMemo(() => {
     const owners: Partial<Record<string, SlotOwnerInfo>> = {};
-    for (const slot of PHASE1_SLOTS) {
+    for (const slot of MARKER_SLOTS) {
       const provider = resolveSlotProvider(slot, addons, settings, activeChat);
       if (provider) owners[slot] = { id: provider.addon.id, name: provider.addon.manifest?.name ?? provider.addon.id };
     }

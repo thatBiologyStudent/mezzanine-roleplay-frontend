@@ -32,6 +32,7 @@ export interface SpeakerPortrait {
   fallback_avatar_url?: string;
 }
 import { SceneImageCard } from './SceneImageCard';
+import { addonName } from '../addons/HandledBy';
 
 /** One portrait size for every speaker in a prose message: world, character, NPC and persona alike. */
 const MESSAGE_PORTRAIT_SIZE = 'h-20 w-20';
@@ -293,6 +294,14 @@ export const MessageItem = memo(function MessageItem({
                   title="The reply's own time didn't fit the story, so the app corrected the clock. Edit it in the Story tab if it's wrong."
                 >
                   Clock corrected
+                </span>
+              )}
+              {storyTimeEnabled && message.story_time_by && (
+                <span
+                  className="text-[10px] text-[#706D64]"
+                  title="An addon extension set the clock for this reply"
+                >
+                  by {addonName(addonNames, message.story_time_by)}
                 </span>
               )}
               {message.model_used && (

@@ -29,7 +29,7 @@ import {
 } from 'lucide-react';
 import { StoryPlanPanel, type StoryPlanView } from './StoryPlanPanel';
 import { ChatAddonsTab } from '../addons/ChatAddonsTab';
-import { HandledBy, type SlotOwnerInfo } from '../addons/HandledBy';
+import { HandledBy, addonName, type SlotOwnerInfo } from '../addons/HandledBy';
 import type {
   ArtStyle,
   AppSettings,
@@ -889,9 +889,12 @@ export function RightInspector({
 
             <div className="border-t border-[#23232B] pt-4">
               <div className="mb-2 flex items-center justify-between">
-                <h3 className="text-xs font-semibold text-[#CFCBC0]">
-                  Lorebook ({allLoreEntries.length})
-                </h3>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-xs font-semibold text-[#CFCBC0]">
+                    Lorebook ({allLoreEntries.length})
+                  </h3>
+                  <HandledBy owner={slotOwners['lorebook.match']} />
+                </div>
                 <span className="font-mono text-[11px] text-[#706D64] tabular-nums">
                   {matchedLoreIds.length} active
                 </span>
@@ -987,7 +990,10 @@ export function RightInspector({
         {activeTab === 'story' && chat && (
           <div className="space-y-5">
             <div className="space-y-3">
-              <h3 className="text-xs font-semibold text-[#ECEAE4]">Story Time &amp; Pacing</h3>
+              <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+                Story Time &amp; Pacing
+                <HandledBy owner={slotOwners['clock']} />
+              </h3>
               <label className="flex items-start gap-2">
                 <input
                   type="checkbox"
@@ -1144,6 +1150,9 @@ export function RightInspector({
               onSkip={onSkipPlanStep}
               onPush={onPushPlanStep}
               onDrop={onDropPlan}
+              owner={slotOwners['storyPlan.create']}
+              planByAddon={chat.story_plan?.by_addon}
+              addonNames={addonNames}
             />
             {(() => {
               const threads = chat.threads ?? [];
@@ -1178,6 +1187,9 @@ export function RightInspector({
                         {t.status === 'open' ? (t.pinned ? 'Pinned' : forgotten ? 'Forgotten' : 'Open') : t.status}
                       </span>
                     </div>
+                    {t.by_addon && (
+                      <p className="mt-1 text-[10px] text-[#706D64]">by {addonName(addonNames, t.by_addon)}</p>
+                    )}
                     <div className="mt-1.5 flex items-center gap-3 text-[11px]">
                       {t.status === 'open' ? (
                         <>
@@ -1235,6 +1247,7 @@ export function RightInspector({
                   <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
                     <ListTodo className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
                     Story Threads ({open.length} open)
+                    <HandledBy owner={slotOwners['threads']} />
                   </h3>
                   <p className="text-[11px] leading-relaxed text-[#706D64]">
                     Plot hooks the AI opens, settles and drops on its own. The most recently active ones go into the

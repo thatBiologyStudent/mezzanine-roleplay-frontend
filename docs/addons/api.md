@@ -518,13 +518,65 @@ Every slot needs the `pipeline.provide` permission plus the ones listed here.
 | `memory.keywords` | `memories: [{ id, content, keywords }]` | `{ keywords: { [id]: string[] } }` | 120 s |
 | `relations` | `userName`, `worldName`, `people: [{ name, previous }]`, `previousProgress`, `recentTranscript` | `{ relations: { [name]: note } }` (notes max 2000 chars, empty dropped) + `progress?` (max 4000) | 120 s |
 | `scene.prompt` | `moment`, `recentText`, `cast: [{ name, look }]`, `persona`, `location`, `artStyle`, `imageBackend`, `tagBased` | `{ prompt }` (1–4000 chars) + `negativePrompt?` (max 2000), `keepArtStyle?` | 60 s |
+| `threads` | `threads`, `opened`, `resolved`, `dropped`, `reply`, `branchLength`, `maxOpen` | `{ threads: [{ title, status: 'open'\|'resolved'\|'dropped'\|'faded', id?, pinned?, touched_at_msg?, created_at?, updated_at? }] }` | 30 s |
+| `storyPlan.create` | `story`, `questions`, `answers` | `{ premise?, steps: [{ title, detail?, duration?, minutes? }] }` — the host assigns the step ids and timestamps | 120 s |
+| `storyPlan.check` | `plan`, `stepIndex`, `step`, `reply`, `storyTime`, `tagSaysDone`, `pushed` | `{ done: boolean }` | 30 s |
+| `clock` | `previousTime`, `taggedTime`, `reply`, `opening` | `{ time }` — a StoryTime (`{ month, day, weekday, time }`) or null | 30 s |
+| `discovery` | `reply`, `context?`, `knownNames`, `knownPlaces`, `personaName`, `candidates`, `speakers` | `{ npcs: [{ name, desc?, visual? }], places: [{ name, desc? }] }` | 60 s |
+| `presence` | `roster: [{ id, name, active, source: 'card'\|'chat' }]`, `recentText` | `{ changes: [{ id, active }] }` | 10 s |
+| `prompt.block` | `recentText`, `cardName`, `personaName`, `storyTime`, `location` | `{ text }` — trimmed, at most 4000 chars; empty means no block this turn | 5 s |
+| `lorebook.match` | `entries: [{ id, keys, content, enabled, name?, priority?, constant? }]`, `recentText`, `scanDepth` | `{ ids }` — the entry ids that match this turn | 5 s |
 
 Slot permissions besides `pipeline.provide`: `summary`, `memory.extract` and
 `relations` need `chat.read` + `memory.write`; `memory.recall` and
 `memory.embed` need `memory.read`; `memory.keywords` needs `memory.read` +
-`memory.write`; `scene.prompt` needs `chat.read`. When an extension provides
-`memory.embed`, its scores replace the app's meaning scores even when semantic
-memory is off in Settings.
+`memory.write`; `scene.prompt` needs `chat.read`; `threads`,
+`storyPlan.create`, `storyPlan.check`, `clock`, `discovery` and `presence`
+need `chat.read` + `memory.write`; `prompt.block` and `lorebook.match` need
+`chat.read` + `prompt.write`. When an extension provides `memory.embed`, its
+scores replace the app's meaning scores even when semantic memory is off in
+Settings.
+
+**One provider or many:** every slot above except `prompt.block` is a
+*replace* slot — one addon is in charge, and when several installed extensions
+declare it the user's pick in Settings → Addons wins (otherwise the earliest
+install). `prompt.block` is an *extend* slot: all active providers run (in the
+user's order, then install order) and each contributes its own headed section
+to the prompt.
+
+**What the host validates:** a wrong shape means the built-in fallback for
+that call. Beyond the general cleaning above:
+
+- `threads` — each thread needs a non-empty `title` and a `status` of
+  `open`, `resolved`, `dropped` or `faded`; `id` (string), `pinned` (boolean)
+  and the timestamps must be well-typed when present. An id that matches an
+  existing thread updates it; a new id creates a new thread; duplicate ids
+  fail the call. The result is tidied like the app's own: at most `maxOpen`
+  threads stay open, the least active ones fade.
+- `storyPlan.create` — the host runs the plan through its own parser: steps
+  need non-empty titles (at most 7 are kept), `minutes` fills in from
+  `duration` when missing or unusable, `premise` falls back to the first
+  step's title. Fewer than 2 usable steps fails the call.
+- `storyPlan.check` — `done` must be a boolean. With a provider, `done` decides whether the reply
+  advances the step; the built-in fallback additionally applies the app's own acceptance check.
+- `clock` — `time` must be a valid StoryTime (`month` and `weekday` strings,
+  finite `day` number, `time` string) or null; anything else fails the call.
+- `discovery` — expects `npcs` and `places` arrays; entries need names longer
+  than one character, and a name that does not appear in the reply is dropped
+  (guards against invented entries). Speakers already in the scene are always
+  kept.
+- `presence` — each change needs a string `id` and boolean `active`; changes
+  naming an id that is not on the roster are dropped at the call site.
+- `prompt.block` — `text` is trimmed and cut to 4000 chars; an empty text
+  contributes nothing rather than failing. A failing or invalid provider only
+  skips its own section.
+- `lorebook.match` — ids must be strings; unknown ids (not among the `entries`
+  sent to you) and duplicates are dropped, and your order is kept.
+
+**Spicy Mode opt-in:** in a chat where Spicy Mode is in effect, an extension
+the user has not opted in (Settings → Addons) is treated as off for that chat:
+its slots fall back to the built-in step, it gets no events, and its chat and
+memory calls for that chat fail with `not_found`.
 
 ### Events
 
