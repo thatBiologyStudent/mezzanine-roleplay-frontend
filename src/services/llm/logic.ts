@@ -602,15 +602,24 @@ export function parseStoryTimeTag(attrs: Record<string, string>): StoryTime | nu
 
 /**
  * Order two in-story times: -1 when `a` is before `b`. Months and weekdays compare by the
- * canonical name order; an unknown name sorts after all known ones, so it never reads as
- * "before" a known time unless day or clock time says so.
+ * canonical name order; an unknown name sorts after all known ones. Two different unknown
+ * months use the forward-diff convention instead of guessing a lexical order.
  */
 export function compareStoryTime(a: StoryTime, b: StoryTime): number {
   const monthIndex = (m: string) => {
     const i = MONTH_NAMES.findIndex((n) => n.toLowerCase() === m.trim().toLowerCase());
     return i >= 0 ? i : MONTH_NAMES.length;
   };
-  const byMonth = monthIndex(a.month) - monthIndex(b.month);
+  const aMonth = monthIndex(a.month);
+  const bMonth = monthIndex(b.month);
+  if (
+    aMonth === MONTH_NAMES.length &&
+    bMonth === MONTH_NAMES.length &&
+    a.month.trim().toLowerCase() !== b.month.trim().toLowerCase()
+  ) {
+    return -Math.sign(storyTimeDiffMinutes(a, b));
+  }
+  const byMonth = aMonth - bMonth;
   if (byMonth !== 0) return byMonth;
   if (a.day !== b.day) return a.day - b.day;
   return timeToMinutes(a.time) - timeToMinutes(b.time);
@@ -623,6 +632,7 @@ export const STORY_TIME_INSTRUCTION =
   'Move the clock as far as the reply\'s events take: an exchange of dialogue is a few minutes. When the reply ' +
   'passes over an uneventful stretch (the hour on the road after a fight, a wait, the walk home, a night\'s sleep), ' +
   'say so briefly in the prose ("An hour later…", "By the time they reach the gate…") and move the clock by that much. ' +
+  'A day starts at midnight: once the clock is past 00:00, a night\'s sleep ends on that same date, not the one after. ' +
   'Never move the time backwards and never repeat an earlier one.';
 
 /** Where the clock starts when a card sets no start time: January - Day 1 - Monday - 12:00. */
@@ -641,15 +651,12 @@ export const STORY_TIME_MAX_JUMP_MINUTES = 6 * 60;
 const TIME_SKIP_CUES = /\b(sleep|slept|sleeping|night|nightfall|dawn|morning|woke|woken|travel|travelled|traveled|journey|hours? later|days? later|weeks? later|next day)\b/i;
 
 /**
- * Approximate minutes between two in-story times (months count as 30 days). For the jump cap only.
+ * Minutes from `a` to `b`, using real month lengths when they are known. Different unknown
+ * months are treated as one forward month transition.
  */
 export function storyTimeDiffMinutes(a: StoryTime, b: StoryTime): number {
-  const monthIndex = (m: string) => {
-    const i = MONTH_NAMES.findIndex((n) => n.toLowerCase() === m.trim().toLowerCase());
-    return i >= 0 ? i : MONTH_NAMES.length;
-  };
-  const dayOfYear = (t: StoryTime) => monthIndex(t.month) * 30 + t.day;
-  return (dayOfYear(b) - dayOfYear(a)) * 24 * 60 + (timeToMinutes(b.time) - timeToMinutes(a.time));
+  const days = storyDaysBetween(a, b) ?? (b.day + Math.max(0, 30 - a.day));
+  return days * 24 * 60 + (timeToMinutes(b.time) - timeToMinutes(a.time));
 }
 
 /**
@@ -692,8 +699,10 @@ export function dayChangeExplained(prev: StoryTime, next: StoryTime, replyText: 
   const b = timeToMinutes(next.time);
   const clockGap = Math.min(Math.abs(a - b), 1440 - Math.abs(a - b));
   if (clockGap <= 120) return false;
-  if (OVERNIGHT_CUES.test(narration)) return isMorningish(next.time);
+  if (OVERNIGHT_CUES.test(narration) && isMorningish(next.time) && jump < 24 * 60) return true;
   if (HOURS_LATER_CUES.test(narration)) return jump <= 18 * 60;
+  const dayJump = storyDaysBetween(prev, next) ?? (next.day + Math.max(0, 30 - prev.day));
+  if (jump > 0 && jump < 24 * 60 && dayJump === 1 && TIME_SKIP_CUES.test(narration)) return true;
   return false;
 }
 
@@ -741,7 +750,7 @@ export function storyTimeConsistent(prev: StoryTime, next: StoryTime): boolean {
 
 /** True when `next` jumps further from `prev` than one conversation turn reasonably takes. */
 export function storyTimeJumpTooLarge(prev: StoryTime, next: StoryTime, replyText: string): boolean {
-  if (compareStoryTime(next, prev) < 0) return true;
+  if (compareStoryTime(prev, next) > 0) return true;
   // A new day needs the reply to say so ("next morning", "they slept"), however small the clock change looks.
   if (storyDateChanged(prev, next)) return !dayChangeExplained(prev, next, replyText);
   const jump = storyTimeDiffMinutes(prev, next);
@@ -807,7 +816,8 @@ export function storyClockPrompt(
         'The day only changes when the narration moves to another day (sleep, "the next morning", a time skip); plans or talk about ' +
         'tomorrow in dialogue do not move it. Otherwise keep the same day ' +
         'and move only the clock. The weekday always moves together with the day. ' +
-        'The clock never goes backwards. Answer with exactly one tag and nothing else:\n' +
+        'The clock never goes backwards. A day starts at midnight: once the clock is past 00:00, a night\'s sleep ends on that same date, not the one after. ' +
+        'Answer with exactly one tag and nothing else:\n' +
         '<story_time month="Month name" day="Day of the month" weekday="Weekday name" time="HH:MM" />',
     },
     {
@@ -833,11 +843,15 @@ export function storyTimeFromCheck(prev: StoryTime, answer: string, replyText?: 
   const attrs: Record<string, string> = {};
   if (tag) for (const m of tag[1].matchAll(/(\w+)\s*=\s*"([^"]*)"/g)) attrs[m[1].toLowerCase()] = m[2];
   const next = tag ? parseStoryTimeTag(attrs) : null;
-  if (!next || compareStoryTime(next, prev) <= 0 || storyTimeDiffMinutes(prev, next) > 60 * 24 * 60) {
+  if (!next || compareStoryTime(prev, next) >= 0 || storyTimeDiffMinutes(prev, next) > 60 * 24 * 60) {
     return advanceStoryTime(prev, STORY_TIME_FALLBACK_MINUTES);
   }
   if (replyText !== undefined && storyDateChanged(prev, next) && !dayChangeExplained(prev, next, replyText)) {
     const clockDiff = (((timeToMinutes(next.time) - timeToMinutes(prev.time)) % 1440) + 1440) % 1440;
+    const narration = narrationOnly(replyText);
+    if (clockDiff > 0 && (TIME_SKIP_CUES.test(narration) || OVERNIGHT_CUES.test(narration))) {
+      return advanceStoryTime(prev, clockDiff);
+    }
     // A clock that went "back" (12:30 → 09:00) with no new day can't be right either: a few minutes on.
     return advanceStoryTime(prev, clockDiff > 0 && clockDiff <= STORY_TIME_MAX_JUMP_MINUTES ? clockDiff : STORY_TIME_FALLBACK_MINUTES);
   }
@@ -1406,12 +1420,14 @@ export interface RankedMemory {
 /** Why a memory goes with the next reply, for the Memory tab's recall log. */
 export interface RecallEntry {
   id: string;
-  via: 'pinned' | RankedMemory['via'];
+  via: 'pinned' | RankedMemory['via'] | 'addon';
   keywordHit: boolean;
   similarity?: number;
   /** The ranking score (0–1): the word share alone, or half words and half meaning when the model ran. */
   score?: number;
   words?: number;
+  /** Why an addon extension chose this memory (memory.recall slot). */
+  reason?: string;
 }
 
 export interface MemoryRecall {
@@ -1599,6 +1615,54 @@ export function recallMemories(
   };
 }
 
+/** An addon extension's pick for this turn (the memory.recall slot override). */
+export interface MemoryRecallOverride {
+  ids: string[];
+  reasons?: Record<string, string>;
+  /** The addon id that made the pick. */
+  by: string;
+}
+
+/**
+ * The memories a reply gets when an addon extension chose them (memory.recall slot):
+ * every pinned one, plus the override's ids that exist in `memories`, at most `limit`
+ * non-pinned ones, kept in stored order. Unknown or duplicate ids are dropped; pinned
+ * ids in the override are already covered by the pinned entries.
+ */
+export function recallMemoriesFromIds(
+  memories: MemoryEntry[],
+  override: MemoryRecallOverride,
+  limit: number = DEFAULT_MEMORY_LIMIT,
+  similarity?: Map<string, number>
+): MemoryRecall {
+  const byId = new Map(memories.map((m) => [m.id, m]));
+  const valid = [...new Set(override.ids)].filter((id) => {
+    const memory = byId.get(id);
+    return memory !== undefined && !memory.pinned;
+  });
+  const kept = valid.slice(0, Math.max(0, limit));
+  const keptSet = new Set(kept);
+  const log: RecallEntry[] = [
+    ...memories.filter((m) => m.pinned).map((m) => ({ id: m.id, via: 'pinned' as const, keywordHit: false, similarity: similarity?.get(m.id) })),
+    ...memories
+      .filter((m) => keptSet.has(m.id))
+      .map((m) => ({
+        id: m.id,
+        via: 'addon' as const,
+        keywordHit: false,
+        similarity: similarity?.get(m.id),
+        reason: override.reasons?.[m.id],
+      })),
+  ];
+  return {
+    // Keep the stored order, so the prompt reads the same from turn to turn.
+    memories: memories.filter((mem) => mem.pinned || keptSet.has(mem.id)),
+    log,
+    overLimit: valid.length - kept.length,
+    usedMeaning: false,
+  };
+}
+
 /** The memories a reply gets: every pinned one, plus the best-ranked others up to the limit. */
 export function matchMemories(
   memories: MemoryEntry[],
@@ -1661,17 +1725,29 @@ export function keywordMatches(keyword: string, corpusStems: Set<string>): boole
   return meaningful.length >= 3 ? found >= meaningful.length - 1 : found === meaningful.length;
 }
 
+/** The lorebook candidate list shared by prompt assembly and the addon slot pre-step. */
+export function lorebookCandidates(
+  card: StoryCard,
+  groupCards: StoryCard[],
+  extraLore: LorebookEntry[],
+): LorebookEntry[] {
+  return [...card.lorebook, ...groupCards.flatMap((c) => c.lorebook), ...extraLore];
+}
+
+/** The recent message corpus scanned by the built-in lorebook matcher. */
+export function lorebookRecentText(branchMessages: ChatMessage[], scanDepth: number): string {
+  return branchMessages
+    .slice(-Math.max(1, scanDepth))
+    .map((m) => m.content)
+    .join('\n');
+}
+
 export function matchLorebookEntries(
   entries: LorebookEntry[],
   branchMessages: ChatMessage[],
   scanDepth: number
 ): LorebookEntry[] {
-  const depth = Math.max(1, scanDepth);
-  const recentCorpus = branchMessages
-    .slice(-depth)
-    .map((m) => m.content)
-    .join('\n')
-    .toLowerCase();
+  const recentCorpus = lorebookRecentText(branchMessages, scanDepth).toLowerCase();
 
   return entries
     .filter((entry) => {
@@ -1686,10 +1762,38 @@ export function matchLorebookEntries(
     .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
 }
 
+/** Resolve an addon's lorebook ids in its order, dropping unknown ids and duplicates. */
+export function lorebookEntriesFromIds(entries: LorebookEntry[], ids: string[]): LorebookEntry[] {
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const seen = new Set<string>();
+  const matched: LorebookEntry[] = [];
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    const entry = byId.get(id);
+    if (!entry) continue;
+    seen.add(id);
+    matched.push(entry);
+  }
+  return matched;
+}
+
 export function replaceMacros(text: string, charName: string, userName: string): string {
   return text
     .replace(/\{\{char\}\}/gi, charName)
     .replace(/\{\{user\}\}/gi, userName);
+}
+
+/** An addon extension's lorebook pick for this turn (lorebook.match slot). */
+export interface LoreMatchOverride {
+  ids: string[];
+  by?: string;
+}
+
+/** One addon's contribution to the addon prompt block. */
+export interface AddonPromptBlock {
+  addonId: string;
+  name: string;
+  text: string;
 }
 
 export interface AssemblePromptInput {
@@ -1723,6 +1827,12 @@ export interface AssemblePromptInput {
   opening?: string;
   /** Meaning similarity of each memory to the scene (semantic recall), when available. */
   memorySimilarity?: Map<string, number>;
+  /** An addon extension chose the recalled memories this turn (memory.recall slot). */
+  memoryRecallOverride?: MemoryRecallOverride;
+  /** An addon extension chose the lorebook entries this turn (lorebook.match slot). */
+  loreMatchOverride?: LoreMatchOverride;
+  /** Contributions from every active prompt.block provider, in provider order. */
+  addonBlocks?: AddonPromptBlock[];
 }
 
 export interface AssembledPromptResult {
@@ -1795,18 +1905,16 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
       : '';
   const scenarioText = openingScenario || card.scenario;
 
-  const matchedLore = matchLorebookEntries(
-    [...card.lorebook, ...groupCards.flatMap((c) => c.lorebook), ...extraLore],
-    branchMessages,
-    chat.scan_depth
-  );
-  const recall = recallMemories(memories, branchMessages, chat.scan_depth, chat.memory_limit ?? DEFAULT_MEMORY_LIMIT, input.memorySimilarity);
+  const loreCandidates = lorebookCandidates(card, groupCards, extraLore);
+  const matchedLore = input.loreMatchOverride
+    ? lorebookEntriesFromIds(loreCandidates, input.loreMatchOverride.ids)
+    : matchLorebookEntries(loreCandidates, branchMessages, chat.scan_depth);
+  const recall = input.memoryRecallOverride
+    ? recallMemoriesFromIds(memories, input.memoryRecallOverride, chat.memory_limit ?? DEFAULT_MEMORY_LIMIT, input.memorySimilarity)
+    : recallMemories(memories, branchMessages, chat.scan_depth, chat.memory_limit ?? DEFAULT_MEMORY_LIMIT, input.memorySimilarity);
   const matchedMems = recall.memories;
   /** What NPC and location keywords are looked for in: the same recent messages as lorebooks. */
-  const recentText = branchMessages
-    .slice(-Math.max(1, chat.scan_depth))
-    .map((m) => m.content)
-    .join('\n');
+  const recentText = lorebookRecentText(branchMessages, chat.scan_depth);
 
   const renderBlock = (id: PromptBlockSetting['id']): string[] => {
     switch (id) {
@@ -1941,6 +2049,10 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
         return spicyAppendix && spicyAppendix.trim()
           ? [`## Narrative Directive\n${macro(spicyAppendix.trim())}`]
           : [];
+      case 'addons':
+        return (input.addonBlocks ?? [])
+          .filter((block) => block.text.trim().length > 0)
+          .map((block) => `## ${block.name}\n${block.text}`);
       case 'summary': {
         const parts = chat.rolling_summary.trim()
           ? [`## Story So Far (Rolling Summary)\n${chat.rolling_summary.trim()}`]

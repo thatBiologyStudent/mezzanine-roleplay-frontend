@@ -7,17 +7,87 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 /// The addon API version this Mezzanine implements.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
-/// Permissions that exist in API version 1. Anything else is an error.
-pub const KNOWN_PERMISSIONS: [&str; 6] = [
+/// Permissions that exist in API version 1 and 2. Anything else is an error.
+pub const KNOWN_PERMISSIONS: [&str; 10] = [
     "llm.chat",
     "images.generate",
     "cards.read",
     "cards.write",
     "personas.read",
     "chat.read",
+    "memory.read",
+    "memory.write",
+    "pipeline.provide",
+    "prompt.write",
 ];
+
+/// Slots a background addon can provide (API v2). Each needs `pipeline.provide`
+/// plus the permissions from [`slot_permissions`].
+pub const KNOWN_SLOTS: [&str; 24] = [
+    "summary",
+    "memory.extract",
+    "memory.recall",
+    "memory.embed",
+    "memory.keywords",
+    "relations",
+    "scene.prompt",
+    "threads",
+    "storyPlan.create",
+    "storyPlan.check",
+    "clock",
+    "discovery",
+    "presence",
+    "prompt.block",
+    "lorebook.match",
+    "speaker.pick",
+    "impersonate",
+    "scene.trigger",
+    "backdrop.prompt",
+    "reply.post",
+    "prompt.final",
+    "card.assist",
+    "world.convert",
+    "import.format",
+];
+
+/// Events a background addon can subscribe to (API v2).
+pub const KNOWN_EVENTS: [&str; 8] = [
+    "chat.opened",
+    "message.added",
+    "reply.finished",
+    "message.edited",
+    "message.deleted",
+    "chat.rewound",
+    "summary.updated",
+    "memories.changed",
+];
+
+/// The permissions a slot needs besides `pipeline.provide`.
+pub fn slot_permissions(slot: &str) -> &'static [&'static str] {
+    match slot {
+        "summary" | "memory.extract" => &["chat.read", "memory.write"],
+        "memory.recall" | "memory.embed" => &["memory.read"],
+        "memory.keywords" => &["memory.read", "memory.write"],
+        "relations" => &["chat.read", "memory.write"],
+        "scene.prompt" => &["chat.read"],
+        "threads" | "storyPlan.create" | "storyPlan.check" | "clock" | "discovery" | "presence" => {
+            &["chat.read", "memory.write"]
+        }
+        "prompt.block" | "lorebook.match" => &["chat.read", "prompt.write"],
+        "speaker.pick" | "impersonate" | "scene.trigger" | "backdrop.prompt" => &["chat.read"],
+        "reply.post" | "prompt.final" => &["chat.read", "prompt.write"],
+        "card.assist" => &["cards.read"],
+        "world.convert" => &["chat.read", "memory.read", "cards.read"],
+        "import.format" => &[],
+        _ => &[],
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 fn default_entry() -> String {
     "index.html".to_string()
@@ -47,6 +117,53 @@ pub struct Manifest {
     pub contributes: Contributes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
+    /// API v2: a background addon the host can call slots on and send events to.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub background: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
+    /// Settings Mezzanine renders itself (API v2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<SettingDecl>,
+}
+
+/// One setting an extension declares; Mezzanine renders the control itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingDecl {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<SettingOption>,
+    #[serde(rename = "maxLength", default, skip_serializing_if = "Option::is_none")]
+    pub max_length: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingOption {
+    pub value: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,6 +201,7 @@ pub struct CardActionContribution {
 pub struct PermissionDiff {
     pub added_permissions: Vec<String>,
     pub added_network: Vec<String>,
+    pub added_slots: Vec<String>,
 }
 
 pub fn permission_diff(old: &Manifest, new: &Manifest) -> PermissionDiff {
@@ -98,6 +216,12 @@ pub fn permission_diff(old: &Manifest, new: &Manifest) -> PermissionDiff {
             .network
             .iter()
             .filter(|h| !old.network.contains(h))
+            .cloned()
+            .collect(),
+        added_slots: new
+            .slots
+            .iter()
+            .filter(|s| !old.slots.contains(s))
             .cloned()
             .collect(),
     }
@@ -166,7 +290,7 @@ impl Manifest {
                 self.version
             ));
         }
-        if self.api_version != API_VERSION {
+        if !(1..=API_VERSION).contains(&self.api_version) {
             return Err("This addon needs a newer Mezzanine.".to_string());
         }
         if let Some(min) = &self.min_mezzanine {
@@ -190,8 +314,190 @@ impl Manifest {
         if let Some(icon) = &self.icon {
             validate_relative_path(icon, "icon")?;
         }
+        self.validate_extensions()?;
         Ok(())
     }
+
+    /// API v2 extension rules: background addons, slots, events and settings.
+    fn validate_extensions(&self) -> Result<(), String> {
+        if (self.background
+            || !self.slots.is_empty()
+            || !self.events.is_empty()
+            || !self.settings.is_empty())
+            && self.api_version < 2
+        {
+            return Err(
+                "Set apiVersion to 2 to use background, slots, events or settings.".to_string(),
+            );
+        }
+        if (!self.slots.is_empty() || !self.events.is_empty()) && !self.background {
+            return Err("Slots and events need \"background\": true.".to_string());
+        }
+        self.validate_slots()?;
+        self.validate_events()?;
+        self.validate_settings()
+    }
+
+    fn validate_slots(&self) -> Result<(), String> {
+        let mut seen = std::collections::HashSet::new();
+        for slot in &self.slots {
+            if !KNOWN_SLOTS.contains(&slot.as_str()) {
+                return Err(format!("Unknown slot \"{slot}\"."));
+            }
+            if !seen.insert(slot) {
+                return Err(format!("Duplicate slot \"{slot}\"."));
+            }
+            let needed = std::iter::once("pipeline.provide")
+                .chain(slot_permissions(slot).iter().copied());
+            for permission in needed {
+                if !self.permissions.iter().any(|p| p == permission) {
+                    return Err(format!(
+                        "The slot \"{slot}\" needs the permission \"{permission}\"."
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_events(&self) -> Result<(), String> {
+        for event in &self.events {
+            if !KNOWN_EVENTS.contains(&event.as_str()) {
+                return Err(format!("Unknown event \"{event}\"."));
+            }
+            let mut needed = vec!["chat.read"];
+            if matches!(event.as_str(), "summary.updated" | "memories.changed") {
+                needed.push("memory.read");
+            }
+            for permission in needed {
+                if !self.permissions.iter().any(|p| p == permission) {
+                    return Err(format!(
+                        "The event \"{event}\" needs the permission \"{permission}\"."
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_settings(&self) -> Result<(), String> {
+        if self.settings.len() > 50 {
+            return Err("Too many settings (max 50).".to_string());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for decl in &self.settings {
+            if !seen.insert(&decl.id) {
+                return Err(format!("Duplicate setting id \"{}\".", decl.id));
+            }
+            validate_setting(decl, &self.slots)?;
+        }
+        Ok(())
+    }
+}
+
+/// One setting declaration: id/label shape, known kind, and kind-specific rules.
+fn validate_setting(decl: &SettingDecl, slots: &[String]) -> Result<(), String> {
+    let id = &decl.id;
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+    {
+        return Err(format!(
+            "Invalid setting id \"{id}\" (1-64 characters: letters, digits, . _ -)."
+        ));
+    }
+    if decl.label.is_empty() || decl.label.chars().count() > 80 {
+        return Err(format!(
+            "Setting \"{id}\" needs a label of at most 80 characters."
+        ));
+    }
+    const KINDS: [&str; 6] = [
+        "boolean",
+        "number",
+        "select",
+        "text",
+        "textarea",
+        "connection",
+    ];
+    if !KINDS.contains(&decl.kind.as_str()) {
+        return Err(format!(
+            "Setting \"{id}\" has unknown type \"{}\".",
+            decl.kind
+        ));
+    }
+    // A default must have the JSON type matching the kind.
+    if let Some(default) = &decl.default {
+        let (ok, expected) = match decl.kind.as_str() {
+            "boolean" => (default.is_boolean(), "boolean"),
+            "number" => (default.is_number(), "number"),
+            _ => (default.is_string(), "string"),
+        };
+        if !ok {
+            return Err(format!("Setting \"{id}\" default must be a {expected}."));
+        }
+    }
+    if let Some(scope) = &decl.scope {
+        if scope != "global" && scope != "chat" {
+            return Err(format!(
+                "Setting \"{id}\" scope must be \"global\" or \"chat\"."
+            ));
+        }
+    }
+    if let Some(slot) = &decl.slot {
+        if !slots.contains(slot) {
+            return Err(format!(
+                "Setting \"{id}\" refers to unknown slot \"{slot}\"."
+            ));
+        }
+    }
+    match decl.kind.as_str() {
+        "number" => {
+            if let (Some(min), Some(max)) = (decl.min, decl.max) {
+                if min > max {
+                    return Err(format!("Setting \"{id}\" min must not exceed max."));
+                }
+            }
+            if let Some(n) = decl.default.as_ref().and_then(|d| d.as_f64()) {
+                if decl.min.is_some_and(|min| n < min) || decl.max.is_some_and(|max| n > max) {
+                    return Err(format!("Setting \"{id}\" default is outside min..max."));
+                }
+            }
+        }
+        "select" => {
+            if decl.options.is_empty() {
+                return Err(format!(
+                    "Setting \"{id}\" of type select needs at least one option."
+                ));
+            }
+            if let Some(default) = decl.default.as_ref().and_then(|d| d.as_str()) {
+                if !decl.options.iter().any(|o| o.value == default) {
+                    return Err(format!(
+                        "Setting \"{id}\" default must be one of the option values."
+                    ));
+                }
+            }
+        }
+        "text" | "textarea" => {
+            if let Some(max_length) = decl.max_length {
+                if !(1..=10000).contains(&max_length) {
+                    return Err(format!(
+                        "Setting \"{id}\" maxLength must be between 1 and 10000."
+                    ));
+                }
+            }
+        }
+        "connection" => {
+            if !matches!(decl.connection.as_deref(), Some("text") | Some("image")) {
+                return Err(format!(
+                    "Setting \"{id}\" of type connection needs connection \"text\" or \"image\"."
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// `^[a-z0-9]+(\.[a-z0-9-]+)+$`, at most 100 characters.
@@ -358,10 +664,17 @@ mod tests {
     #[test]
     fn api_version_rules() {
         let mut m = good();
-        m.api_version = 2;
-        assert!(expect_err(&m, "0.3.2").contains("newer Mezzanine"));
-        m.api_version = 1;
-        assert!(m.validate("0.3.2").is_ok());
+        for bad in [0, 3, 99] {
+            m.api_version = bad;
+            assert!(
+                expect_err(&m, "0.3.2").contains("newer Mezzanine"),
+                "apiVersion {bad} should fail"
+            );
+        }
+        for ok in [1, 2] {
+            m.api_version = ok;
+            assert!(m.validate("0.3.2").is_ok(), "apiVersion {ok} should pass");
+        }
     }
 
     #[test]
@@ -466,11 +779,402 @@ mod tests {
         let mut new = good();
         new.permissions = vec!["llm.chat".to_string(), "cards.write".to_string()];
         new.network = vec!["api.example.com".to_string(), "new.example.com".to_string()];
+        new.api_version = 2;
+        new.background = true;
+        new.slots = vec!["summary".to_string()];
         let diff = permission_diff(&old, &new);
         assert_eq!(diff.added_permissions, vec!["cards.write".to_string()]);
         assert_eq!(diff.added_network, vec!["new.example.com".to_string()]);
+        assert_eq!(diff.added_slots, vec!["summary".to_string()]);
         // Same rights: empty diff (installs silently).
         let same = permission_diff(&old, &old.clone());
-        assert!(same.added_permissions.is_empty() && same.added_network.is_empty());
+        assert!(
+            same.added_permissions.is_empty()
+                && same.added_network.is_empty()
+                && same.added_slots.is_empty()
+        );
+    }
+
+    /// A valid API v2 extension manifest: background addon with one slot,
+    /// one event and a couple of settings.
+    fn extension() -> Manifest {
+        serde_json::from_str(
+            r#"{
+                "id": "com.example.ext",
+                "name": "Ext",
+                "version": "1.0.0",
+                "apiVersion": 2,
+                "author": "thatBio",
+                "background": true,
+                "permissions": ["chat.read", "memory.read", "memory.write", "pipeline.provide"],
+                "slots": ["summary", "memory.recall"],
+                "events": ["chat.opened", "summary.updated"],
+                "settings": [
+                    {
+                        "id": "mode",
+                        "label": "Mode",
+                        "type": "select",
+                        "default": "fast",
+                        "options": [
+                            { "value": "fast", "label": "Fast" },
+                            { "value": "thin", "label": "Thin" }
+                        ]
+                    },
+                    {
+                        "id": "temperature",
+                        "label": "Temperature",
+                        "type": "number",
+                        "min": 0,
+                        "max": 2,
+                        "step": 0.1,
+                        "default": 1.5
+                    },
+                    { "id": "notes", "label": "Notes", "type": "textarea", "maxLength": 2000 },
+                    { "id": "enabled", "label": "Enabled", "type": "boolean", "default": true },
+                    {
+                        "id": "avatar",
+                        "label": "Avatar",
+                        "type": "connection",
+                        "connection": "image"
+                    }
+                ]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn extension_manifest_passes() {
+        assert!(extension().validate("0.3.2").is_ok());
+        // Old manifests serialize unchanged: no extension fields when empty.
+        let value = serde_json::to_value(good()).unwrap();
+        for key in ["background", "slots", "events", "settings"] {
+            assert!(value.get(key).is_none(), "{key} should be skipped");
+        }
+    }
+
+    #[test]
+    fn extensions_require_api_version_2() {
+        let mut m = extension();
+        m.api_version = 1;
+        assert!(
+            expect_err(&m, "0.3.2")
+                .contains("Set apiVersion to 2 to use background, slots, events or settings.")
+        );
+    }
+
+    #[test]
+    fn slots_need_background() {
+        let mut m = extension();
+        m.background = false;
+        assert!(expect_err(&m, "0.3.2").contains("Slots and events need \"background\": true."));
+        // Events alone need it too.
+        let mut m = extension();
+        m.background = false;
+        m.slots = vec![];
+        assert!(expect_err(&m, "0.3.2").contains("Slots and events need \"background\": true."));
+    }
+
+    #[test]
+    fn slot_needs_pipeline_provide() {
+        let mut m = extension();
+        m.permissions = m
+            .permissions
+            .iter()
+            .filter(|p| p.as_str() != "pipeline.provide")
+            .cloned()
+            .collect();
+        assert!(
+            expect_err(&m, "0.3.2")
+                .contains("The slot \"summary\" needs the permission \"pipeline.provide\".")
+        );
+    }
+
+    #[test]
+    fn slot_needs_its_permissions() {
+        let mut m = extension();
+        m.permissions = m
+            .permissions
+            .iter()
+            .filter(|p| p.as_str() != "memory.write")
+            .cloned()
+            .collect();
+        assert!(
+            expect_err(&m, "0.3.2")
+                .contains("The slot \"summary\" needs the permission \"memory.write\".")
+        );
+    }
+
+    #[test]
+    fn phase_two_slots_validate_their_permissions() {
+        let mut m = extension();
+        m.slots = vec![
+            "threads".to_string(),
+            "storyPlan.create".to_string(),
+            "storyPlan.check".to_string(),
+            "clock".to_string(),
+            "discovery".to_string(),
+            "presence".to_string(),
+            "prompt.block".to_string(),
+            "lorebook.match".to_string(),
+        ];
+        m.permissions = vec![
+            "chat.read".to_string(),
+            "memory.read".to_string(),
+            "memory.write".to_string(),
+            "pipeline.provide".to_string(),
+            "prompt.write".to_string(),
+        ];
+        assert!(m.validate("0.3.2").is_ok());
+
+        m.permissions.retain(|p| p != "memory.write");
+        assert!(
+            expect_err(&m, "0.3.2")
+                .contains("The slot \"threads\" needs the permission \"memory.write\".")
+        );
+
+        let mut prompt = extension();
+        prompt.slots = vec!["prompt.block".to_string()];
+        prompt.permissions.retain(|p| p != "prompt.write");
+        assert!(
+            expect_err(&prompt, "0.3.2")
+                .contains("The slot \"prompt.block\" needs the permission \"prompt.write\".")
+        );
+    }
+
+    #[test]
+    fn phase_three_slots_validate_their_permissions() {
+        for slot in ["speaker.pick", "impersonate", "scene.trigger", "backdrop.prompt"] {
+            let mut m = extension();
+            m.slots = vec![slot.to_string()];
+            m.events.clear();
+            m.permissions = vec![
+                "chat.read".to_string(),
+                "pipeline.provide".to_string(),
+                "prompt.write".to_string(),
+            ];
+            assert!(m.validate("0.3.2").is_ok(), "{slot} should validate");
+            m.permissions.retain(|p| p != "chat.read");
+            assert!(
+                expect_err(&m, "0.3.2").contains(&format!("The slot \"{slot}\" needs the permission \"chat.read\"."))
+            );
+        }
+
+        for slot in ["reply.post", "prompt.final"] {
+            let mut m = extension();
+            m.slots = vec![slot.to_string()];
+            m.events.clear();
+            m.permissions = vec![
+                "chat.read".to_string(),
+                "pipeline.provide".to_string(),
+                "prompt.write".to_string(),
+            ];
+            assert!(m.validate("0.3.2").is_ok(), "{slot} should validate");
+            m.permissions.retain(|p| p != "prompt.write");
+            assert!(
+                expect_err(&m, "0.3.2").contains(&format!("The slot \"{slot}\" needs the permission \"prompt.write\"."))
+            );
+        }
+    }
+
+    #[test]
+    fn phase_four_slots_validate_their_permissions() {
+        let mut card = extension();
+        card.slots = vec!["card.assist".to_string()];
+        card.events.clear();
+        card.permissions = vec![
+            "cards.read".to_string(),
+            "pipeline.provide".to_string(),
+        ];
+        assert!(card.validate("0.3.2").is_ok());
+        card.permissions.retain(|p| p != "cards.read");
+        assert!(
+            expect_err(&card, "0.3.2")
+                .contains("The slot \"card.assist\" needs the permission \"cards.read\".")
+        );
+
+        let mut world = extension();
+        world.slots = vec!["world.convert".to_string()];
+        world.events.clear();
+        world.permissions = vec![
+            "cards.read".to_string(),
+            "chat.read".to_string(),
+            "memory.read".to_string(),
+            "pipeline.provide".to_string(),
+        ];
+        assert!(world.validate("0.3.2").is_ok());
+        world.permissions.retain(|p| p != "memory.read");
+        assert!(
+            expect_err(&world, "0.3.2")
+                .contains("The slot \"world.convert\" needs the permission \"memory.read\".")
+        );
+
+        let mut import = extension();
+        import.slots = vec!["import.format".to_string()];
+        import.events.clear();
+        import.permissions = vec!["pipeline.provide".to_string()];
+        assert!(import.validate("0.3.2").is_ok());
+        import.permissions.clear();
+        assert!(
+            expect_err(&import, "0.3.2")
+                .contains("The slot \"import.format\" needs the permission \"pipeline.provide\".")
+        );
+    }
+
+    #[test]
+    fn unknown_and_duplicate_slots_are_rejected() {
+        let mut m = extension();
+        m.slots = vec!["nonsense".to_string()];
+        assert!(expect_err(&m, "0.3.2").contains("Unknown slot \"nonsense\"."));
+        let mut m = extension();
+        m.slots = vec!["summary".to_string(), "summary".to_string()];
+        assert!(expect_err(&m, "0.3.2").contains("Duplicate slot \"summary\"."));
+    }
+
+    #[test]
+    fn events_need_background_and_permissions() {
+        let mut m = extension();
+        m.background = false;
+        m.slots = vec![];
+        assert!(expect_err(&m, "0.3.2").contains("Slots and events need \"background\": true."));
+
+        let mut m = extension();
+        m.events = vec!["nonsense".to_string()];
+        assert!(expect_err(&m, "0.3.2").contains("Unknown event \"nonsense\"."));
+
+        // Every event needs chat.read (drop the slots first: summary needs it too).
+        let mut m = extension();
+        m.permissions = m
+            .permissions
+            .iter()
+            .filter(|p| p.as_str() != "chat.read")
+            .cloned()
+            .collect();
+        m.slots = vec![];
+        assert!(
+            expect_err(&m, "0.3.2")
+                .contains("The event \"chat.opened\" needs the permission \"chat.read\".")
+        );
+
+        // summary.updated also needs memory.read.
+        let mut m = extension();
+        m.permissions = m
+            .permissions
+            .iter()
+            .filter(|p| p.as_str() != "memory.read")
+            .cloned()
+            .collect();
+        // memory.recall slot needs memory.read first; drop the slots to isolate the event rule.
+        m.slots = vec![];
+        assert!(
+            expect_err(&m, "0.3.2")
+                .contains("The event \"summary.updated\" needs the permission \"memory.read\".")
+        );
+    }
+
+    #[test]
+    fn setting_rules() {
+        // Duplicate id.
+        let mut m = extension();
+        m.settings = vec![
+            serde_json::from_str(r#"{"id":"a","label":"A","type":"boolean"}"#).unwrap(),
+            serde_json::from_str(r#"{"id":"a","label":"B","type":"boolean"}"#).unwrap(),
+        ];
+        assert!(expect_err(&m, "0.3.2").contains("Duplicate setting id \"a\"."));
+
+        // Select default not among the options.
+        let mut m = extension();
+        m.settings = vec![serde_json::from_str(
+            r#"{"id":"s","label":"S","type":"select","default":"c",
+                "options":[{"value":"a","label":"A"},{"value":"b","label":"B"}]}"#,
+        )
+        .unwrap()];
+        assert!(
+            expect_err(&m, "0.3.2")
+                .contains("Setting \"s\" default must be one of the option values.")
+        );
+
+        // Select without options.
+        let mut m = extension();
+        m.settings = vec![serde_json::from_str(r#"{"id":"s","label":"S","type":"select"}"#).unwrap()];
+        assert!(
+            expect_err(&m, "0.3.2").contains("Setting \"s\" of type select needs at least one option.")
+        );
+
+        // Number default out of range.
+        let mut m = extension();
+        m.settings = vec![serde_json::from_str(
+            r#"{"id":"n","label":"N","type":"number","min":0,"max":1,"default":5}"#,
+        )
+        .unwrap()];
+        assert!(
+            expect_err(&m, "0.3.2").contains("Setting \"n\" default is outside min..max.")
+        );
+
+        // min > max.
+        let mut m = extension();
+        m.settings = vec![serde_json::from_str(
+            r#"{"id":"n","label":"N","type":"number","min":5,"max":1}"#,
+        )
+        .unwrap()];
+        assert!(expect_err(&m, "0.3.2").contains("Setting \"n\" min must not exceed max."));
+
+        // Default with the wrong JSON type.
+        let mut m = extension();
+        m.settings = vec![serde_json::from_str(
+            r#"{"id":"b","label":"B","type":"boolean","default":"yes"}"#,
+        )
+        .unwrap()];
+        assert!(expect_err(&m, "0.3.2").contains("Setting \"b\" default must be a boolean."));
+
+        // Bad id, empty label, unknown kind, bad scope, unknown slot ref.
+        for bad in [
+            r#"{"id":"no spaces","label":"A","type":"boolean"}"#,
+            r#"{"id":"a","label":"","type":"boolean"}"#,
+            r#"{"id":"a","label":"A","type":"color"}"#,
+            r#"{"id":"a","label":"A","type":"boolean","scope":"world"}"#,
+            r#"{"id":"a","label":"A","type":"boolean","slot":"summary"}"#,
+        ] {
+            let mut m = extension();
+            m.slots = vec![];
+            m.settings = vec![serde_json::from_str(bad).unwrap()];
+            assert!(m.validate("0.3.2").is_err(), "setting {bad} should fail");
+        }
+
+        // text maxLength out of range; connection must name text or image.
+        let mut m = extension();
+        m.settings = vec![serde_json::from_str(
+            r#"{"id":"t","label":"T","type":"text","maxLength":0}"#,
+        )
+        .unwrap()];
+        assert!(m.validate("0.3.2").is_err());
+        let mut m = extension();
+        m.settings = vec![serde_json::from_str(
+            r#"{"id":"c","label":"C","type":"connection"}"#,
+        )
+        .unwrap()];
+        assert!(m.validate("0.3.2").is_err());
+
+        // Too many settings.
+        let mut m = extension();
+        m.settings = (0..51)
+            .map(|i| SettingDecl {
+                id: format!("s{i}"),
+                label: "S".to_string(),
+                help: None,
+                kind: "boolean".to_string(),
+                default: None,
+                min: None,
+                max: None,
+                step: None,
+                options: vec![],
+                max_length: None,
+                scope: None,
+                section: None,
+                slot: None,
+                connection: None,
+            })
+            .collect();
+        assert!(expect_err(&m, "0.3.2").contains("Too many settings (max 50)."));
     }
 }

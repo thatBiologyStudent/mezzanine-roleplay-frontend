@@ -51,6 +51,7 @@ import { useToast } from '../ui/ToastProvider';
 import { findPromptConflicts, removeConflicts, type PromptConflict } from '../../services/llm/promptConflicts';
 import { PromptConflictReview } from './PromptConflictReview';
 import type { CardActionEntry } from '../../services/addons/contributions';
+import type { AddonSlotHelper } from '../../services/addons/slots';
 
 interface CardEditorModalProps {
   initialCard: StoryCard | null;
@@ -63,6 +64,7 @@ interface CardEditorModalProps {
   /** Actions contributed by enabled addons for this card's type (existing cards only). */
   addonActions?: CardActionEntry[];
   onAddonAction?: (action: CardActionEntry) => void;
+  addonHelper?: AddonSlotHelper;
 }
 
 function createEmptyCard(type: CardType): StoryCard {
@@ -97,6 +99,7 @@ export function CardEditorModal({
   onClose,
   addonActions,
   onAddonAction,
+  addonHelper,
 }: CardEditorModalProps) {
   const { notify, confirm } = useToast();
   const isNew = !initialCard;
@@ -314,16 +317,46 @@ export function CardEditorModal({
         });
         return;
       }
-      let output = await assistCardFieldWithAI({
-        baseUrl: provider.baseUrl,
-        apiKey: provider.apiKey,
-        model: provider.model,
-        card: draft,
-        fieldName: label,
-        currentValue: text,
-        action,
-        formattingRules: settings.advanced?.formatting_rules,
-      });
+      const builtin = () =>
+        assistCardFieldWithAI({
+          baseUrl: provider.baseUrl,
+          apiKey: provider.apiKey,
+          model: provider.model,
+          card: draft,
+          fieldName: label,
+          currentValue: text,
+          action,
+          formattingRules: settings.advanced?.formatting_rules,
+        });
+      let outputBy: string | null = null;
+      let output: string;
+      if (addonHelper) {
+        const result = await addonHelper.run<string>(
+          'card.assist',
+          null,
+          {
+            target: 'card',
+            card: {
+              name: draft.name,
+              type: draft.type,
+              description: draft.description,
+              personality: draft.personality,
+              scenario: draft.scenario,
+              first_mes: draft.first_message,
+            },
+            fieldName: label,
+            currentValue: text,
+            action,
+            formattingRules: settings.advanced?.formatting_rules ?? null,
+          },
+          builtin,
+          (value) => value as string,
+        );
+        output = result.value;
+        outputBy = result.by;
+      } else {
+        output = await builtin();
+      }
       if (!output.trim()) throw new Error('The model returned nothing. Your text was left unchanged.');
       const formattingUnchanged = action === 'fix_formatting' && output.trim() === text.trim();
       if (speakerSections && action !== 'extract_visual') {
@@ -345,7 +378,11 @@ export function CardEditorModal({
           description: 'The model kept the old markup. Try again, or pick a stronger model for card creation.',
         });
       } else {
-        notify({ type: 'success', title: `Updated ${label}`, description: 'Save the card to keep it.' });
+        notify({
+          type: 'success',
+          title: `Updated ${label}${outputBy && addonHelper ? ` (by ${addonHelper.name(outputBy)})` : ''}`,
+          description: 'Save the card to keep it.',
+        });
       }
     } catch (err) {
       notify({

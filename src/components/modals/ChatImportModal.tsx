@@ -30,6 +30,7 @@ import { DROP_RING, useFileDrop } from '../../services/platform/fileDrop';
 import { pickFile } from '../../services/platform/files';
 import type { AppSettings, ChatMessage, ChatSession, StoryCard, UserPersona } from '../../types';
 import { useToast } from '../ui/ToastProvider';
+import type { AddonSlotHelper } from '../../services/addons/slots';
 
 interface ChatImportModalProps {
   cards: StoryCard[];
@@ -40,6 +41,7 @@ interface ChatImportModalProps {
   onImported: (chat: ChatSession, scanBatch?: number) => void;
   /** A file dropped on the app window: loaded straight away. */
   initialFile?: File;
+  addonHelper?: AddonSlotHelper;
 }
 
 const selectCls =
@@ -64,7 +66,7 @@ async function pool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
-export function ChatImportModal({ cards, personas, settings, onClose, onImported, initialFile }: ChatImportModalProps) {
+export function ChatImportModal({ cards, personas, settings, onClose, onImported, initialFile, addonHelper }: ChatImportModalProps) {
   const { notify } = useToast();
   const [fileName, setFileName] = useState('');
   const [rawText, setRawText] = useState('');
@@ -79,11 +81,16 @@ export function ChatImportModal({ cards, personas, settings, onClose, onImported
   const [scan, setScan] = useState(true);
   const [scanBatch, setScanBatch] = useState(50);
   const [progress, setProgress] = useState<string | null>(null);
+  const [addonChat, setAddonChat] = useState<{ chat: ImportedChat; by: string } | null>(null);
   const cancelled = useRef(false);
 
-  const speakers = useMemo(() => (rawText && !isJsonl ? textSpeakers(rawText) : []), [rawText, isJsonl]);
+  const speakers = useMemo(
+    () => (rawText && !isJsonl && !addonChat ? textSpeakers(rawText) : []),
+    [rawText, isJsonl, addonChat],
+  );
 
   const parsed = useMemo((): { chat: ImportedChat | null; error: string } => {
+    if (addonChat) return { chat: addonChat.chat, error: '' };
     if (!rawText) return { chat: null, error: '' };
     try {
       const base = fileName.replace(/\.[^.]+$/, '').replace(/_/g, ' ');
@@ -94,7 +101,7 @@ export function ChatImportModal({ cards, personas, settings, onClose, onImported
     } catch (err) {
       return { chat: null, error: err instanceof Error ? err.message : String(err) };
     }
-  }, [rawText, isJsonl, textUser, fileName]);
+  }, [rawText, isJsonl, textUser, fileName, addonChat]);
   const chat = parsed.chat;
 
   const toFix = useMemo(() => (chat ? chat.messages.filter((m) => needsFormattingFix(m.content)).length : 0), [chat]);
@@ -118,35 +125,56 @@ export function ChatImportModal({ cards, personas, settings, onClose, onImported
   }, [chat, selectedCard]);
 
   const loadFile = async () => {
-    const file = await pickFile('.jsonl,.txt,.json,text/plain,application/json');
+    const accept = addonHelper?.has('import.format', null) ? '' : '.jsonl,.txt,.json,text/plain,application/json';
+    const file = await pickFile(accept);
     if (file) await loadFrom(file);
   };
 
   const loadFrom = async (file: File) => {
     const text = (await file.text()).replace(/^﻿/, '');
-    const jsonl = /\.jsonl?$/i.test(file.name) || text.trimStart().startsWith('{');
     setFileName(file.name);
     setRawText(text);
-    setIsJsonl(jsonl);
+    setAddonChat(null);
     let userName = '';
     let characterName = '';
     let fileTitle = file.name.replace(/\.[^.]+$/, '').replace(/_/g, ' ');
-    if (jsonl) {
-      try {
-        const c = parseJsonlChat(text, fileTitle);
-        userName = c.userName;
-        characterName = c.characterName;
-        fileTitle = c.title;
-      } catch {
-        /* shown by the parse step */
-      }
-    } else {
-      const names = textSpeakers(text);
-      // You are the speaker who matches a persona; otherwise the second most frequent (the
-      // character usually opens and speaks most).
-      userName = names.find((n) => personas.some((p) => norm(p.name) === norm(n))) ?? names[1] ?? names[0] ?? '';
-      characterName = names.find((n) => n !== userName) ?? '';
+    let claimed: { value: ImportedChat; by: string } | null = null;
+    if (addonHelper?.has('import.format', null)) {
+      claimed = await addonHelper.first<ImportedChat>(
+        'import.format',
+        null,
+        { fileName: file.name, text },
+        (value) => value as ImportedChat,
+        { fileName: file.name },
+      );
+    }
+    if (claimed) {
+      setAddonChat({ chat: claimed.value, by: claimed.by });
+      setIsJsonl(true);
+      userName = claimed.value.userName;
+      characterName = claimed.value.characterName;
+      fileTitle = claimed.value.title || fileTitle;
       setTextUser(userName);
+    } else {
+      const jsonl = /\.jsonl?$/i.test(file.name) || text.trimStart().startsWith('{');
+      setIsJsonl(jsonl);
+      if (jsonl) {
+        try {
+          const c = parseJsonlChat(text, fileTitle);
+          userName = c.userName;
+          characterName = c.characterName;
+          fileTitle = c.title;
+        } catch {
+          /* shown by the parse step */
+        }
+      } else {
+        const names = textSpeakers(text);
+        // You are the speaker who matches a persona; otherwise the second most frequent (the
+        // character usually opens and speaks most).
+        userName = names.find((n) => personas.some((p) => norm(p.name) === norm(n))) ?? names[1] ?? names[0] ?? '';
+        characterName = names.find((n) => n !== userName) ?? '';
+        setTextUser(userName);
+      }
     }
     setTitle(fileTitle);
     const card =
@@ -465,6 +493,9 @@ export function ChatImportModal({ cards, personas, settings, onClose, onImported
   }, [initialFile]);
 
   const userCount = chat?.messages.filter((m) => m.role === 'user').length ?? 0;
+  const fileLabel = `${fileName || 'Choose a chat file, or drop it here…'}${
+    addonChat && addonHelper ? ` · Read by ${addonHelper.name(addonChat.by)}` : ''
+  }`;
 
   return (
     <div
@@ -503,7 +534,7 @@ export function ChatImportModal({ cards, personas, settings, onClose, onImported
             className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-[#3A3A46] bg-[#15151B] px-4 py-4 text-sm text-[#ECEAE4] hover:bg-[#1C1C23] disabled:opacity-50"
           >
             <FileUp className="h-4 w-4 text-[#D99B3E]" />
-            {dragging ? 'Drop to load this chat' : fileName || 'Choose a chat file, or drop it here…'}
+            {dragging ? 'Drop to load this chat' : fileLabel}
           </button>
 
           {rawText && !isJsonl && (

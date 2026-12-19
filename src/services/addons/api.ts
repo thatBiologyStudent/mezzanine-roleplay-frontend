@@ -1,5 +1,6 @@
 // Thin invoke wrappers for the addon commands, plus the mzaddon URL helpers.
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { db, normalizeSettings } from '../../db';
 import { isTauriRuntime } from '../platform/http';
 import type { AddonInfo, AddonSource, InspectResult, Manifest, UpdateOutcome } from './types';
 
@@ -42,7 +43,22 @@ export async function discardAddon(token: string): Promise<void> {
 
 export async function removeAddon(id: string): Promise<void> {
   requireTauri();
-  return invoke('addons_remove', { id });
+  await invoke('addons_remove', { id });
+  // Drop the addon's extension state from the app settings: its global setting
+  // values and any slot_owners pick naming it. Chat overrides stay (4b cleans up).
+  const stored = await db.settings.get('app_settings');
+  const settings = normalizeSettings(stored);
+  const ext = settings.addon_extensions;
+  if (!ext || (!ext.values?.[id] && !Object.values(ext.slot_owners ?? {}).includes(id))) return;
+  const values = { ...(ext.values ?? {}) };
+  delete values[id];
+  const slotOwners = Object.fromEntries(
+    Object.entries(ext.slot_owners ?? {}).filter(([, ownerId]) => ownerId !== id),
+  );
+  await db.settings.put({
+    ...settings,
+    addon_extensions: { ...ext, values, slot_owners: slotOwners },
+  });
 }
 
 export async function setAddonEnabled(id: string, enabled: boolean): Promise<void> {

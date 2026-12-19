@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { memorySimilarities, memoryText, sceneChunks, textHash, type VectorStore } from './semantic';
-import { matchMemories, rankMemories, recallMemories, SEMANTIC_MIN } from '../llm/logic';
+import { matchMemories, rankMemories, recallMemories, recallMemoriesFromIds, SEMANTIC_MIN } from '../llm/logic';
 import type { ChatMessage, MemoryEntry } from '../../types';
 
 const memo = (id: string, content: string, keywords: string[] = [], pinned = false): MemoryEntry => ({
@@ -198,4 +198,64 @@ test('meaning counts only above what is typical for the chat', () => {
   const few = memories.slice(0, 2);
   const fewSims = new Map([['bg0', 0.5], ['bg1', 0.48]]);
   assert.deepEqual(rankMemories(few, said('Quiet falls over the yard.'), 4, fewSims).map((r) => r.memory.id), ['bg0', 'bg1']);
+});
+
+test('recallMemoriesFromIds: pinned always in, unknown and duplicate ids dropped, limit and overLimit', () => {
+  const memories = [
+    memo('pin', 'Marius is the chronicler.', [], true),
+    memo('a', 'Bera keeps a honey crock for the porridge.'),
+    memo('b', 'The honey trader in Aunmouth cheated Bera.'),
+    memo('c', 'Daggot fed his guests first and left his own bowl untouched.'),
+  ];
+  const sims = new Map([
+    ['a', 0.5],
+    ['b', 0.3],
+    ['pin', 0.1],
+  ]);
+  const recall = recallMemoriesFromIds(
+    memories,
+    { ids: ['c', 'unknown', 'a', 'a', 'pin'], reasons: { a: 'the crock', c: 'the feeding' }, by: 'com.example.ext' },
+    1,
+    sims
+  );
+  // 'unknown' is dropped, the duplicate collapses, 'pin' is pinned (always in, not limited).
+  assert.deepEqual(recall.memories.map((m) => m.id), ['pin', 'c'], 'pinned plus the one kept id, stored order');
+  assert.equal(recall.overLimit, 1, 'one valid id did not fit under the limit');
+  assert.equal(recall.usedMeaning, false, 'an addon pick is never a meaning ranking');
+  assert.deepEqual(
+    recall.log.map((r) => [r.id, r.via]),
+    [
+      ['pin', 'pinned'],
+      ['c', 'addon'],
+    ]
+  );
+  const addonEntry = recall.log.find((r) => r.id === 'c');
+  assert.equal(addonEntry?.reason, 'the feeding');
+  assert.equal(addonEntry?.keywordHit, false);
+  assert.equal(addonEntry?.similarity, undefined, 'no score for c');
+  assert.equal(recall.log.find((r) => r.id === 'pin')?.similarity, 0.1, 'pinned entries keep their similarity');
+});
+
+test('recallMemoriesFromIds: kept in stored order, reasons and similarity in the log', () => {
+  const memories = [
+    memo('a', 'Bera keeps a honey crock for the porridge.'),
+    memo('b', 'The honey trader in Aunmouth cheated Bera.'),
+    memo('c', 'Daggot fed his guests first and left his own bowl untouched.'),
+  ];
+  const sims = new Map([
+    ['a', 0.4],
+    ['b', 0.6],
+  ]);
+  const recall = recallMemoriesFromIds(memories, { ids: ['c', 'a', 'b'], reasons: { a: 'because a', b: 'because b' }, by: 'x' }, 8, sims);
+  assert.deepEqual(recall.memories.map((m) => m.id), ['a', 'b', 'c'], 'stored order, not the override order');
+  assert.deepEqual(recall.log.map((r) => r.id), ['a', 'b', 'c']);
+  assert.ok(recall.log.every((r) => r.via === 'addon'));
+  assert.equal(recall.log.find((r) => r.id === 'a')?.reason, 'because a');
+  assert.equal(recall.log.find((r) => r.id === 'b')?.similarity, 0.6);
+  assert.equal(recall.log.find((r) => r.id === 'c')?.reason, undefined);
+  assert.equal(recall.overLimit, 0);
+
+  const capped = recallMemoriesFromIds(memories, { ids: ['c', 'a', 'b'], by: 'x' }, 2);
+  assert.deepEqual(capped.memories.map((m) => m.id), ['a', 'c'], 'the first two override ids, in stored order');
+  assert.equal(capped.overLimit, 1);
 });

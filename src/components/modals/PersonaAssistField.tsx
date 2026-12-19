@@ -5,6 +5,7 @@ import { resolveTaskTextModel } from '../../services/llm/presets';
 import type { AppSettings, UserPersona } from '../../types';
 import { useToast } from '../ui/ToastProvider';
 import { PersonaFitDialog } from './PersonaFitDialog';
+import type { AddonSlotHelper } from '../../services/addons/slots';
 
 type Field = 'bio' | 'appearance';
 
@@ -37,6 +38,7 @@ export function PersonaAssistField({
   onSave,
   rows = 2,
   placeholder,
+  addonHelper,
 }: {
   persona: UserPersona;
   field: Field;
@@ -44,6 +46,7 @@ export function PersonaAssistField({
   onSave: (patch: Partial<UserPersona>) => void;
   rows?: number;
   placeholder?: string;
+  addonHelper?: AddonSlotHelper;
 }) {
   const { notify } = useToast();
   const [value, setValue] = useState(persona[field] ?? '');
@@ -84,19 +87,47 @@ export function PersonaAssistField({
     setBusy(true);
     try {
       const provider = resolveTaskTextModel(settings, 'creation', false);
-      const output = await assistCardFieldWithAI({
-        baseUrl: provider.baseUrl,
-        apiKey: provider.apiKey,
-        model: provider.model,
-        card: { name: persona.name, type: 'character', description: field === 'bio' ? '' : persona.bio },
-        fieldName: LABEL[field],
-        currentValue: source,
-        action,
-      });
+      const builtin = () =>
+        assistCardFieldWithAI({
+          baseUrl: provider.baseUrl,
+          apiKey: provider.apiKey,
+          model: provider.model,
+          card: { name: persona.name, type: 'character', description: field === 'bio' ? '' : persona.bio },
+          fieldName: LABEL[field],
+          currentValue: source,
+          action,
+        });
+      let outputBy: string | null = null;
+      let output: string;
+      if (addonHelper) {
+        const result = await addonHelper.run<string>(
+          'card.assist',
+          null,
+          {
+            target: 'persona',
+            card: { name: persona.name, description: persona.bio },
+            fieldName: LABEL[field],
+            currentValue: source,
+            action,
+            formattingRules: settings.advanced?.formatting_rules ?? null,
+          },
+          builtin,
+          (value) => value as string,
+          {},
+          { requireExtra: ['personas.read'] },
+        );
+        output = result.value;
+        outputBy = result.by;
+      } else {
+        output = await builtin();
+      }
       if (!output.trim()) throw new Error('The model returned nothing. Your text was left unchanged.');
       setValue(output);
       onSave({ [field]: output });
-      notify({ type: 'success', title: `Updated ${persona.name}'s ${field}` });
+      notify({
+        type: 'success',
+        title: `Updated ${persona.name}'s ${field}${outputBy && addonHelper ? ` (by ${addonHelper.name(outputBy)})` : ''}`,
+      });
     } catch (err) {
       notify({ type: 'error', title: 'AI Assist failed', description: err instanceof Error ? err.message : String(err) });
     } finally {

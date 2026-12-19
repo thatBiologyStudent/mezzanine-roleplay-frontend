@@ -24,8 +24,9 @@ From `welcome` you get:
 - `mz.addonId` — the manifest id;
 - `mz.permissions` — the permissions the user granted;
 - `mz.network` — the sites the user granted;
-- `mz.apiVersion` — `2` on current Mezzanine, `1` on older hosts. Use
-  `mz.supports(2)` to feature-detect the API v2 calls marked below.
+- `mz.apiVersion` — `3` on current Mezzanine, `2` or `1` on older hosts. Use
+  `mz.supports(2)` / `mz.supports(3)` to feature-detect the API v2 and v3 calls
+  marked below.
 
 The welcome also carries the app's theme; the SDK applies its tokens as CSS
 variables on `<html>` automatically (see [The theme](#the-theme)).
@@ -49,6 +50,8 @@ Responses are not size-capped.
 | `failed` | The call was valid but could not be completed (no model configured, card not found, network error, a capability the connection lacks, …). |
 | `too_large` | The params are over the method's limit (10 MB, or 80 MB for the image and blob methods). |
 | `cancelled` | The call was cancelled via `call.cancel` (the SDK sends this when you pass an `AbortSignal` that aborts). |
+| `timeout` | The host did not get an answer in time (a slot call the addon did not answer within its slot's time limit). |
+| `not_found` | The chat or memory the call named does not exist (or does not belong to that chat). |
 
 ## `mz.llm.chat` — generate text
 
@@ -76,7 +79,8 @@ Params:
 - `temperature?` — number, 0–2.
 - `stream?` — boolean; see below.
 - `task?` — `'creation'` or `'utility'`; picks which of the user's text
-  connections to use.
+  connections to use. API v3 adds `'scene_prompt'`: the model that writes scene
+  image prompts.
 - `connectionId?` (v2) — run on this connection (see
   [`mz.llm.connections`](#mzllmconnections--mzllmmodels--text-connections-and-models-api-v2)).
 - `model?` (v2) — run this model.
@@ -199,6 +203,30 @@ provider model names). Unknown ids fail with `failed` and a clear message.
 Saved models whose connection was removed, and legacy saved models (no linked
 connection) whose own URL/key matches no listed connection, are left out of
 `models`; a legacy model still runs when you pass just its `model` id.
+
+### `mz.llm.taskDefaults` — per-task model defaults (API v3)
+
+Permission: `llm.chat`. Feature-detect with `mz.supports(3)`.
+
+```ts
+const defaults = await mz.llm.taskDefaults();
+// {
+//   chat: { connectionId, model } | null,
+//   chat_spicy: { connectionId, model } | null,
+//   utility: { connectionId, model } | null,
+//   creation: { connectionId, model } | null,
+//   lorebook: { connectionId, model } | null,
+//   scene_prompt: { connectionId, model } | null,
+// }
+```
+
+Each non-null value can be passed to `mz.llm.chat` as `connectionId` and
+`model`. Helper tasks (`utility`, `creation`, `lorebook`, `scene_prompt`)
+resolve with Spicy Mode off; `chat` and `chat_spicy` report their respective
+Default Models choices, but `chat_spicy` is `null` unless the addon has the
+spicy-chat opt-in. `null` means there is no usable model on a listed
+connection. Only connection ids and model names are returned—never URLs or
+keys.
 
 ## `mz.images.generate` — generate an image
 
@@ -446,6 +474,241 @@ const chat = await mz.chat.current();
 ```
 
 `messages` are the last 200 messages in order, on the active branch.
+
+## Extensions (API v3)
+
+An **App** has a page or card buttons and calls the API when you open it. An
+**extension** is a background addon: its manifest sets `"background": true`
+(and `apiVersion: 2`) and declares `slots` and/or `events`. Mezzanine keeps its
+frame alive and calls you — you never open a page.
+
+**The on/off rule:** when an extension is on, it is *in charge* of the slots it
+declares — Mezzanine calls your handler instead of its built-in step. When the
+call fails, times out or returns an invalid output, Mezzanine falls back to the
+built-in step **for that call only**; the next call tries you again. A chat can
+also switch an extension on or off individually (the chat's Addons tab).
+
+`mz.slots.handle(slot, handler)` registers a handler and returns an
+unregister function. Every slot input also carries `chatId` (null when no chat
+is open) and `settings` (your declared settings: defaults plus the stored
+values, with per-chat overrides for chat-scoped ones).
+
+`mz.slots.available()` returns a copy of the slot names this host knows.
+`mz.slots.available(slot)` returns whether it knows that slot. Hosts that do not
+send a slot list return `[]` or `false`; names from newer hosts are preserved.
+
+```ts
+const off = mz.slots.handle('summary', (input) => {
+  // input: { chatId, settings, previousSummary, recentTranscript, maxWords, messageCount }
+  return { summary: summarize(input.previousSummary, input.recentTranscript) };
+});
+// Later, to stop handling the slot: off();
+```
+
+Slot calls that arrive before your handler registers (right after the hello)
+are queued for up to 10 seconds, then answered "No handler for \<slot\>." The
+host validates your output: strings are trimmed and cut to their limits, empty
+items dropped, embed scores clamped to 0–1. A wrong shape means the built-in
+fallback — keep to the shapes below.
+
+Every slot needs the `pipeline.provide` permission plus the ones listed here.
+
+| Slot | Input (beyond `chatId`, `settings`) | Output | Timeout |
+|---|---|---|---|
+| `summary` | `previousSummary`, `recentTranscript`, `maxWords`, `messageCount` | `{ summary }` — 1–20000 chars | 120 s |
+| `memory.extract` | `recentTranscript`, `existingMemories: [{ id, content, keywords }]`, `messageCount` | `{ memories: [{ content (1–4000), keywords? }] }` — max 50; keywords max 20 × 60 chars | 120 s |
+| `memory.recall` | `recentText`, `memories: [{ id, content, keywords, pinned }]`, `limit`, `similarity` (object or null, from `memory.embed`) | `{ ids }` (max 500) + `reasons?` — the app filters the ids against the candidates | 5 s |
+| `memory.embed` | `query` (the recent messages, last 4000 chars), `memories` (non-pinned) | `{ scores: { [id]: number } }` — clamped to 0–1 | 15 s |
+| `memory.keywords` | `memories: [{ id, content, keywords }]` | `{ keywords: { [id]: string[] } }` | 120 s |
+| `relations` | `userName`, `worldName`, `people: [{ name, previous }]`, `previousProgress`, `recentTranscript` | `{ relations: { [name]: note } }` (notes max 2000 chars, empty dropped) + `progress?` (max 4000) | 120 s |
+| `scene.prompt` | `moment`, `recentText`, `cast: [{ name, look }]`, `persona`, `location`, `artStyle`, `imageBackend`, `tagBased` | `{ prompt }` (1–4000 chars) + `negativePrompt?` (max 2000), `keepArtStyle?` | 60 s |
+| `threads` | `threads`, `opened`, `resolved`, `dropped`, `reply`, `branchLength`, `maxOpen` | `{ threads: [{ title, status: 'open'\|'resolved'\|'dropped'\|'faded', id?, pinned?, touched_at_msg?, created_at?, updated_at? }] }` | 30 s |
+| `storyPlan.create` | `story`, `questions`, `answers` | `{ premise?, steps: [{ title, detail?, duration?, minutes? }] }` — the host assigns the step ids and timestamps | 120 s |
+| `storyPlan.check` | `plan`, `stepIndex`, `step`, `reply`, `storyTime`, `tagSaysDone`, `pushed` | `{ done: boolean }` | 30 s |
+| `clock` | `previousTime`, `taggedTime`, `reply`, `opening` | `{ time }` — a StoryTime (`{ month, day, weekday, time }`) or null | 30 s |
+| `discovery` | `reply`, `context?`, `knownNames`, `knownPlaces`, `personaName`, `candidates`, `speakers` | `{ npcs: [{ name, desc?, visual? }], places: [{ name, desc? }] }` | 60 s |
+| `presence` | `roster: [{ id, name, active, source: 'card'\|'chat' }]`, `recentText` | `{ changes: [{ id, active }] }` | 10 s |
+| `prompt.block` | `recentText`, `cardName`, `personaName`, `storyTime`, `location` | `{ text }` — trimmed, at most 4000 chars; empty means no block this turn | 5 s |
+| `lorebook.match` | `entries: [{ id, keys, content, enabled, name?, priority?, constant? }]`, `recentText`, `scanDepth` | `{ ids }` — the entry ids that match this turn | 5 s |
+| `speaker.pick` | `cast: [{ name, active }]`, `recentText`, `personaName`, `location`, `direction` | `{ speaker: string \| null }` — a cast name or null | 10 s |
+| `impersonate` | `draft`, `recentText`, `personaName`, `personaBio` | `{ text }` — 1–4000 chars | 60 s |
+| `scene.trigger` | `assistantCount`, `everyN`, `aiScenePrompt`, `aiEnabled`, `repliesSinceImage`, `hasEarlierImage`, `minGap`, `reply` | `{ illustrate: boolean }` | 10 s |
+| `backdrop.prompt` | `location: { name, description, visualTags }`, `worldVisualTags`, `imageBackend`, `tagBased` | `{ prompt }` (1–2000 chars) + `negativePrompt?` | 60 s |
+| `reply.post` | `text`, `speaker`, `recentText`, `personaName` | `{ text }` — non-empty, at most `max(4 × original length, 2000)` chars | 30 s |
+| `prompt.final` | `messages: [{ role, content }]`, `model`, `spicy` | `{ messages }` — the validated final message list | 10 s |
+| `card.assist` | `target`, `card`, `fieldName`, `currentValue`, `action`, `formattingRules` | `{ text }` — 1–20000 chars | 120 s |
+| `world.convert` | `card`, `characterName`, `personaName`, `sources` | `WorldDraft` — `{ name, premise, rules, npcs, locations }` | 240 s |
+| `import.format` | `fileName`, `text` (text files only) | `{ chat: ImportedChat \| null }` — first non-null chat wins | 30 s |
+
+Slot permissions besides `pipeline.provide`: `summary`, `memory.extract` and
+`relations` need `chat.read` + `memory.write`; `memory.recall` and
+`memory.embed` need `memory.read`; `memory.keywords` needs `memory.read` +
+`memory.write`; `scene.prompt` needs `chat.read`; `threads`,
+`storyPlan.create`, `storyPlan.check`, `clock`, `discovery` and `presence`
+need `chat.read` + `memory.write`; `prompt.block` and `lorebook.match` need
+`chat.read` + `prompt.write`; `speaker.pick`, `impersonate`, `scene.trigger`
+and `backdrop.prompt` need `chat.read`; `reply.post` and `prompt.final` need
+`chat.read` + `prompt.write`; `card.assist` needs `cards.read` (persona
+assists also need `personas.read`); `world.convert` needs `chat.read` +
+`memory.read` + `cards.read`; `import.format` needs no additional permission.
+When an extension provides `memory.embed`, its scores replace the app's meaning
+scores even when semantic memory is off in Settings.
+
+**One provider or many:** every slot above except `prompt.block`, `reply.post`
+and `import.format` is a *replace* slot — one addon is in charge, and when several
+installed extensions declare it the user's pick in Settings → Addons wins
+(otherwise the earliest install). `prompt.block` is an *extend* slot: all active
+providers run in parallel (in the user's order, then install order) and each
+contributes its own headed section to the prompt. `reply.post` is also an
+*extend* slot, but its providers run as a **chain** in that order: each receives
+the previous provider's text, and a failed provider is skipped. `import.format`
+is an *extend*/first-claim slot: providers run in that order, and the first valid
+non-null `chat` wins. Return `{ chat: null }` for files you do not handle; it
+receives text files only.
+
+**What the host validates:** a wrong shape means the built-in fallback for
+that call. Beyond the general cleaning above:
+
+- `threads` — each thread needs a non-empty `title` and a `status` of
+  `open`, `resolved`, `dropped` or `faded`; `id` (string), `pinned` (boolean)
+  and the timestamps must be well-typed when present. An id that matches an
+  existing thread updates it; a new id creates a new thread; duplicate ids
+  fail the call. The result is tidied like the app's own: at most `maxOpen`
+  threads stay open, the least active ones fade.
+- `storyPlan.create` — the host runs the plan through its own parser: steps
+  need non-empty titles (at most 7 are kept), `minutes` fills in from
+  `duration` when missing or unusable, `premise` falls back to the first
+  step's title. Fewer than 2 usable steps fails the call.
+- `storyPlan.check` — `done` must be a boolean. With a provider, `done` decides whether the reply
+  advances the step; the built-in fallback additionally applies the app's own acceptance check.
+- `clock` — `time` must be a valid StoryTime (`month` and `weekday` strings,
+  finite `day` number, `time` string) or null; anything else fails the call.
+- `discovery` — expects `npcs` and `places` arrays; entries need names longer
+  than one character, and a name that does not appear in the reply is dropped
+  (guards against invented entries). Speakers already in the scene are always
+  kept.
+- `presence` — each change needs a string `id` and boolean `active`; changes
+  naming an id that is not on the roster are dropped at the call site.
+- `prompt.block` — `text` is trimmed and cut to 4000 chars; an empty text
+  contributes nothing rather than failing. A failing or invalid provider only
+  skips its own section.
+- `lorebook.match` — ids must be strings; unknown ids (not among the `entries`
+  sent to you) and duplicates are dropped, and your order is kept.
+- `speaker.pick` — `speaker` may be null. Otherwise it must match a cast name
+  case-insensitively; the host returns the cast's exact spelling. An unknown
+  name fails the call and uses the built-in choice.
+- `impersonate` — `text` is trimmed, must be non-empty and is capped at 4000
+  chars. A provider result is not streamed; if you abort while it runs, the
+  draft is left alone.
+- `scene.trigger` — `illustrate` must be a boolean. An addon can request an
+  image even when the built-in cadence or AI toggle would not.
+- `backdrop.prompt` — `prompt` is trimmed, must be non-empty and is capped at
+  2000 chars; `negativePrompt`, when present, must be a string.
+- `reply.post` — `text` is trimmed and must be non-empty. It may grow to at
+  most `max(4 × the original reply length, 2000)` chars. Providers run in the
+  user's order as a chain; a failure or timeout skips that provider and leaves
+  the text unchanged for the next one. The app keeps the pre-polish text and
+  offers **Show original**.
+- `prompt.final` — `messages` must be a non-empty array with roles `system`,
+  `user` or `assistant` and string content. The last message's role must match
+  the original, and the total content may not exceed twice the original total
+  plus 20000 chars. Anything else falls back to the original prompt.
+- `card.assist` — `text` is trimmed, must be non-empty and is capped at 20000
+  chars. Persona target fields are sent only when the addon also has
+  `personas.read`.
+- `world.convert` — `premise` must be non-empty; strings are trimmed. NPC and
+  location arrays are capped at 40 entries, entries need a non-empty name, and
+  names matching the character or persona are dropped case-insensitively.
+- `import.format` — `chat: null` passes to the next provider. Otherwise `title`,
+  `userName` and `characterName` are strings with defaults; `messages` must be a
+  non-empty array of at most 20000 entries. Each message needs role `user` or
+  `assistant`, string `name` and `content`, and a finite numeric `created_at`
+  (defaulting to the current time plus its index). The host sets `format` to
+  `addon`.
+
+**What the user sees:** `speaker.pick` adds a “picked by `<addon>`” marker with
+the tooltip “An addon chose who speaks”. `reply.post` adds “polished by
+`<names>`” and, when the original text is kept, a **Show original** toggle.
+`prompt.final` does not add a header badge; the model-used text has the title
+“Prompt adjusted by `<addon>`” when the provider changed the prompt.
+`card.assist` adds `(by <addon>)` to its success toast. `world.convert` shows
+“Drafted by `<addon>`” under the dialog heading. For `import.format`, the file
+name shows “Read by `<addon>`” next to it; with an `import.format` addon
+installed, the file picker accepts any file.
+
+**`prompt.final` is the most powerful slot:** it sees the whole prompt,
+including character cards and chat history, and can change what is sent to the
+model. It requires `prompt.write` as well as `pipeline.provide` and `chat.read`.
+
+**Spicy Mode opt-in:** in a chat where Spicy Mode is in effect, an extension
+the user has not opted in (Settings → Addons) is treated as off for that chat:
+its slots fall back to the built-in step, it gets no events, and its chat and
+memory calls for that chat fail with `not_found`.
+
+### Events
+
+`mz.events.on(name, fn)` subscribes and returns an unsubscribe function. The
+manifest's `events` list declares what you listen to; every event needs
+`chat.read`, and `summary.updated` / `memories.changed` also need
+`memory.read`. **Never put message text in event data** — call `mz.chat.get`
+when you need it.
+
+| Event | Payload |
+|---|---|
+| `chat.opened` | `{ chatId, cardId }` |
+| `message.added` | `{ chatId, messageId, role: 'user' }` |
+| `reply.finished` | `{ chatId, messageId }` |
+| `message.edited` / `message.deleted` | `{ chatId, messageId }` |
+| `chat.rewound` | `{ chatId, messageCount }` |
+| `summary.updated` | `{ chatId, by }` — `by` is the addon id, or null for the built-in step |
+| `memories.changed` | `{ chatId, added }` — how many memories were stored |
+| `settings.changed` | `{ chatId }` — null when the global settings changed; also fired when you change your own settings in Settings → Addons |
+
+### Memories and chat state
+
+```ts
+const memories = await mz.memory.list(chatId);
+// [{ id, content, keywords, pinned, source, addonId?, createdAt, updatedAt }]
+// oldest first, at most 2000. Needs memory.read.
+
+const { id } = await mz.memory.add({ chatId, content, keywords: ['harbour'], pinned: false });
+// content 1–4000 chars; keywords up to 20 strings of 1–60 chars. Needs memory.write.
+
+await mz.memory.update({ chatId, id, content: 'new content' }); // -> { ok: true }
+await mz.memory.remove({ chatId, id });                         // -> { ok: true }
+// update/remove: the memory must belong to that chat, else not_found.
+
+const chat = await mz.chat.get({ chatId, limit: 50 });
+// like mz.chat.current() but for any chat; limit 1–200, default 200. Needs chat.read.
+
+const state = await mz.chat.state(chatId);
+// { summary, summaryMaxWords, messageCount, relations: [{ key, note, updatedAt }] }
+// Needs memory.read.
+
+await mz.chat.setState({ chatId, summary }); // -> { ok: true }
+// summary at most 20000 chars; stores a state snapshot like the app's own
+// summary runs. Needs memory.write.
+```
+
+An unknown chat or memory fails with `not_found`.
+
+### Settings
+
+Declare `settings` in the manifest (see [the manifest doc](manifest.md));
+Mezzanine renders the controls itself in Settings → Addons and, for
+chat-scoped settings, in the chat's Addons tab.
+
+```ts
+const values = await mz.settings.get();        // global effective values
+const forChat = await mz.settings.get(chatId); // including chat-scoped overrides
+// No permission needed. Keys are your declared setting ids.
+
+const off = mz.settings.onChange((data) => {
+  // data.chatId is null for global changes; same as events.on('settings.changed', ...)
+});
+```
+
+The same effective values arrive as `settings` in every slot input.
 
 ## Storage
 

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Eye, EyeOff, Flag, Loader2, Map as MapIcon, SkipForward, Sparkles, Trash2 } from 'lucide-react';
 import type { StoryPlan } from '../../types';
 import { formatMinutes, PLAN_OVERDUE_FACTOR, PLAN_OVERDUE_REPLIES, type PlanProgress } from '../../services/llm/storyPlan';
+import { HandledBy, addonName, type SlotOwnerInfo } from '../addons/HandledBy';
 
 export interface StoryPlanView {
   plan: StoryPlan;
@@ -22,6 +23,12 @@ interface Props {
   /** Tell the next reply to conclude the current step. */
   onPush: () => void;
   onDrop: () => void;
+  /** Who provides the storyPlan.create slot for this chat (undefined = built-in). */
+  owner?: SlotOwnerInfo | null;
+  /** The addon that wrote the current plan, for the "by X" badge. */
+  planByAddon?: string;
+  /** Addon id -> display name, for the badge. */
+  addonNames?: Record<string, string>;
 }
 
 type Stage =
@@ -35,7 +42,7 @@ const errorText = (err: unknown) => (err instanceof Error ? err.message : String
  * Story tab → Plan a story arc. Setting it up is a short exchange (the AI asks what kind of arc,
  * or YOLO); afterwards only finished steps and the current step's title show, the rest stays hidden.
  */
-export function StoryPlanPanel({ view, canSkip, onAskQuestions, onCreate, onSkip, onPush, onDrop }: Props) {
+export function StoryPlanPanel({ view, canSkip, onAskQuestions, onCreate, onSkip, onPush, onDrop, owner, planByAddon, addonNames }: Props) {
   const [stage, setStage] = useState<Stage>({ kind: 'idle' });
   const [answers, setAnswers] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -85,10 +92,15 @@ export function StoryPlanPanel({ view, canSkip, onAskQuestions, onCreate, onSkip
     });
 
   const header = (
-    <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
-      <MapIcon className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
-      Story Plan
-    </h3>
+    <div className="flex items-center gap-2">
+      <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+        <MapIcon className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
+        Story Plan
+      </h3>
+      {planByAddon && (
+        <span className="text-[10px] text-[#706D64]">by {addonName(addonNames, planByAddon)}</span>
+      )}
+    </div>
   );
 
   const setup = (
@@ -106,6 +118,7 @@ export function StoryPlanPanel({ view, canSkip, onAskQuestions, onCreate, onSkip
             kind of arc you have in mind, then steers the story there. You only see each step once it begins.
           </p>
           <div className="flex flex-wrap gap-2">
+            <HandledBy owner={owner} />
             <button
               type="button"
               onClick={() => void ask()}

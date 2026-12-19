@@ -21,16 +21,18 @@ export interface CallMessage {
   params?: unknown;
 }
 
-export type AddonToHostMessage = HelloMessage | CallMessage;
+export type AddonToHostMessage = HelloMessage | CallMessage | SlotResultMessage;
 
 /** Host → addon. */
 export interface WelcomeMessage {
   mz: typeof MZ_VERSION;
   kind: 'welcome';
-  /** The addon API version: 2 since Phase 7c (tool chat, the image engine, blobs). Addons feature-detect on it. */
-  apiVersion: 2;
+  /** The addon API version: 3 since addon API v3 (background addons, slots, events, settings). Addons feature-detect on it. */
+  apiVersion: 3;
   addonId: string;
   permissions: string[];
+  /** Pipeline slot names known by this host. */
+  slots: string[];
   /** The sites the user granted (checked by net.fetch). Additive in API v1. */
   network: string[];
   context: unknown;
@@ -43,7 +45,23 @@ export type ErrorCode =
   | 'bad_request'
   | 'failed'
   | 'too_large'
-  | 'cancelled';
+  | 'cancelled'
+  | 'timeout'
+  | 'not_found';
+
+/** Runtime check for the ErrorCode union (addon-sent slotResult codes are untyped). */
+export function isErrorCode(code: unknown): code is ErrorCode {
+  return (
+    code === 'unknown_method' ||
+    code === 'permission_denied' ||
+    code === 'bad_request' ||
+    code === 'failed' ||
+    code === 'too_large' ||
+    code === 'cancelled' ||
+    code === 'timeout' ||
+    code === 'not_found'
+  );
+}
 
 export interface ResultOkMessage {
   mz: typeof MZ_VERSION;
@@ -68,11 +86,31 @@ export interface EventMessage {
   data: unknown;
 }
 
+/** Host → addon: call one of a background addon's pipeline slots. */
+export interface SlotCallMessage {
+  mz: typeof MZ_VERSION;
+  kind: 'slot';
+  id: string;
+  slot: string;
+  input: unknown;
+}
+
 export type HostToAddonMessage =
   | WelcomeMessage
   | ResultOkMessage
   | ResultErrMessage
-  | EventMessage;
+  | EventMessage
+  | SlotCallMessage;
+
+/** Addon → host: the answer to a SlotCallMessage. */
+export interface SlotResultMessage {
+  mz: typeof MZ_VERSION;
+  kind: 'slotResult';
+  id: string;
+  ok: boolean;
+  output?: unknown;
+  error?: { code: string; message: string };
+}
 
 /**
  * The single source of truth for which permission each method needs.
@@ -87,6 +125,7 @@ export type HostToAddonMessage =
 export const METHOD_PERMISSIONS: Record<string, string | null> = {
   'llm.chat': 'llm.chat',
   'llm.connections': 'llm.chat',
+  'llm.taskDefaults': 'llm.chat',
   'llm.models': 'llm.chat',
   'images.generate': 'images.generate',
   'images.connections': 'images.generate',
@@ -105,6 +144,15 @@ export const METHOD_PERMISSIONS: Record<string, string | null> = {
   'cards.setImage': 'cards.write',
   'personas.list': 'personas.read',
   'chat.current': 'chat.read',
+  /** API v3 memory and chat-state methods (handlers come in a later step). */
+  'memory.list': 'memory.read',
+  'memory.add': 'memory.write',
+  'memory.update': 'memory.write',
+  'memory.remove': 'memory.write',
+  'chat.state': 'memory.read',
+  'chat.setState': 'memory.write',
+  'chat.get': 'chat.read',
+  'settings.get': null,
   'storage.get': null,
   'storage.set': null,
   'storage.remove': null,
@@ -138,6 +186,9 @@ export function isAddonMessage(data: unknown): data is AddonToHostMessage {
   if (data.kind === 'hello') return typeof data.sdk === 'string';
   if (data.kind === 'call') {
     return typeof data.id === 'string' && typeof data.method === 'string';
+  }
+  if (data.kind === 'slotResult') {
+    return typeof data.id === 'string' && typeof data.ok === 'boolean';
   }
   return false;
 }

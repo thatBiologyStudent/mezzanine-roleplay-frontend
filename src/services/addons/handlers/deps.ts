@@ -8,7 +8,7 @@
  * one is missing. createHostDeps implements all of them.
  */
 import type { TokenUsage } from '../../llm/client';
-import type { LLMMessage, ToolCall, ToolDef } from '../../llm/toolChat';
+import type { LLMMessage, TextTaskDefaults, ToolCall, ToolDef } from '../../llm/toolChat';
 import type { BackendCapabilities, ImageBackend } from '../../image/backends/types';
 
 export type CardKind = 'character' | 'world';
@@ -68,7 +68,7 @@ export interface AddonHostDeps {
     messages: ChatMessage[];
     maxTokens?: number;
     temperature?: number;
-    task?: 'creation' | 'utility';
+    task?: 'creation' | 'utility' | 'scene_prompt';
     signal: AbortSignal;
     onDelta?: (delta: string) => void;
   }): Promise<{ text: string; finishReason?: string | null }>;
@@ -143,6 +143,9 @@ export interface AddonHostDeps {
     }[]
   >;
 
+  /** The default connection and model for every text task, or null when unavailable. No URL or key. */
+  listTextTaskDefaults?(): Promise<TextTaskDefaults>;
+
   /** The model catalog of one text connection (context length when the provider reports it). */
   listTextModels?(connectionId: string): Promise<{ id: string; name?: string; contextLength?: number }[]>;
 
@@ -159,7 +162,7 @@ export interface AddonHostDeps {
     toolChoice?: 'auto' | 'none' | 'required';
     maxTokens?: number;
     temperature?: number;
-    task?: 'creation' | 'utility';
+    task?: 'creation' | 'utility' | 'scene_prompt';
     signal: AbortSignal;
     onDelta?: (delta: string) => void;
   }): Promise<{ text: string; finishReason?: string; toolCalls: ToolCall[]; usage?: TokenUsage }>;
@@ -224,4 +227,68 @@ export interface AddonHostDeps {
     chatId?: string;
     image: Blob;
   }): Promise<void>;
+
+  // --- API v3 (memory, chat state, extension settings) ---
+  //
+  // Every method takes a chatId and answers null when the chat does not exist;
+  // the handler turns that into BridgeError('not_found'). updateMemory and
+  // removeMemory additionally answer false when the memory is not in that chat
+  // (the ownership check), which the handler also maps to 'not_found'.
+
+  /** One memory as the addon API sees it (camelCase). */
+  listMemories?(chatId: string): Promise<
+    {
+      id: string;
+      content: string;
+      keywords: string[];
+      pinned: boolean;
+      source: 'auto' | 'manual';
+      addonId?: string;
+      createdAt: number;
+      updatedAt: number;
+    }[] | null
+  >;
+
+  /** Store a new memory written by the calling addon; null when the chat is unknown. */
+  addMemory?(args: {
+    chatId: string;
+    content: string;
+    keywords: string[];
+    pinned: boolean;
+    addonId: string;
+  }): Promise<{ id: string } | null>;
+
+  /** true = updated, false = memory not found in that chat, null = chat unknown. */
+  updateMemory?(args: {
+    chatId: string;
+    id: string;
+    content?: string;
+    keywords?: string[];
+    pinned?: boolean;
+  }): Promise<boolean | null>;
+
+  /** true = removed (its memory vector row goes too), false = not in that chat, null = chat unknown. */
+  removeMemory?(args: { chatId: string; id: string }): Promise<boolean | null>;
+
+  /** Any chat's visible branch, like currentChat but for a given chatId and limit. Null = unknown chat. */
+  getChat?(args: { chatId: string; limit: number }): Promise<CurrentChat | null>;
+
+  /** The chat's story state for the addon; null when the chat is unknown. */
+  getChatState?(
+    chatId: string
+  ): Promise<{
+    summary: string;
+    summaryMaxWords: number;
+    messageCount: number;
+    relations: { key: string; note: string; updatedAt: number }[];
+  } | null>;
+
+  /** Write the chat's rolling summary plus a state snapshot; true = done, null = chat unknown. */
+  setChatSummary?(args: { chatId: string; summary: string }): Promise<boolean | null>;
+
+  /**
+   * The calling addon's effective settings (declared defaults, global values and
+   * chat-scoped overrides merged). Unknown addon -> {}.
+   */
+  getAddonSettings?(addonId: string, chatId: string | null): Promise<Record<string, unknown>>;
 }

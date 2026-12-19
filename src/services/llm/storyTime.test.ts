@@ -12,6 +12,7 @@ import {
   storyTimeFromCheck,
   storyTimeConsistent,
   storyClockPrompt,
+  STORY_TIME_INSTRUCTION,
   QUIET_CAST_RULE,
   DEFAULT_STORY_TIME,
 } from './logic';
@@ -100,7 +101,7 @@ test('storyTimeDiffMinutes measures jumps across time, day and month', () => {
   });
   assert.equal(storyTimeDiffMinutes(t(14, '20:12'), t(14, '21:18')), 66);
   assert.equal(storyTimeDiffMinutes(t(14, '23:30'), t(15, '00:30')), 60);
-  assert.equal(storyTimeDiffMinutes(t(30, '12:00', 'March'), t(1, '12:00', 'April')), 24 * 60);
+  assert.equal(storyTimeDiffMinutes(t(30, '12:00', 'March'), t(1, '12:00', 'April')), 2 * 24 * 60); // March has 31 days
 });
 
 test('a large jump is rejected unless the reply itself skips time', () => {
@@ -225,4 +226,61 @@ test('sleep has to end in the morning, and short skips past midnight need no cue
   // "Hours later" can't make a whole day.
   assert.equal(storyTimeVerdict(at('March', 1, 'Monday', '09:00'), at('March', 2, 'Tuesday', '07:00'), 'Hours later, the storm breaks.'), 'check');
   assert.equal(storyTimeVerdict(at('March', 1, 'Monday', '15:00'), at('March', 2, 'Tuesday', '04:00'), 'Hours later, the storm breaks.'), 'ok');
+});
+
+test('a sleep cue cannot add a whole extra day after midnight', () => {
+  const prev = at('March', 7, 'Monday', '00:30');
+  const next = at('March', 8, 'Tuesday', '08:00');
+  const reply = 'She fell asleep.';
+  assert.equal(storyTimeVerdict(prev, next, reply), 'check');
+  const repaired = storyTimeFromCheck(
+    prev,
+    '<story_time month="March" day="8" weekday="Tuesday" time="08:00" />',
+    reply,
+  );
+  assert.equal(repaired.label, 'March - Day 7 - Monday - 08:00');
+});
+
+test('a same-date morning after sleep is accepted', () => {
+  const prev = at('March', 7, 'Monday', '00:30');
+  assert.equal(storyTimeVerdict(prev, at('March', 7, 'Monday', '08:00'), 'she slept'), 'ok');
+});
+
+test('an overnight sleep into the next morning remains accepted', () => {
+  const prev = at('March', 7, 'Monday', '22:00');
+  assert.equal(storyTimeVerdict(prev, at('March', 8, 'Tuesday', '07:00'), 'slept'), 'ok');
+});
+
+test('month boundaries use real month lengths', () => {
+  const janPrev = at('January', 31, 'Sunday', '23:30');
+  const janNext = at('February', 1, 'Monday', '00:15');
+  assert.equal(storyTimeDiffMinutes(janPrev, janNext), 45);
+  assert.equal(storyTimeVerdict(janPrev, janNext, 'Nothing much happens.'), 'ok');
+
+  const febPrev = at('February', 28, 'Sunday', '23:50');
+  const febNext = at('March', 1, 'Monday', '00:10');
+  assert.equal(storyTimeDiffMinutes(febPrev, febNext), 20);
+  assert.equal(storyTimeVerdict(febPrev, febNext, 'Nothing much happens.'), 'ok');
+});
+
+test('different unknown months use a forward month transition', () => {
+  const prev = at('Frostmoon', 30, 'Starday', '23:40');
+  const next = at('Thawmoon', 1, 'Starday', '00:10');
+  assert.equal(storyTimeDiffMinutes(prev, next), 30);
+  assert.ok(compareStoryTime(prev, next) < 0);
+  assert.equal(storyTimeVerdict(prev, next, 'Nothing much happens.'), 'ok');
+});
+
+test('a loose night cue explains one midnight crossing', () => {
+  const prev = at('March', 1, 'Monday', '19:00');
+  const next = at('March', 2, 'Tuesday', '02:00');
+  assert.equal(storyTimeVerdict(prev, next, 'They talked late into the night.'), 'ok');
+  assert.equal(storyTimeVerdict(prev, next, 'They kept talking.'), 'check');
+});
+
+test('story time prompts include the midnight rule', () => {
+  const sentence = 'A day starts at midnight: once the clock is past 00:00, a night\'s sleep ends on that same date, not the one after.';
+  assert.ok(STORY_TIME_INSTRUCTION.includes(sentence));
+  const prompt = storyClockPrompt(at('March', 1, 'Monday', '12:00'), null, 'Talk.');
+  assert.ok(prompt[0].content.includes(sentence));
 });

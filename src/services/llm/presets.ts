@@ -274,13 +274,14 @@ export function getPresetMeta(id: TextProviderPresetId): TextProviderPresetMeta 
 }
 
 export function isEffectiveSpicyMode(
-  settings: AppSettings,
-  chat?: Pick<ChatSession, 'spicy_override'> | null
+  settings: Partial<Pick<AppSettings, 'global_spicy_mode'>>,
+  chat?: Partial<Pick<ChatSession, 'spicy_override'>> | null
 ): boolean {
-  if (!chat || chat.spicy_override === 'inherit') {
-    return settings.global_spicy_mode;
+  const override = chat?.spicy_override ?? 'inherit';
+  if (!chat || override === 'inherit') {
+    return settings.global_spicy_mode ?? false;
   }
-  return chat.spicy_override === 'on';
+  return override === 'on';
 }
 
 export function resolveActiveSampling(

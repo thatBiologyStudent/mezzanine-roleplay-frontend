@@ -1,4 +1,4 @@
-import { memo, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
   BarChart3,
   Check,
@@ -32,6 +32,7 @@ export interface SpeakerPortrait {
   fallback_avatar_url?: string;
 }
 import { SceneImageCard } from './SceneImageCard';
+import { addonName } from '../addons/HandledBy';
 
 /** One portrait size for every speaker in a prose message: world, character, NPC and persona alike. */
 const MESSAGE_PORTRAIT_SIZE = 'h-20 w-20';
@@ -72,6 +73,8 @@ interface MessageItemProps {
   onScan?: (message: ChatMessage) => void;
   onSaveSceneImage: (message: ChatMessage) => void;
   onRemoveSceneImage: (messageId: string) => void;
+  /** Addon id -> display name, for the "by X" badge on addon-written scene images. */
+  addonNames?: Record<string, string>;
 }
 
 /** Memoized: a message only redraws when its own data or props change, not on every keystroke or streamed word elsewhere. */
@@ -102,6 +105,7 @@ export const MessageItem = memo(function MessageItem({
   onScan,
   onSaveSceneImage,
   onRemoveSceneImage,
+  addonNames,
 }: MessageItemProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(message.content);
@@ -109,7 +113,10 @@ export const MessageItem = memo(function MessageItem({
   const [regenOpen, setRegenOpen] = useState(false);
   const [regenReason, setRegenReason] = useState('');
   const [tokensOpen, setTokensOpen] = useState(false);
+  const [showOriginal, setShowOriginal] = useState(false);
+  useEffect(() => setShowOriginal(false), [message.id]);
   const startEdit = () => {
+    setShowOriginal(false);
     setEditDraft(message.content);
     setIsEditing(true);
   };
@@ -117,7 +124,9 @@ export const MessageItem = memo(function MessageItem({
   const isUser = message.role === 'user';
   const isWorld = speakerMode;
   const speakerName = isUser ? persona.name : headerName ?? card.name;
-  const displayContent = isUser ? message.content : stripStructuredTagsForDisplay(message.content);
+  const contentForDisplay =
+    showOriginal && message.pre_polish_content !== undefined ? message.pre_polish_content : message.content;
+  const displayContent = isUser ? contentForDisplay : stripStructuredTagsForDisplay(contentForDisplay);
   const segments = !isUser && isWorld ? splitSpeakerSegments(displayContent) : [];
   const hasSpeakerSections = segments.some((seg) => seg.speaker && !/^narrator$/i.test(seg.speaker));
   const avatarBlobId = isUser ? persona.avatar_blob_id : card.avatar_blob_id;
@@ -292,12 +301,48 @@ export const MessageItem = memo(function MessageItem({
                   Clock corrected
                 </span>
               )}
+              {storyTimeEnabled && message.story_time_by && (
+                <span
+                  className="text-[10px] text-[#706D64]"
+                  title="An addon extension set the clock for this reply"
+                >
+                  by {addonName(addonNames, message.story_time_by)}
+                </span>
+              )}
+              {message.speaker_by && (
+                <span
+                  className="text-[10px] text-[#706D64]"
+                  title="An addon chose who speaks"
+                >
+                  picked by {addonName(addonNames, message.speaker_by)}
+                </span>
+              )}
+              {message.polished_by && message.polished_by.length > 0 && (
+                <span
+                  className="text-[10px] text-[#706D64]"
+                  title="Addons edited this reply after it was written"
+                >
+                  polished by {message.polished_by.map((id) => addonName(addonNames, id) ?? id).join(', ')}
+                </span>
+              )}
+              {message.pre_polish_content !== undefined && (
+                <button
+                  type="button"
+                  className="text-[10px] text-[#706D64] hover:text-[#ECEAE4] hover:underline"
+                  onClick={() => setShowOriginal((value) => !value)}
+                >
+                  {showOriginal ? 'Show polished' : 'Show original'}
+                </button>
+              )}
               {message.model_used && (
                 <>
                   <span className="text-xs text-[#706D64]" aria-hidden="true">
                     ·
                   </span>
-                  <span className="truncate font-mono text-[11px] text-[#706D64]">
+                  <span
+                    className="truncate font-mono text-[11px] text-[#706D64]"
+                    title={message.prompt_by ? `Prompt adjusted by ${addonName(addonNames, message.prompt_by) ?? message.prompt_by}` : undefined}
+                  >
                     {message.model_used}
                   </span>
                 </>
@@ -456,14 +501,21 @@ export const MessageItem = memo(function MessageItem({
       <StoryNotes message={message} />
 
       {message.scene_image && (
-        <SceneImageCard
-          attachment={message.scene_image}
-          blurEnabled={spicyBlurImages}
-          isGenerating={isVisualizing}
-          onRegenerate={(customPrompt) => onVisualize(message, customPrompt)}
-          onSave={() => onSaveSceneImage(message)}
-          onRemove={() => onRemoveSceneImage(message.id)}
-        />
+        <>
+          <SceneImageCard
+            attachment={message.scene_image}
+            blurEnabled={spicyBlurImages}
+            isGenerating={isVisualizing}
+            onRegenerate={(customPrompt) => onVisualize(message, customPrompt)}
+            onSave={() => onSaveSceneImage(message)}
+            onRemove={() => onRemoveSceneImage(message.id)}
+          />
+          {message.scene_image.by_addon && (
+            <p className="mt-1 text-[11px] text-[#706D64]">
+              by {addonNames?.[message.scene_image.by_addon] ?? message.scene_image.by_addon}
+            </p>
+          )}
+        </>
       )}
 
       {!isEditing && !isStreaming && (

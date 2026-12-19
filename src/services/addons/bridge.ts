@@ -5,11 +5,13 @@
 // window. event.origin is "null" for every sandboxed addon and is NEVER used.
 import {
   isAddonMessage,
+  isErrorCode,
   METHOD_PERMISSIONS,
   MZ_VERSION,
   type ErrorCode,
   type HostToAddonMessage,
 } from './protocol';
+import { KNOWN_SLOTS } from './slots';
 
 /** Params over this many bytes (JSON length estimate) are refused. */
 export const MAX_PARAMS_BYTES = 10 * 1024 * 1024;
@@ -87,12 +89,23 @@ export interface MessageWin {
 export interface Bridge {
   dispose: () => void;
   emit: (name: string, data: unknown) => void;
+  /**
+   * Call one of the addon's pipeline slots. Posts a 'slot' message and settles
+   * when the addon's 'slotResult' arrives, on timeout, or on dispose.
+   */
+  callSlot: (slot: string, input: unknown, timeoutMs: number) => Promise<unknown>;
 }
 
 interface InFlight {
   controller: AbortController;
   /** True once a result (or the cancelled error) has been posted for this call. */
   answered: boolean;
+}
+
+interface PendingSlot {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 export function createBridge(opts: BridgeOpts): Bridge {
@@ -103,6 +116,8 @@ export function createBridge(opts: BridgeOpts): Bridge {
     ...(opts.extraMethods ?? {}),
   };
   const inFlight = new Map<string, InFlight>();
+  const pendingSlots = new Map<string, PendingSlot>();
+  let slotCounter = 0;
   let disposed = false;
 
   const post = (msg: HostToAddonMessage): void => {
@@ -113,6 +128,19 @@ export function createBridge(opts: BridgeOpts): Bridge {
 
   const emit = (name: string, data: unknown): void => {
     post({ mz: MZ_VERSION, kind: 'event', name, data });
+  };
+
+  const callSlot = (slot: string, input: unknown, timeoutMs: number): Promise<unknown> => {
+    if (disposed) return Promise.reject(new BridgeError('cancelled', 'The addon was stopped.'));
+    const id = `slot-${++slotCounter}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingSlots.delete(id);
+        reject(new BridgeError('timeout', 'The addon did not answer in time.'));
+      }, timeoutMs);
+      pendingSlots.set(id, { resolve, reject, timer });
+      post({ mz: MZ_VERSION, kind: 'slot', id, slot, input });
+    });
   };
 
   const sendError = (id: string, code: ErrorCode, message: string): void => {
@@ -130,13 +158,31 @@ export function createBridge(opts: BridgeOpts): Bridge {
       post({
         mz: MZ_VERSION,
         kind: 'welcome',
-        apiVersion: 2,
+        apiVersion: 3,
         addonId: opts.addon.id,
         permissions: opts.addon.permissions,
+        slots: [...KNOWN_SLOTS],
         network: opts.addon.network,
         context: opts.context ?? null,
         theme,
       });
+      return;
+    }
+
+    // data.kind === 'slotResult': the answer to a host slot call. Unknown ids
+    // (late answers after a timeout or dispose) are ignored silently.
+    if (data.kind === 'slotResult') {
+      const pending = pendingSlots.get(data.id);
+      if (!pending) return;
+      pendingSlots.delete(data.id);
+      clearTimeout(pending.timer);
+      if (data.ok) {
+        pending.resolve(data.output === undefined ? null : data.output);
+      } else {
+        // The addon's error code is untyped: fall back to 'failed'.
+        const code = isErrorCode(data.error?.code) ? data.error.code : 'failed';
+        pending.reject(new BridgeError(code, data.error?.message ?? 'The addon failed.'));
+      }
       return;
     }
 
@@ -237,8 +283,14 @@ export function createBridge(opts: BridgeOpts): Bridge {
       disposed = true;
       for (const entry of inFlight.values()) entry.controller.abort();
       inFlight.clear();
+      for (const pending of pendingSlots.values()) {
+        clearTimeout(pending.timer);
+        pending.reject(new BridgeError('cancelled', 'The addon was stopped.'));
+      }
+      pendingSlots.clear();
       win.removeEventListener('message', onMessage);
     },
     emit,
+    callSlot,
   };
 }

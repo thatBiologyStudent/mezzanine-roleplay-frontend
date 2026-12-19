@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import { Globe2, Loader2, Sparkles, X } from 'lucide-react';
 import { db } from '../../db';
 import { resolveTaskTextModel } from '../../services/llm/presets';
-import { draftWorldFromChat, type WorldDraft, type WorldDraftEntry } from '../../services/convertToWorld';
+import { draftWorldFromChat, worldDraftSources, type WorldDraft, type WorldDraftEntry } from '../../services/convertToWorld';
+import type { AddonSlotHelper } from '../../services/addons/slots';
 import type { AppSettings, ChatSession, StoryCard } from '../../types';
 import { useToast } from '../ui/ToastProvider';
 
@@ -20,6 +21,7 @@ export function ConvertToWorldDialog({
   personaName,
   settings,
   spicy,
+  addonHelper,
   onCreate,
   onClose,
 }: {
@@ -28,6 +30,7 @@ export function ConvertToWorldDialog({
   personaName: string;
   settings: AppSettings;
   spicy: boolean;
+  addonHelper?: AddonSlotHelper;
   onCreate: (draft: WorldDraft) => Promise<void>;
   onClose: () => void;
 }) {
@@ -39,6 +42,7 @@ export function ConvertToWorldDialog({
   const [npcs, setNpcs] = useState<RosterPick[]>([]);
   const [places, setPlaces] = useState<RosterPick[]>([]);
   const [drafted, setDrafted] = useState(false);
+  const [draftedBy, setDraftedBy] = useState<string | null>(null);
   const characterName = card.nickname?.trim() || card.name;
 
   useEffect(() => {
@@ -51,23 +55,54 @@ export function ConvertToWorldDialog({
 
   const draft = async () => {
     setBusy('draft');
+    setDraftedBy(null);
     try {
       const provider = resolveTaskTextModel(settings, 'creation', spicy, chat);
       const memories = await db.memories.where('chat_id').equals(chat.id).toArray();
-      const result = await draftWorldFromChat({
-        baseUrl: provider.baseUrl,
-        apiKey: provider.apiKey,
-        model: provider.model,
-        card,
-        chat,
-        memories,
-        personaName,
-      });
+      const builtin = () =>
+        draftWorldFromChat({
+          baseUrl: provider.baseUrl,
+          apiKey: provider.apiKey,
+          model: provider.model,
+          card,
+          chat,
+          memories,
+          personaName,
+        });
+      let result: WorldDraft;
+      let draftedBy: string | null = null;
+      if (addonHelper) {
+        const sources = worldDraftSources({ card, chat, memories });
+        const slotResult = await addonHelper.run<WorldDraft>(
+          'world.convert',
+          chat,
+          {
+            card: {
+              name: card.name,
+              nickname: card.nickname,
+              description: card.description,
+              personality: card.personality,
+              scenario: card.scenario,
+            },
+            characterName,
+            personaName,
+            sources,
+          },
+          builtin,
+          (value) => value as WorldDraft,
+          { exclude: [card.name, card.nickname ?? '', characterName, personaName] },
+        );
+        result = slotResult.value;
+        draftedBy = slotResult.by;
+      } else {
+        result = await builtin();
+      }
       setName(result.name || `${card.name}'s World`);
       setPremise(result.premise);
       setRules(result.rules);
       setNpcs(result.npcs.map((n) => ({ ...n, keep: true })));
       setPlaces(result.locations.map((l) => ({ ...l, keep: true })));
+      setDraftedBy(draftedBy && addonHelper ? addonHelper.name(draftedBy) : null);
       setDrafted(true);
     } catch (err) {
       notify({ type: 'error', title: 'Could not draft the world', description: err instanceof Error ? err.message : String(err) });
@@ -152,6 +187,7 @@ export function ConvertToWorldDialog({
             <h2 id="convert-world-title" className="font-display text-base font-semibold text-[#ECEAE4]">
               Turn “{chat.title}” into a world
             </h2>
+            {draftedBy && <p className="mt-1 text-[11px] text-[#706D64]">Drafted by {draftedBy}</p>}
             <p className="text-xs leading-relaxed text-[#9C988D]">
               Makes a new world card with {characterName} as its first NPC, and a copy of this chat on it: every message,
               swipe, memory, thread and the story plan. This chat and the {card.name} card stay as they are.

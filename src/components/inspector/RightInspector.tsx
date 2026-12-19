@@ -28,8 +28,11 @@ import {
   Upload,
 } from 'lucide-react';
 import { StoryPlanPanel, type StoryPlanView } from './StoryPlanPanel';
+import { ChatAddonsTab } from '../addons/ChatAddonsTab';
+import { HandledBy, addonName, type SlotOwnerInfo } from '../addons/HandledBy';
 import type {
   ArtStyle,
+  AppSettings,
   ChatSession,
   StoryThread,
   StoryTime,
@@ -41,6 +44,7 @@ import type {
   WorldLocation,
   WorldNpc,
 } from '../../types';
+import type { AddonInfo } from '../../services/addons/types';
 import {
   cardRelationKey,
   getChatLocations,
@@ -64,10 +68,13 @@ import { DEFAULT_SUMMARY_WORDS, SUMMARY_WORDS_MAX, SUMMARY_WORDS_MIN } from '../
 import { WindowControls, usesCustomTitleBar, windowDragRegion } from '../layout/WindowTitleBar';
 
 const customTitleBar = usesCustomTitleBar();
-/** Next to the window buttons, tabs size to their labels so "Memory" fits. */
-const tabPad = customTitleBar ? 'flex-auto px-1.5' : 'px-2';
+// Next to the window buttons there is less room: five tabs in the 328px
+// inspector must fit without clipping, so the custom title bar uses tighter
+// padding and a slightly smaller text size.
+const tabPad = customTitleBar ? 'flex-auto px-1' : 'px-1.5';
+const tabText = customTitleBar ? 'text-[11px]' : 'text-xs';
 
-export type InspectorTab = 'card' | 'story' | 'memory' | 'notes';
+export type InspectorTab = 'card' | 'story' | 'memory' | 'notes' | 'addons';
 
 interface RightInspectorProps {
   activeTab: InspectorTab;
@@ -135,6 +142,16 @@ interface RightInspectorProps {
   onDropPlan: () => void;
   /** Character chats only: copy this chat onto a new world card. */
   onConvertToWorld?: () => void;
+  /** Installed extensions (isExtension) for the Addons tab; empty hides the tab. */
+  extensions: AddonInfo[];
+  /** App settings, for effective global values in the per-chat settings form. */
+  appSettings: AppSettings;
+  /** Who handles each pipeline slot for this chat (undefined = built-in). */
+  slotOwners: Partial<Record<string, SlotOwnerInfo>>;
+  /** Addon id -> display name, for "by X" badges. */
+  addonNames?: Record<string, string>;
+  /** Open Settings on the Addons tab (the tab's footer link). */
+  onOpenAddonSettings?: () => void;
 }
 
 export function RightInspector({
@@ -195,6 +212,11 @@ export function RightInspector({
   onPushPlanStep,
   onDropPlan,
   onConvertToWorld,
+  extensions,
+  appSettings,
+  slotOwners,
+  addonNames,
+  onOpenAddonSettings,
 }: RightInspectorProps) {
   const [threadDraft, setThreadDraft] = useState('');
   const [editingStoryTime, setEditingStoryTime] = useState(false);
@@ -222,6 +244,9 @@ export function RightInspector({
   const recallById = new Map(memoryRecall.log.map((r) => [r.id, r]));
   const memoryById = new Map(memories.map((m) => [m.id, m]));
   const matchedLoreSet = new Set(matchedLoreIds);
+  // The Addons tab shows only when at least one extension is installed (enabled or not:
+  // the user may switch one on for just this chat). Apps never count.
+  const showAddonsTab = extensions.length > 0;
   const worldCard = sceneCard?.type === 'world' ? sceneCard : null;
   const roster = worldCard ? getChatRoster(worldCard, chat) : [];
   const locations = worldCard ? getChatLocations(worldCard, chat) : [];
@@ -282,18 +307,18 @@ export function RightInspector({
       aria-label="Story Inspector, Memories, and Author's Note"
       className="flex h-full w-full flex-col border-l border-[#23232B] bg-[#101014] safe-pt safe-pb safe-pr"
     >
-      <div {...windowDragRegion} className="flex items-center justify-between gap-2 border-b border-[#23232B] px-3 py-3">
+      <div {...windowDragRegion} className="flex items-center justify-between gap-1.5 border-b border-[#23232B] px-2 py-3">
         <div
           role="tablist"
           aria-label="Inspector sections"
-          className={`${customTitleBar ? 'flex gap-0.5' : 'grid grid-cols-4 gap-1'} min-w-0 flex-1 rounded-lg bg-[#16161C] p-0.5`}
+          className={`${customTitleBar ? 'flex gap-0' : showAddonsTab ? 'grid grid-cols-5 gap-0.5' : 'grid grid-cols-4 gap-1'} min-w-0 flex-1 rounded-lg bg-[#16161C] p-0.5`}
         >
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'card'}
             onClick={() => onChangeTab('card')}
-            className={`rounded-md ${tabPad} py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`rounded-md ${tabPad} py-1.5 ${tabText} font-medium transition-colors whitespace-nowrap ${
               activeTab === 'card'
                 ? 'bg-[#252530] text-[#ECEAE4]'
                 : 'text-[#9C988D] hover:text-[#ECEAE4]'
@@ -306,7 +331,7 @@ export function RightInspector({
             role="tab"
             aria-selected={activeTab === 'story'}
             onClick={() => onChangeTab('story')}
-            className={`rounded-md ${tabPad} py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`rounded-md ${tabPad} py-1.5 ${tabText} font-medium transition-colors whitespace-nowrap ${
               activeTab === 'story'
                 ? 'bg-[#252530] text-[#ECEAE4]'
                 : 'text-[#9C988D] hover:text-[#ECEAE4]'
@@ -319,7 +344,7 @@ export function RightInspector({
             role="tab"
             aria-selected={activeTab === 'memory'}
             onClick={() => onChangeTab('memory')}
-            className={`rounded-md ${tabPad} py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`rounded-md ${tabPad} py-1.5 ${tabText} font-medium transition-colors whitespace-nowrap ${
               activeTab === 'memory'
                 ? 'bg-[#252530] text-[#ECEAE4]'
                 : 'text-[#9C988D] hover:text-[#ECEAE4]'
@@ -332,7 +357,7 @@ export function RightInspector({
             role="tab"
             aria-selected={activeTab === 'notes'}
             onClick={() => onChangeTab('notes')}
-            className={`rounded-md ${tabPad} py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+            className={`rounded-md ${tabPad} py-1.5 ${tabText} font-medium transition-colors whitespace-nowrap ${
               activeTab === 'notes'
                 ? 'bg-[#252530] text-[#ECEAE4]'
                 : 'text-[#9C988D] hover:text-[#ECEAE4]'
@@ -340,6 +365,21 @@ export function RightInspector({
           >
             Notes
           </button>
+          {showAddonsTab && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'addons'}
+              onClick={() => onChangeTab('addons')}
+              className={`rounded-md ${tabPad} py-1.5 ${tabText} font-medium transition-colors whitespace-nowrap ${
+                activeTab === 'addons'
+                  ? 'bg-[#252530] text-[#ECEAE4]'
+                  : 'text-[#9C988D] hover:text-[#ECEAE4]'
+              }`}
+            >
+              Addons
+            </button>
+          )}
         </div>
 
         {onCloseMobile && (
@@ -849,9 +889,12 @@ export function RightInspector({
 
             <div className="border-t border-[#23232B] pt-4">
               <div className="mb-2 flex items-center justify-between">
-                <h3 className="text-xs font-semibold text-[#CFCBC0]">
-                  Lorebook ({allLoreEntries.length})
-                </h3>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-xs font-semibold text-[#CFCBC0]">
+                    Lorebook ({allLoreEntries.length})
+                  </h3>
+                  <HandledBy owner={slotOwners['lorebook.match']} />
+                </div>
                 <span className="font-mono text-[11px] text-[#706D64] tabular-nums">
                   {matchedLoreIds.length} active
                 </span>
@@ -947,7 +990,10 @@ export function RightInspector({
         {activeTab === 'story' && chat && (
           <div className="space-y-5">
             <div className="space-y-3">
-              <h3 className="text-xs font-semibold text-[#ECEAE4]">Story Time &amp; Pacing</h3>
+              <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+                Story Time &amp; Pacing
+                <HandledBy owner={slotOwners['clock']} />
+              </h3>
               <label className="flex items-start gap-2">
                 <input
                   type="checkbox"
@@ -1104,6 +1150,9 @@ export function RightInspector({
               onSkip={onSkipPlanStep}
               onPush={onPushPlanStep}
               onDrop={onDropPlan}
+              owner={slotOwners['storyPlan.create']}
+              planByAddon={chat.story_plan?.by_addon}
+              addonNames={addonNames}
             />
             {(() => {
               const threads = chat.threads ?? [];
@@ -1138,6 +1187,9 @@ export function RightInspector({
                         {t.status === 'open' ? (t.pinned ? 'Pinned' : forgotten ? 'Forgotten' : 'Open') : t.status}
                       </span>
                     </div>
+                    {t.by_addon && (
+                      <p className="mt-1 text-[10px] text-[#706D64]">by {addonName(addonNames, t.by_addon)}</p>
+                    )}
                     <div className="mt-1.5 flex items-center gap-3 text-[11px]">
                       {t.status === 'open' ? (
                         <>
@@ -1195,6 +1247,7 @@ export function RightInspector({
                   <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
                     <ListTodo className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
                     Story Threads ({open.length} open)
+                    <HandledBy owner={slotOwners['threads']} />
                   </h3>
                   <p className="text-[11px] leading-relaxed text-[#706D64]">
                     Plot hooks the AI opens, settles and drops on its own. The most recently active ones go into the
@@ -1307,10 +1360,13 @@ export function RightInspector({
 
             <div className="space-y-2 border-t border-[#23232B] pt-4">
               <div className="flex items-center justify-between gap-2">
-                <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
-                  <Heart className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
-                  How People See {persona.name}
-                </h3>
+                <div className="flex items-center gap-2">
+                  <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+                    <Heart className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
+                    How People See {persona.name}
+                  </h3>
+                  <HandledBy owner={slotOwners['relations']} />
+                </div>
                 <button
                   type="button"
                   disabled={isUpdatingRelations}
@@ -1393,6 +1449,7 @@ export function RightInspector({
                   <Brain className="h-4 w-4 text-[#D99B3E]" aria-hidden="true" />
                   Memory & Summary Engine
                 </h3>
+                <HandledBy owner={slotOwners['memory.extract']} />
               </div>
 
               <div className="grid grid-cols-2 gap-x-3 gap-y-2">
@@ -1403,20 +1460,33 @@ export function RightInspector({
                     ['Memory scan', 'Scan for new memories every this many messages (0 = off)', chat.memory_interval, 0, 50, (v: number) => onUpdateChat({ memory_interval: Math.max(0, v || 0) })],
                     ['Summary', 'Update the story summary every this many messages (0 = off)', chat.summary_interval, 0, 60, (v: number) => onUpdateChat({ summary_interval: Math.max(0, v || 0) })],
                   ] as const
-                ).map(([label, hint, value, min, max, set]) => (
-                  <label key={label} className="flex items-center justify-between gap-2" title={hint}>
-                    <span className="truncate text-[11px] text-[#9C988D]">{label}</span>
-                    <input
-                      type="number"
-                      min={min}
-                      max={max}
-                      value={value}
-                      onChange={(e) => set(Number(e.target.value))}
-                      aria-label={label}
-                      className="w-12 shrink-0 rounded-md border border-[#2A2A34] bg-[#141419] px-1.5 py-1 text-right font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
-                    />
-                  </label>
-                ))}
+                ).map(([label, hint, value, min, max, set]) => {
+                  // An addon owning memory.recall picks the memories itself: the
+                  // Max recall limit no longer applies, so the control is greyed out.
+                  const recallOwned = label === 'Max recall' && slotOwners['memory.recall'] !== undefined;
+                  const control = (
+                    <label className="flex items-center justify-between gap-2" title={hint}>
+                      <span className="truncate text-[11px] text-[#9C988D]">{label}</span>
+                      <input
+                        type="number"
+                        min={min}
+                        max={max}
+                        value={value}
+                        onChange={(e) => set(Number(e.target.value))}
+                        aria-label={label}
+                        className="w-12 shrink-0 rounded-md border border-[#2A2A34] bg-[#141419] px-1.5 py-1 text-right font-mono text-xs text-[#ECEAE4] tabular-nums focus:border-[#D99B3E] focus:outline-none"
+                      />
+                    </label>
+                  );
+                  return recallOwned ? (
+                    <div key={label} className="opacity-50 pointer-events-none" aria-disabled="true">
+                      {control}
+                      <p className="mt-0.5 text-[10px] text-[#706D64]">The addon picks which memories go in.</p>
+                    </div>
+                  ) : (
+                    <div key={label}>{control}</div>
+                  );
+                })}
               </div>
               <p className="text-[10px] text-[#706D64]">Memory scan and summary run every that many messages; 0 turns them off.</p>
 
@@ -1491,12 +1561,17 @@ export function RightInspector({
             </div>
 
             <div className="space-y-1.5 border-b border-[#23232B] pb-4">
-              <label
-                htmlFor="rolling-summary-input"
-                className="block text-xs font-semibold text-[#CFCBC0]"
-              >
-                Rolling Story Summary
-              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <label htmlFor="rolling-summary-input" className="block text-xs font-semibold text-[#CFCBC0]">
+                  Rolling Story Summary
+                </label>
+                <HandledBy owner={slotOwners['summary']} />
+                {chat.summary_by && (
+                  <span className="text-[11px] text-[#706D64]">
+                    Written by {addonNames?.[chat.summary_by] ?? chat.summary_by}
+                  </span>
+                )}
+              </div>
               <SavedTextarea
                 id="rolling-summary-input"
                 value={chat.rolling_summary ?? ''}
@@ -1509,20 +1584,25 @@ export function RightInspector({
                 <span>{chat.rolling_summary.trim() ? `${chat.rolling_summary.trim().split(/\s+/).length} words` : 'No summary yet'}</span>
                 <span>About {Math.round((summaryWords * 1.35) / 100) * 100} tokens in every prompt at full length</span>
               </div>
-              <label htmlFor="summary-length" className="flex items-center gap-2.5 pt-1 text-xs text-[#CFCBC0]">
-                <span className="shrink-0">Length</span>
-                <input
-                  id="summary-length"
-                  type="range"
-                  min={SUMMARY_WORDS_MIN}
-                  max={SUMMARY_WORDS_MAX}
-                  step={100}
-                  value={summaryWords}
-                  onChange={(e) => onUpdateChat({ summary_max_words: Number(e.target.value) })}
-                  className="min-w-0 flex-1 accent-[#D99B3E]"
-                />
-                <span className="w-[76px] shrink-0 text-right tabular-nums">up to {summaryWords.toLocaleString()} words</span>
-              </label>
+              {/* An addon owning the summary slot decides the length; the slider stays
+                  as the fallback for when the addon's call falls back. */}
+              <div className={slotOwners['summary'] ? 'opacity-50 pointer-events-none' : ''} aria-disabled={slotOwners['summary'] ? true : undefined}>
+                <label htmlFor="summary-length" className="flex items-center gap-2.5 pt-1 text-xs text-[#CFCBC0]">
+                  <span className="shrink-0">Length</span>
+                  <input
+                    id="summary-length"
+                    type="range"
+                    min={SUMMARY_WORDS_MIN}
+                    max={SUMMARY_WORDS_MAX}
+                    step={100}
+                    value={summaryWords}
+                    onChange={(e) => onUpdateChat({ summary_max_words: Number(e.target.value) })}
+                    className="min-w-0 flex-1 accent-[#D99B3E]"
+                  />
+                  <span className="w-[76px] shrink-0 text-right tabular-nums">up to {summaryWords.toLocaleString()} words</span>
+                </label>
+                {slotOwners['summary'] && <p className="pt-1 text-[11px] text-[#706D64]">The addon decides the length.</p>}
+              </div>
               <p className="text-[11px] leading-relaxed text-[#706D64]">
                 The summary keeps events in order and gets longer as the story does. Past this length the oldest parts are
                 condensed first. Takes effect at the next update.
@@ -1535,6 +1615,7 @@ export function RightInspector({
                   Memories ({memories.length})
                 </span>
                 <div className="flex items-center gap-1">
+                  <HandledBy owner={slotOwners['memory.keywords']} />
                   <button
                     type="button"
                     onClick={onFixMemoryKeywords}
@@ -1610,7 +1691,7 @@ export function RightInspector({
               )}
 
               {memories.length > 0 && (
-                <RecallLog recall={memoryRecall} memoryById={memoryById} />
+                <RecallLog recall={memoryRecall} memoryById={memoryById} slotOwners={slotOwners} />
               )}
 
               {memories.length === 0 ? (
@@ -1878,6 +1959,19 @@ export function RightInspector({
             </div>
           </div>
         )}
+
+        {activeTab === 'addons' &&
+          (chat ? (
+            <ChatAddonsTab
+              extensions={extensions}
+              settings={appSettings}
+              chat={chat}
+              onUpdateChat={onUpdateChat}
+              onOpenAddonSettings={onOpenAddonSettings}
+            />
+          ) : (
+            <p className="text-xs text-[#706D64]">Open a chat to set per-chat addon options.</p>
+          ))}
       </div>
     </aside>
   );
@@ -1897,6 +1991,8 @@ function recallReason(entry: RecallEntry | undefined): string {
   switch (entry.via) {
     case 'pinned':
       return 'pinned';
+    case 'addon':
+      return entry.reason ? `addon pick · ${entry.reason}` : 'chosen by addon';
     case 'meaning':
       return `by meaning${score}`;
     case 'both':
@@ -1907,25 +2003,37 @@ function recallReason(entry: RecallEntry | undefined): string {
 }
 
 /** What the next reply gets from memory and why, so it is visible that recall (and the model) is working. */
-function RecallLog({ recall, memoryById }: { recall: MemoryRecall; memoryById: Map<string, MemoryEntry> }) {
+function RecallLog({
+  recall,
+  memoryById,
+  slotOwners,
+}: {
+  recall: MemoryRecall;
+  memoryById: Map<string, MemoryEntry>;
+  slotOwners: Partial<Record<string, SlotOwnerInfo>>;
+}) {
   const recalled = recall.log.filter((r) => r.via !== 'pinned');
   const byMeaning = recalled.filter((r) => r.via === 'meaning' || r.via === 'both').length;
+  // An addon extension chose these memories (memory.recall slot): no word/meaning ranking.
+  const fromAddon = recall.log.some((r) => r.via === 'addon');
+  // The recall log's header names who picks the memories: the memory.recall owner,
+  // or the memory.embed owner when no recall addon is in charge.
+  const recallOwner = slotOwners['memory.recall'] ?? slotOwners['memory.embed'];
   return (
     <details open className="mb-3 rounded-lg border border-[#23232B] bg-[#121217] px-3 py-2 text-[11px]">
       <summary className="cursor-pointer select-none text-[#9C988D]">
-        Recall log · next reply gets {recall.log.length} {recall.log.length === 1 ? 'memory' : 'memories'}
-        {recall.usedMeaning ? ` · ${byMeaning} by meaning` : ' · words only'}
+        Recall log · next reply gets {recall.log.length} {recall.log.length === 1 ? 'memory' : 'memories'}{' '}
+        <HandledBy owner={recallOwner} />
+        {fromAddon ? ' · addon pick' : recall.usedMeaning ? ` · ${byMeaning} by meaning` : ' · words only'}
       </summary>
       {recall.log.length === 0 ? (
         <p className="mt-1.5 text-[#706D64]">Nothing in the recent messages matches a memory.</p>
       ) : (
         <>
           <p className="mt-1 text-[#706D64]">
-            Best first. Score ={' '}
-            {recall.usedMeaning
-              ? 'half word match (share of the best one) + half meaning (how far its similarity rises above this chat\'s typical memory, up to the best one).'
-              : 'word match as a share of the best one.'}{' '}
-            Memories under 40% of the best score are left out. Green: the meaning model counted it.
+            {fromAddon
+              ? 'Chosen by an addon extension, not by word or meaning ranking.'
+              : `Best first. Score = ${recall.usedMeaning ? 'half word match (share of the best one) + half meaning (how far its similarity rises above this chat\'s typical memory, up to the best one).' : 'word match as a share of the best one.'} Memories under 40% of the best score are left out. Green: the meaning model counted it.`}
           </p>
           <ul className="mt-1.5 space-y-1.5">
             {recall.log.map((r) => {
@@ -1936,6 +2044,10 @@ function RecallLog({ recall, memoryById }: { recall: MemoryRecall; memoryById: M
                   <div className="flex items-baseline gap-2 font-mono tabular-nums">
                     {r.via === 'pinned' ? (
                       <span className="text-[#D99B3E]">pinned</span>
+                    ) : r.via === 'addon' ? (
+                      <span className="text-[#9C988D]" title={r.reason}>
+                        chosen by addon
+                      </span>
                     ) : (
                       <>
                         <span className={meaningCounted ? 'font-semibold text-emerald-400' : 'font-semibold text-[#CFCBC0]'}>
@@ -1964,7 +2076,7 @@ function RecallLog({ recall, memoryById }: { recall: MemoryRecall; memoryById: M
       )}
       {recall.overLimit > 0 && (
         <p className="mt-1.5 text-[#706D64]">
-          {recall.overLimit} more matched but did not fit under Max Recall.
+          {recall.overLimit} more {fromAddon ? 'chosen' : 'matched'} but did not fit under Max Recall.
         </p>
       )}
     </details>

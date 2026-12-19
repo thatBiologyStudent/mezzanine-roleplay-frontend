@@ -119,6 +119,8 @@ pub struct InspectResult {
     /// Requested permissions minus the installed grants (all of them when new).
     pub new_permissions: Vec<String>,
     pub new_network: Vec<String>,
+    /// Slots the new manifest declares that the installed manifest did not.
+    pub new_slots: Vec<String>,
 }
 
 /// The outcome of an update check for one addon.
@@ -133,6 +135,7 @@ pub enum UpdateOutcome {
         version: String,
         new_permissions: Vec<String>,
         new_network: Vec<String>,
+        new_slots: Vec<String>,
         token: String,
     },
     Incompatible { id: String, name: String, message: String },
@@ -254,12 +257,15 @@ fn inspect_extras(
     Option<InstalledGrant>,
     Vec<String>,
     Vec<String>,
+    Vec<String>,
 ) {
     let existing_record = records.iter().find(|r| r.id == manifest.id);
     let existing = existing_record.map(|r| record_to_info(dir, r));
-    let diff = existing_record
-        .and_then(|r| read_manifest(&registry::version_dir(dir, &r.id, &r.active_version)))
-        .map(|old| manifest::permission_diff(&old, manifest));
+    let old_manifest = existing_record
+        .and_then(|r| read_manifest(&registry::version_dir(dir, &r.id, &r.active_version)));
+    let diff = old_manifest
+        .as_ref()
+        .map(|old| manifest::permission_diff(old, manifest));
     let installed = existing_record.map(|r| InstalledGrant {
         version: r.active_version.clone(),
         granted_permissions: r.granted_permissions.clone(),
@@ -277,7 +283,17 @@ fn inspect_extras(
         .filter(|h| !existing_record.map(|r| r.granted_network.contains(h)).unwrap_or(false))
         .cloned()
         .collect();
-    (existing, diff, installed, new_permissions, new_network)
+    // Slots the installed manifest did not declare (all of them when new).
+    let new_slots: Vec<String> = manifest
+        .slots
+        .iter()
+        .filter(|s| match &old_manifest {
+            Some(old) => !old.slots.contains(s),
+            None => true,
+        })
+        .cloned()
+        .collect();
+    (existing, diff, installed, new_permissions, new_network, new_slots)
 }
 
 /// Commit a staged package: read it back, validate again, check the granted
@@ -504,17 +520,25 @@ pub fn set_beta_addon(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     UpToDate,
-    /// Newer version, no new permissions or sites: installs silently.
+    /// Newer version, no new permissions, sites or slots: installs silently.
     Silent,
     NeedsConsent {
         new_permissions: Vec<String>,
         new_network: Vec<String>,
+        new_slots: Vec<String>,
     },
     Incompatible(String),
     WrongId,
 }
 
-pub fn decide_update(record: &AddonRecord, new_manifest: &Manifest, app_version: &str) -> Decision {
+/// `installed_slots` are the slots the installed manifest declares; the record
+/// stores grants, not manifests, so the caller reads the installed manifest.
+pub fn decide_update(
+    record: &AddonRecord,
+    installed_slots: &[String],
+    new_manifest: &Manifest,
+    app_version: &str,
+) -> Decision {
     if new_manifest.id != record.id {
         return Decision::WrongId;
     }
@@ -546,12 +570,19 @@ pub fn decide_update(record: &AddonRecord, new_manifest: &Manifest, app_version:
         .filter(|h| !record.granted_network.contains(h))
         .cloned()
         .collect();
-    if new_permissions.is_empty() && new_network.is_empty() {
+    let new_slots: Vec<String> = new_manifest
+        .slots
+        .iter()
+        .filter(|s| !installed_slots.contains(s))
+        .cloned()
+        .collect();
+    if new_permissions.is_empty() && new_network.is_empty() && new_slots.is_empty() {
         Decision::Silent
     } else {
         Decision::NeedsConsent {
             new_permissions,
             new_network,
+            new_slots,
         }
     }
 }
@@ -580,9 +611,13 @@ async fn check_one_addon(
             }
         }
     };
-    let name = read_manifest(&registry::version_dir(&state.dir, &record.id, &record.active_version))
-        .map(|m| m.name)
+    let installed =
+        read_manifest(&registry::version_dir(&state.dir, &record.id, &record.active_version));
+    let name = installed
+        .as_ref()
+        .map(|m| m.name.clone())
         .unwrap_or_else(|| record.id.clone());
+    let installed_slots: Vec<String> = installed.map(|m| m.slots).unwrap_or_default();
     let err = |message: String| UpdateOutcome::Error {
         id: record.id.clone(),
         name: name.clone(),
@@ -613,7 +648,7 @@ async fn check_one_addon(
         repo,
         tag: release.tag.clone(),
     };
-    match decide_update(record, &new_manifest, app_version) {
+    match decide_update(record, &installed_slots, &new_manifest, app_version) {
         Decision::UpToDate => UpdateOutcome::UpToDate {
             id: record.id.clone(),
             name,
@@ -625,7 +660,7 @@ async fn check_one_addon(
             message,
         },
         Decision::Silent => {
-            // No new permissions or sites: install now, keeping the old version as
+            // No new permissions, sites or slots: install now, keeping the old version as
             // previous (the same rotation a manual update does). Grants stay as they
             // were, minus anything the new manifest dropped.
             let staged = match stage_package_with_source(&state.dir, &bytes, app_version, &source) {
@@ -668,6 +703,7 @@ async fn check_one_addon(
         Decision::NeedsConsent {
             new_permissions,
             new_network,
+            new_slots,
         } => {
             // Stage it and remember the pending update so the UI can show the
             // consent card after a restart. Committing the token is the consent.
@@ -682,6 +718,7 @@ async fn check_one_addon(
                         version: new_manifest.version.clone(),
                         new_permissions: new_permissions.clone(),
                         new_network: new_network.clone(),
+                        new_slots: new_slots.clone(),
                     });
                     r.updated_at = registry::now_ms();
                 }
@@ -693,6 +730,7 @@ async fn check_one_addon(
                 version: new_manifest.version.clone(),
                 new_permissions,
                 new_network,
+                new_slots,
                 token: staged.token,
             }
         }
@@ -801,7 +839,7 @@ pub fn addons_inspect_file(
     let app_version = app.package_info().version.to_string();
     let staged = stage_package(&state.dir, &bytes, &app_version)?;
 
-    let (existing, diff, installed, new_permissions, new_network) = {
+    let (existing, diff, installed, new_permissions, new_network, new_slots) = {
         let records = lock_records(&state);
         inspect_extras(&state.dir, &records, &staged.manifest)
     };
@@ -814,6 +852,7 @@ pub fn addons_inspect_file(
         installed,
         new_permissions,
         new_network,
+        new_slots,
     })
 }
 
@@ -836,7 +875,7 @@ pub async fn addons_inspect_github(
         tag: release.tag.clone(),
     };
     let staged = stage_package_with_source(&state.dir, &bytes, &app_version, &source)?;
-    let (existing, diff, installed, new_permissions, new_network) = {
+    let (existing, diff, installed, new_permissions, new_network, new_slots) = {
         let records = lock_records(&state);
         inspect_extras(&state.dir, &records, &staged.manifest)
     };
@@ -853,6 +892,7 @@ pub async fn addons_inspect_github(
         installed,
         new_permissions,
         new_network,
+        new_slots,
     })
 }
 
@@ -1354,6 +1394,10 @@ mod tests {
             network: strs(network),
             contributes: Default::default(),
             repository: None,
+            background: false,
+            slots: vec![],
+            events: vec![],
+            settings: vec![],
         }
     }
 
@@ -1362,47 +1406,76 @@ mod tests {
         let record = record_with(ID, "1.0.0", &["cards.read"], &["api.example.com"]);
         // Same or older version: up to date.
         assert_eq!(
-            decide_update(&record, &manifest_for(ID, "1.0.0", &["cards.read"], &[]), APP_VERSION),
+            decide_update(&record, &[], &manifest_for(ID, "1.0.0", &["cards.read"], &[]), APP_VERSION),
             Decision::UpToDate
         );
         assert_eq!(
-            decide_update(&record, &manifest_for(ID, "0.9.0", &["cards.read"], &[]), APP_VERSION),
+            decide_update(&record, &[], &manifest_for(ID, "0.9.0", &["cards.read"], &[]), APP_VERSION),
             Decision::UpToDate
         );
         // Newer, nothing new requested: silent.
         assert_eq!(
-            decide_update(&record, &manifest_for(ID, "1.1.0", &["cards.read"], &["api.example.com"]), APP_VERSION),
+            decide_update(&record, &[], &manifest_for(ID, "1.1.0", &["cards.read"], &["api.example.com"]), APP_VERSION),
             Decision::Silent
         );
         // Newer but requesting less than granted: still silent.
         assert_eq!(
-            decide_update(&record, &manifest_for(ID, "1.1.0", &[], &[]), APP_VERSION),
+            decide_update(&record, &[], &manifest_for(ID, "1.1.0", &[], &[]), APP_VERSION),
             Decision::Silent
         );
         // New permission or site: needs consent.
         assert_eq!(
-            decide_update(&record, &manifest_for(ID, "1.1.0", &["cards.read", "llm.chat"], &["api.example.com"]), APP_VERSION),
+            decide_update(&record, &[], &manifest_for(ID, "1.1.0", &["cards.read", "llm.chat"], &["api.example.com"]), APP_VERSION),
             Decision::NeedsConsent {
                 new_permissions: strs(&["llm.chat"]),
                 new_network: vec![],
+                new_slots: vec![],
             }
         );
         assert_eq!(
-            decide_update(&record, &manifest_for(ID, "1.1.0", &["cards.read"], &["api.example.com", "cdn.example.com"]), APP_VERSION),
+            decide_update(&record, &[], &manifest_for(ID, "1.1.0", &["cards.read"], &["api.example.com", "cdn.example.com"]), APP_VERSION),
             Decision::NeedsConsent {
                 new_permissions: vec![],
                 new_network: strs(&["cdn.example.com"]),
+                new_slots: vec![],
+            }
+        );
+        // A slot the installed manifest did not declare: needs consent, even with
+        // no new permissions or sites. Slots the installed manifest already had
+        // (installed_slots) do not trigger consent.
+        let mut with_slot = manifest_for(ID, "1.1.0", &["cards.read"], &["api.example.com"]);
+        with_slot.api_version = 2;
+        with_slot.background = true;
+        with_slot.slots = vec!["summary".to_string()];
+        with_slot.permissions = strs(&["cards.read", "pipeline.provide", "chat.read", "memory.write"]);
+        assert_eq!(
+            decide_update(&record, &[], &with_slot, APP_VERSION),
+            Decision::NeedsConsent {
+                new_permissions: strs(&["pipeline.provide", "chat.read", "memory.write"]),
+                new_network: vec![],
+                new_slots: vec!["summary".to_string()],
+            }
+        );
+        // Same slot already declared by the installed manifest: not new, but the
+        // new permissions still need consent.
+        let installed = vec!["summary".to_string()];
+        assert_eq!(
+            decide_update(&record, &installed, &with_slot, APP_VERSION),
+            Decision::NeedsConsent {
+                new_permissions: strs(&["pipeline.provide", "chat.read", "memory.write"]),
+                new_network: vec![],
+                new_slots: vec![],
             }
         );
         // A different id is refused.
         assert_eq!(
-            decide_update(&record, &manifest_for("com.example.other", "1.1.0", &[], &[]), APP_VERSION),
+            decide_update(&record, &[], &manifest_for("com.example.other", "1.1.0", &[], &[]), APP_VERSION),
             Decision::WrongId
         );
         // A manifest this app cannot run: incompatible with the validation message.
         let mut too_new = manifest_for(ID, "1.1.0", &[], &[]);
-        too_new.api_version = 2;
-        match decide_update(&record, &too_new, APP_VERSION) {
+        too_new.api_version = 3;
+        match decide_update(&record, &[], &too_new, APP_VERSION) {
             Decision::Incompatible(msg) => assert!(msg.contains("newer Mezzanine")),
             other => panic!("expected Incompatible, got {other:?}"),
         }
@@ -1563,6 +1636,7 @@ mod tests {
             version: "2.0.0".to_string(),
             new_permissions: strs(&["llm.chat"]),
             new_network: vec![],
+            new_slots: vec![],
             token: "t-1".to_string(),
         };
         assert_eq!(
@@ -1574,6 +1648,7 @@ mod tests {
                 "version": "2.0.0",
                 "newPermissions": ["llm.chat"],
                 "newNetwork": [],
+                "newSlots": [],
                 "token": "t-1",
             })
         );
@@ -1612,6 +1687,7 @@ mod tests {
             installed: None,
             new_permissions: strs(&["cards.read"]),
             new_network: vec![],
+            new_slots: vec![],
         };
         let v = serde_json::to_value(&result).unwrap();
         assert_eq!(
@@ -1620,6 +1696,7 @@ mod tests {
         );
         assert_eq!(v["newPermissions"], serde_json::json!(["cards.read"]));
         assert_eq!(v["newNetwork"], serde_json::json!([]));
+        assert_eq!(v["newSlots"], serde_json::json!([]));
         assert!(v["installed"].is_null());
         assert!(v["existing"].is_null());
     }

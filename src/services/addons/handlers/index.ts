@@ -253,6 +253,26 @@ function imagesGenerateWantsV2(p: Record<string, unknown>): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// API v3 helpers (memory and chat state)
+// ---------------------------------------------------------------------------
+
+/** Memory content: a string, trimmed, 1–4000 characters. */
+function memoryContent(value: unknown, what = 'content'): string {
+  if (typeof value !== 'string') bad(`${what} must be a string.`);
+  const content = (value as string).trim();
+  if (content.length < 1 || content.length > 4000) bad(`${what} must be 1–4000 characters.`);
+  return content;
+}
+
+/** Memory keywords: at most 20 strings of 1–60 characters each. */
+function memoryKeywords(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 20) {
+    bad('keywords must be an array of up to 20 strings.');
+  }
+  return value.map((k, i) => str(k, `keywords[${i}]`, 1, 60));
+}
+
+// ---------------------------------------------------------------------------
 // llm.chat: the v1 path (unchanged behaviour) and the v2 tool-chat path
 // ---------------------------------------------------------------------------
 
@@ -278,9 +298,11 @@ async function llmChatV1(p: Record<string, unknown>, ctx: HandlerContext, deps: 
   const temperature = optNum(p.temperature, 'temperature', 0, 2);
   if (p.stream !== undefined && typeof p.stream !== 'boolean') bad('stream must be a boolean.');
   const stream = p.stream === true;
-  let task: 'creation' | 'utility' | undefined;
+  let task: 'creation' | 'utility' | 'scene_prompt' | undefined;
   if (p.task !== undefined && p.task !== null) {
-    if (p.task !== 'creation' && p.task !== 'utility') bad('task must be "creation" or "utility".');
+    if (p.task !== 'creation' && p.task !== 'utility' && p.task !== 'scene_prompt') {
+      bad('task must be "creation", "utility" or "scene_prompt".');
+    }
     task = p.task;
   }
   const result = await deps.chat({
@@ -428,9 +450,11 @@ async function llmChatV2(p: Record<string, unknown>, ctx: HandlerContext, deps: 
   const temperature = optNum(p.temperature, 'temperature', 0, 2);
   if (p.stream !== undefined && typeof p.stream !== 'boolean') bad('stream must be a boolean.');
   const stream = p.stream === true;
-  let task: 'creation' | 'utility' | undefined;
+  let task: 'creation' | 'utility' | 'scene_prompt' | undefined;
   if (present(p.task)) {
-    if (p.task !== 'creation' && p.task !== 'utility') bad('task must be "creation" or "utility".');
+    if (p.task !== 'creation' && p.task !== 'utility' && p.task !== 'scene_prompt') {
+      bad('task must be "creation", "utility" or "scene_prompt".');
+    }
     task = p.task;
   }
   const result = await deps.chatV2!({
@@ -587,6 +611,12 @@ export function createApiHandlers(deps: AddonHostDeps): Record<string, AddonHand
       asRecord(params ?? {});
       if (!deps.listTextConnections) notAvailable();
       return await deps.listTextConnections();
+    },
+
+    'llm.taskDefaults': async (params) => {
+      asRecord(params ?? {});
+      if (!deps.listTextTaskDefaults) notAvailable();
+      return await deps.listTextTaskDefaults();
     },
 
     'llm.models': async (params) => {
@@ -807,6 +837,111 @@ export function createApiHandlers(deps: AddonHostDeps): Record<string, AddonHand
         cardName: chat.cardName,
         messages: chat.messages.slice(-MAX_MESSAGES),
       };
+    },
+
+    // --- API v3: memory, chat state and extension settings ---
+
+    'memory.list': async (params) => {
+      const p = asRecord(params);
+      const chatId = str(p.chatId, 'chatId', 1, 200);
+      if (!deps.listMemories) notAvailable();
+      const memories = await deps.listMemories(chatId);
+      if (memories === null) throw new BridgeError('not_found', 'Chat not found.');
+      return memories
+        .slice()
+        .sort((a, b) => a.createdAt - b.createdAt)
+        .slice(0, 2000);
+    },
+
+    'memory.add': async (params, ctx) => {
+      const p = asRecord(params);
+      const chatId = str(p.chatId, 'chatId', 1, 200);
+      const content = memoryContent(p.content);
+      const keywords = present(p.keywords) ? memoryKeywords(p.keywords) : [];
+      if (present(p.pinned) && typeof p.pinned !== 'boolean') bad('pinned must be a boolean.');
+      if (!deps.addMemory) notAvailable();
+      const result = await deps.addMemory({
+        chatId,
+        content,
+        keywords,
+        pinned: p.pinned === true,
+        addonId: ctx.addon.id,
+      });
+      if (result === null) throw new BridgeError('not_found', 'Chat not found.');
+      return result;
+    },
+
+    'memory.update': async (params) => {
+      const p = asRecord(params);
+      const chatId = str(p.chatId, 'chatId', 1, 200);
+      const id = str(p.id, 'id', 1, 200);
+      const args: { chatId: string; id: string; content?: string; keywords?: string[]; pinned?: boolean } = {
+        chatId,
+        id,
+      };
+      if (present(p.content)) args.content = memoryContent(p.content);
+      if (present(p.keywords)) args.keywords = memoryKeywords(p.keywords);
+      if (present(p.pinned)) {
+        if (typeof p.pinned !== 'boolean') bad('pinned must be a boolean.');
+        args.pinned = p.pinned;
+      }
+      if (!deps.updateMemory) notAvailable();
+      const result = await deps.updateMemory(args);
+      if (result === null) throw new BridgeError('not_found', 'Chat not found.');
+      if (result === false) throw new BridgeError('not_found', 'Memory not found in this chat.');
+      return { ok: true };
+    },
+
+    'memory.remove': async (params) => {
+      const p = asRecord(params);
+      const chatId = str(p.chatId, 'chatId', 1, 200);
+      const id = str(p.id, 'id', 1, 200);
+      if (!deps.removeMemory) notAvailable();
+      const result = await deps.removeMemory({ chatId, id });
+      if (result === null) throw new BridgeError('not_found', 'Chat not found.');
+      if (result === false) throw new BridgeError('not_found', 'Memory not found in this chat.');
+      return { ok: true };
+    },
+
+    'chat.get': async (params) => {
+      const p = asRecord(params);
+      const chatId = str(p.chatId, 'chatId', 1, 200);
+      const limit = optInt(p.limit, 'limit', 1, 200) ?? 200;
+      if (!deps.getChat) notAvailable();
+      const chat = await deps.getChat({ chatId, limit });
+      if (!chat) throw new BridgeError('not_found', 'Chat not found.');
+      return {
+        chatId: chat.chatId,
+        cardId: chat.cardId,
+        cardName: chat.cardName,
+        messages: chat.messages,
+      };
+    },
+
+    'chat.state': async (params) => {
+      const p = asRecord(params);
+      const chatId = str(p.chatId, 'chatId', 1, 200);
+      if (!deps.getChatState) notAvailable();
+      const state = await deps.getChatState(chatId);
+      if (!state) throw new BridgeError('not_found', 'Chat not found.');
+      return state;
+    },
+
+    'chat.setState': async (params) => {
+      const p = asRecord(params);
+      const chatId = str(p.chatId, 'chatId', 1, 200);
+      const summary = str(p.summary, 'summary', 0, 20000);
+      if (!deps.setChatSummary) notAvailable();
+      const ok = await deps.setChatSummary({ chatId, summary });
+      if (ok === null) throw new BridgeError('not_found', 'Chat not found.');
+      return { ok: true };
+    },
+
+    'settings.get': async (params, ctx) => {
+      const p = asRecord(params ?? {});
+      const chatId = present(p.chatId) ? str(p.chatId, 'chatId', 1, 200) : null;
+      if (!deps.getAddonSettings) notAvailable();
+      return await deps.getAddonSettings(ctx.addon.id, chatId);
     },
 
     'storage.get': async (params, ctx) => {

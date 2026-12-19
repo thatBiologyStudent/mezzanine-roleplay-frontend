@@ -172,6 +172,8 @@ export interface SceneImageAttachment {
   is_spicy: boolean;
   backend: ImageBackendType;
   created_at: number;
+  /** The addon extension that wrote the prompt, when a pipeline slot provided it. */
+  by_addon?: string;
 }
 
 export type MessageRole = 'user' | 'assistant' | 'system';
@@ -213,6 +215,14 @@ export interface ChatMessage {
   regen_note?: string;
   /** Group chats: the character this reply was directed to speak as. */
   respond_as?: string;
+  /** The addon extension that chose who speaks when the user left it on Auto. */
+  speaker_by?: string;
+  /** Addons that successfully polished this reply, in chain order. */
+  polished_by?: string[];
+  /** The reply text immediately before the addon polish chain ran. */
+  pre_polish_content?: string;
+  /** The addon that adjusted the final prompt sent for this reply. */
+  prompt_by?: string;
   /** Director mode: the one-turn direction this reply was written with (never shown as dialogue). */
   director_note?: string;
   /** This reply finished `steps` steps of the story plan `plan_id` (<plan_step_done/>, or Skip step). */
@@ -225,6 +235,8 @@ export interface ChatMessage {
   story_time?: StoryTime;
   /** The reply's own time didn't hold up and the app set the clock instead (shown as "Clock corrected"). */
   story_time_corrected?: boolean;
+  /** The addon extension that set this reply's story time, when a pipeline slot provided it. */
+  story_time_by?: string;
   /** Token counts the provider reported for the request that wrote this reply. */
   usage?: { prompt_tokens: number; completion_tokens: number; reasoning_tokens?: number; cached_tokens?: number };
 }
@@ -245,6 +257,8 @@ export interface StoryThread {
   touched_at_msg: number;
   created_at: number;
   updated_at: number;
+  /** The addon extension that created this thread, when a pipeline slot provided it. */
+  by_addon?: string;
 }
 
 /** How one NPC (or character) sees the user's persona in this chat. */
@@ -276,6 +290,8 @@ export interface StoryPlan {
   created_at: number;
   /** Story clock when the plan was made (the first step starts here). */
   started_at?: StoryTime;
+  /** The addon extension that wrote this plan, when a pipeline slot provided it. */
+  by_addon?: string;
 }
 
 export interface StateSnapshot {
@@ -303,6 +319,8 @@ export interface ChatSession {
   last_memory_msg_count: number;
   last_summary_msg_count: number;
   rolling_summary: string;
+  /** The addon extension that wrote the current rolling summary, when a pipeline slot provided it. */
+  summary_by?: string;
   /** How long the story summary may grow, in words (Story tab slider). Default 800. */
   summary_max_words?: number;
   auto_visualize_every: number;
@@ -355,6 +373,8 @@ export interface ChatSession {
   state_history?: StateSnapshot[];
   /** @deprecated use state_history; older builds stored only the summary text here. */
   summary_history?: { msg_count: number; text: string; at: number }[];
+  /** Per-chat addon extension overrides: addon on/off and chat-scoped setting values (addon id keyed). */
+  addon_overrides?: Record<string, { enabled?: boolean; values?: Record<string, unknown> }>;
   created_at: number;
   updated_at: number;
 }
@@ -366,6 +386,8 @@ export interface MemoryEntry {
   keywords: string[];
   pinned: boolean;
   source: 'auto' | 'manual';
+  /** The extension that wrote this memory (for a "by X" badge). */
+  addon_id?: string;
   created_at: number;
   updated_at: number;
 }
@@ -486,6 +508,7 @@ export type PromptBlockId =
   | 'formatting'
   | 'prose_rules'
   | 'spicy'
+  | 'addons'
   | 'summary'
   | 'lore'
   | 'memories'
@@ -724,6 +747,17 @@ export interface AppSettings {
   /** Saved-model id per task. Missing/empty = fall back to the provider settings. */
   task_models: Partial<Record<TextTask | ImageTask, string>>;
   advanced: AdvancedPromptSettings;
+  /** Addon extension state (API v3): slot owner picks and per-addon global setting values. */
+  addon_extensions?: {
+    /** slot name -> addon id the user picked when two extensions want the same slot */
+    slot_owners?: Record<string, string>;
+    /** addonId -> settingId -> global value */
+    values?: Record<string, Record<string, unknown>>;
+    /** addonId -> true: the extension may run in chats where Spicy Mode is in effect (default off). */
+    spicy_allowed?: Record<string, boolean>;
+    /** slot name -> addon ids in the order their contributions are combined. */
+    slot_order?: Record<string, string[]>;
+  };
 }
 
 export interface SerializedMediaBlob {
