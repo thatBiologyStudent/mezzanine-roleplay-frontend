@@ -18,6 +18,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useToast } from '../ui/ToastProvider';
+import { DISCORD_INVITE } from '../layout/CommunityLinks';
 import { ConsentPanel, consentViewFromDev, consentViewFromInspect, type ConsentView } from '../addons/ConsentPanel';
 import { AddonIcon } from '../addons/AddonIcon';
 import { useAddons, notifyAddonsChanged } from '../../hooks/useAddons';
@@ -641,6 +642,16 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> Loading…
           </p>
         )}
+        <p className={`${hint} mt-3`}>
+          Made an addon?{' '}
+          <a href={DISCORD_INVITE} target="_blank" rel="noopener noreferrer" className="font-medium text-[#D99B3E] hover:underline">
+            Apply for verification
+          </a>{' '}
+          in #addon-verification on our Discord, or start from the{' '}
+          <a href="https://github.com/thatBiologyStudent/mezzanine-addon-template" target="_blank" rel="noopener noreferrer" className="font-medium text-[#D99B3E] hover:underline">
+            addon template
+          </a>.
+        </p>
       </div>
 
       {/* Add an addon */}
