@@ -11,7 +11,7 @@ export interface ImportedMessage {
 }
 
 export interface ImportedChat {
-  format: 'jsonl' | 'text';
+  format: 'jsonl' | 'text' | 'addon';
   title: string;
   userName: string;
   characterName: string;

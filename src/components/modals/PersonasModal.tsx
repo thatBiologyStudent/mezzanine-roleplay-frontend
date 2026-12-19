@@ -7,15 +7,17 @@ import { AvatarImage } from '../ui/AvatarImage';
 import { FileDropTarget } from '../ui/FileDropTarget';
 import { useToast } from '../ui/ToastProvider';
 import { PersonaAssistField } from './PersonaAssistField';
+import type { AddonSlotHelper } from '../../services/addons/slots';
 
 interface PersonasModalProps {
   settings: AppSettings;
   personas: UserPersona[];
   onClose: () => void;
+  addonHelper?: AddonSlotHelper;
 }
 
 /** Who you play: create personas, set the default, edit bios and avatars. Changes save right away. */
-export function PersonasModal({ settings, personas, onClose }: PersonasModalProps) {
+export function PersonasModal({ settings, personas, onClose, addonHelper }: PersonasModalProps) {
   const { notify, confirm } = useToast();
   const [newPersonaName, setNewPersonaName] = useState('');
   const [newPersonaBio, setNewPersonaBio] = useState('');
@@ -178,6 +180,7 @@ export function PersonasModal({ settings, personas, onClose }: PersonasModalProp
                       field="bio"
                       rows={3}
                       settings={settings}
+                      addonHelper={addonHelper}
                       placeholder="Who they are: background, personality, how they act. A rough idea is enough for AI Assist."
                       onSave={(patch) => void db.personas.update(persona.id, patch)}
                     />
@@ -185,6 +188,7 @@ export function PersonasModal({ settings, personas, onClose }: PersonasModalProp
                       persona={persona}
                       field="appearance"
                       settings={settings}
+                      addonHelper={addonHelper}
                       placeholder="e.g. tall woman, short silver hair, scar over left brow, worn leather coat"
                       onSave={(patch) => void db.personas.update(persona.id, patch)}
                     />

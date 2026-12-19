@@ -2,6 +2,8 @@
 // pipeline log and the slot runner that falls back to the built-in step.
 // Pure except for the log ring buffer; no DB, no DOM.
 import type { AppSettings, ChatSession, StoryPlan, StoryThread, StoryTime } from '../../types';
+import type { ImportedChat } from '../chatImport';
+import type { WorldDraft } from '../convertToWorld';
 import {
   parseStoryTimeTag,
   storyTimeVerdict,
@@ -37,6 +39,9 @@ export const KNOWN_SLOTS = [
   'backdrop.prompt',
   'reply.post',
   'prompt.final',
+  'card.assist',
+  'world.convert',
+  'import.format',
 ] as const;
 
 export const SLOT_TIMEOUTS_MS: Record<string, number> = {
@@ -61,6 +66,9 @@ export const SLOT_TIMEOUTS_MS: Record<string, number> = {
   'backdrop.prompt': 60000,
   'reply.post': 30000,
   'prompt.final': 10000,
+  'card.assist': 120000,
+  'world.convert': 240000,
+  'import.format': 30000,
 };
 
 /** Input and output contracts for the phase-2 story-state slots. */
@@ -247,6 +255,51 @@ export interface PromptFinalSlotOutput {
   messages: OpenAIMessage[];
 }
 
+/** Input and output contracts for the phase-4 editor and import slots. */
+export interface CardAssistSlotInput {
+  target: 'card' | 'persona';
+  card: {
+    name: string;
+    type?: string;
+    description?: string;
+    personality?: string;
+    scenario?: string;
+    /** StoryCard.first_message, using the card-format field name. */
+    first_mes?: string;
+  };
+  fieldName: string;
+  currentValue: string;
+  action: string;
+  formattingRules: string | null;
+}
+export interface CardAssistSlotOutput {
+  text: string;
+}
+
+export interface WorldConvertSlotInput {
+  card: {
+    name: string;
+    nickname?: string;
+    description: string;
+    personality: string;
+    scenario: string;
+  };
+  characterName: string;
+  personaName: string;
+  /** The exact summary/memories/threads text from worldDraftSources. */
+  sources: string;
+}
+export type WorldConvertSlotOutput = WorldDraft;
+
+export interface ImportFormatSlotInput {
+  fileName: string;
+  text: string;
+}
+export interface ImportFormatSlotOutput {
+  /** Null means this addon does not recognize the file. */
+  chat: ImportedChat | null;
+}
+
 /** Host values needed by validators that assign ids or enforce chat state. */
 export interface SlotValidationContext {
   now?: number;
@@ -263,6 +316,32 @@ export interface SlotValidationContext {
   cast?: Array<{ name: string; active: boolean }>;
   /** Original text for reply.post, or original messages for prompt.final. */
   original?: unknown;
+  /** Names that world.convert must not turn into roster entries. */
+  exclude?: string[];
+  /** Source file name used for import.format's default title. */
+  fileName?: string;
+}
+
+/** Optional modal-facing access to the addon slot runner. */
+export interface AddonSlotHelper {
+  run<T>(
+    slot: string,
+    chat: ChatSession | null,
+    input: Record<string, unknown>,
+    builtin: () => Promise<T>,
+    adapt: (validated: unknown) => T,
+    validation?: SlotValidationContext,
+    opts?: { requireExtra?: string[] },
+  ): Promise<{ value: T; by: string | null }>;
+  first<T>(
+    slot: string,
+    chat: ChatSession | null,
+    input: Record<string, unknown>,
+    adapt: (validated: unknown) => T,
+    validation?: SlotValidationContext,
+  ): Promise<{ value: T; by: string } | null>;
+  has(slot: string, chat: ChatSession | null): boolean;
+  name(addonId: string): string;
 }
 
 /** The built-in clock decision, kept pure so the fallback can be tested. */
@@ -336,6 +415,25 @@ function cleanStoryTime(raw: unknown): StoryTime | null {
   });
   if (!parsed) throw new Error('clock: time is not a valid StoryTime.');
   return parsed;
+}
+
+function cleanWorldEntries(raw: unknown, slot: string, exclude: string[]): WorldDraft['npcs'] {
+  if (!Array.isArray(raw)) throw new Error(`${slot}: expected npc/location arrays.`);
+  const excluded = new Set(exclude.map((name) => name.trim().toLocaleLowerCase()).filter(Boolean));
+  const entries: WorldDraft['npcs'] = [];
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.name !== 'string') {
+      throw new Error(`${slot}: each entry needs a string name.`);
+    }
+    const name = item.name.trim();
+    if (!name || excluded.has(name.toLocaleLowerCase())) continue;
+    if (item.description !== undefined && typeof item.description !== 'string') {
+      throw new Error(`${slot}: entry descriptions must be strings.`);
+    }
+    entries.push({ name, description: (item.description ?? '').trim() });
+    if (entries.length >= 40) break;
+  }
+  return entries;
 }
 
 /**
@@ -682,6 +780,83 @@ export function validateSlotOutput(
       }
       return messages;
     }
+    case 'card.assist': {
+      if (!isRecord(raw) || typeof raw.text !== 'string') {
+        throw new Error('card.assist: expected { text: string }.');
+      }
+      const text = raw.text.trim().slice(0, 20000);
+      if (!text) throw new Error('card.assist: text must not be empty.');
+      return text;
+    }
+    case 'world.convert': {
+      if (
+        !isRecord(raw) ||
+        typeof raw.premise !== 'string' ||
+        !Array.isArray(raw.npcs) ||
+        !Array.isArray(raw.locations)
+      ) {
+        throw new Error('world.convert: expected a WorldDraft with premise, npcs and locations.');
+      }
+      if (raw.name !== undefined && typeof raw.name !== 'string') {
+        throw new Error('world.convert: name must be a string.');
+      }
+      if (raw.rules !== undefined && typeof raw.rules !== 'string') {
+        throw new Error('world.convert: rules must be a string.');
+      }
+      const premise = raw.premise.trim();
+      if (!premise) throw new Error('world.convert: premise must not be empty.');
+      return {
+        name: typeof raw.name === 'string' ? raw.name.trim() : '',
+        premise,
+        rules: typeof raw.rules === 'string' ? raw.rules.trim() : '',
+        npcs: cleanWorldEntries(raw.npcs, 'world.convert', context.exclude ?? []),
+        locations: cleanWorldEntries(raw.locations, 'world.convert', context.exclude ?? []),
+      };
+    }
+    case 'import.format': {
+      if (!isRecord(raw) || !('chat' in raw)) {
+        throw new Error('import.format: expected { chat: ImportedChat | null }.');
+      }
+      const chat = raw.chat;
+      if (chat === null) return null;
+      if (!isRecord(chat) || !Array.isArray(chat.messages) || chat.messages.length === 0) {
+        throw new Error('import.format: chat.messages must be a non-empty array.');
+      }
+      const fallbackTitle = context.fileName
+        ? context.fileName.replace(/\.[^.]+$/, '').replace(/_/g, ' ')
+        : 'Imported chat';
+      const textField = (value: unknown, fallback: string, field: string): string => {
+        if (value === undefined) return fallback;
+        if (typeof value !== 'string') throw new Error(`import.format: ${field} must be a string.`);
+        return value.trim() || fallback;
+      };
+      const now = context.now ?? Date.now();
+      const messages = chat.messages.slice(0, 20000).map((item, index): ImportedChat['messages'][number] => {
+        if (!isRecord(item) || typeof item.name !== 'string' || typeof item.content !== 'string') {
+          throw new Error('import.format: each message needs string name and content.');
+        }
+        const role = item.role;
+        if (role !== 'user' && role !== 'assistant') {
+          throw new Error('import.format: invalid message role.');
+        }
+        let createdAt = now + index;
+        const supplied = item.created_at;
+        if (supplied !== undefined) {
+          if (typeof supplied !== 'number' || !Number.isFinite(supplied)) {
+            throw new Error('import.format: created_at must be a finite number.');
+          }
+          createdAt = supplied;
+        }
+        return { role, name: item.name, content: item.content, created_at: createdAt };
+      });
+      return {
+        format: 'addon' as const,
+        title: textField(chat.title, fallbackTitle, 'title'),
+        userName: textField(chat.userName, 'You', 'userName'),
+        characterName: textField(chat.characterName, '', 'characterName'),
+        messages,
+      };
+    }
     default:
       throw new Error(`Unknown slot "${slot}".`);
   }
@@ -892,6 +1067,53 @@ export function createSlotRunner(deps: SlotRunnerDeps) {
     return results.filter((result): result is ExtendSlotContribution<T> => result !== null);
   }
 
+  /** Run extend providers in order until one returns a valid non-null claim. */
+  async function runFirstSlot<T>(
+    slot: string,
+    ctx: SlotRunContext,
+    input: Record<string, unknown>,
+    adapt: (validated: unknown) => T = (value) => value as T,
+    validation: SlotValidationContext = {},
+  ): Promise<{ value: T; by: string } | null> {
+    const providers = extendSlotProviders(slot, ctx.addons, ctx.settings, ctx.chat);
+    for (const addon of providers) {
+      const manifest = addon.manifest!;
+      const started = now();
+      try {
+        const raw = await deps.callSlot(
+          addon,
+          slot,
+          addonSlotInput(addon, ctx, input),
+          SLOT_TIMEOUTS_MS[slot] ?? 30000,
+        );
+        const value = adapt(validateSlotOutput(slot, raw, validation));
+        recordPipelineRun({
+          at: started,
+          slot,
+          addonId: addon.id,
+          addonName: manifest.name,
+          ms: now() - started,
+          ok: true,
+        });
+        if (value === null || value === undefined) continue;
+        return { value, by: addon.id };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        recordPipelineRun({
+          at: started,
+          slot,
+          addonId: addon.id,
+          addonName: manifest.name,
+          ms: now() - started,
+          ok: false,
+          error: message,
+        });
+        warnOnce(addon, slot, `Skipped this addon's contribution. ${message}`);
+      }
+    }
+    return null;
+  }
+
   /** Run an extend slot as a sequential chain, passing each result to the next provider. */
   async function runChainSlot<T>(
     slot: string,
@@ -941,5 +1163,5 @@ export function createSlotRunner(deps: SlotRunnerDeps) {
     return { value: current, by };
   }
 
-  return { runSlot, runExtendSlot, runChainSlot };
+  return { runSlot, runExtendSlot, runFirstSlot, runChainSlot };
 }

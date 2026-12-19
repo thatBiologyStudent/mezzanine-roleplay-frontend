@@ -169,10 +169,13 @@ export const SLOT_REQUIRED_PERMISSIONS: Record<string, string[]> = {
   'backdrop.prompt': ['pipeline.provide', 'chat.read'],
   'reply.post': ['pipeline.provide', 'chat.read', 'prompt.write'],
   'prompt.final': ['pipeline.provide', 'chat.read', 'prompt.write'],
+  'card.assist': ['pipeline.provide', 'cards.read'],
+  'world.convert': ['pipeline.provide', 'chat.read', 'memory.read', 'cards.read'],
+  'import.format': ['pipeline.provide'],
 };
 
 /** Slots whose active providers all contribute, rather than one replace provider. */
-export const EXTEND_SLOTS: ReadonlySet<string> = new Set(['prompt.block', 'reply.post']);
+export const EXTEND_SLOTS: ReadonlySet<string> = new Set(['prompt.block', 'reply.post', 'import.format']);
 
 /**
  * Pick the addon that provides `slot` for this chat. Candidates declare the slot,

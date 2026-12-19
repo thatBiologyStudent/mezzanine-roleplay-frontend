@@ -60,6 +60,9 @@ export const SLOT_LABELS: Record<string, string> = {
   'backdrop.prompt': 'Backdrop image prompts',
   'reply.post': 'Polishing replies',
   'prompt.final': 'Final prompt check',
+  'card.assist': 'Card editor AI help',
+  'world.convert': 'Turning a chat into a world',
+  'import.format': 'Chat import formats',
 };
 
 /** Plain words for a slot; unknown slots show their raw name. */

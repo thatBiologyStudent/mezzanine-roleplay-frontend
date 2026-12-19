@@ -532,6 +532,9 @@ Every slot needs the `pipeline.provide` permission plus the ones listed here.
 | `backdrop.prompt` | `location: { name, description, visualTags }`, `worldVisualTags`, `imageBackend`, `tagBased` | `{ prompt }` (1–2000 chars) + `negativePrompt?` | 60 s |
 | `reply.post` | `text`, `speaker`, `recentText`, `personaName` | `{ text }` — non-empty, at most `max(4 × original length, 2000)` chars | 30 s |
 | `prompt.final` | `messages: [{ role, content }]`, `model`, `spicy` | `{ messages }` — the validated final message list | 10 s |
+| `card.assist` | `target`, `card`, `fieldName`, `currentValue`, `action`, `formattingRules` | `{ text }` — 1–20000 chars | 120 s |
+| `world.convert` | `card`, `characterName`, `personaName`, `sources` | `WorldDraft` — `{ name, premise, rules, npcs, locations }` | 240 s |
+| `import.format` | `fileName`, `text` (text files only) | `{ chat: ImportedChat \| null }` — first non-null chat wins | 30 s |
 
 Slot permissions besides `pipeline.provide`: `summary`, `memory.extract` and
 `relations` need `chat.read` + `memory.write`; `memory.recall` and
@@ -541,18 +544,23 @@ Slot permissions besides `pipeline.provide`: `summary`, `memory.extract` and
 need `chat.read` + `memory.write`; `prompt.block` and `lorebook.match` need
 `chat.read` + `prompt.write`; `speaker.pick`, `impersonate`, `scene.trigger`
 and `backdrop.prompt` need `chat.read`; `reply.post` and `prompt.final` need
-`chat.read` + `prompt.write`. When an extension provides `memory.embed`, its
-scores replace the app's meaning scores even when semantic memory is off in
-Settings.
+`chat.read` + `prompt.write`; `card.assist` needs `cards.read` (persona
+assists also need `personas.read`); `world.convert` needs `chat.read` +
+`memory.read` + `cards.read`; `import.format` needs no additional permission.
+When an extension provides `memory.embed`, its scores replace the app's meaning
+scores even when semantic memory is off in Settings.
 
-**One provider or many:** every slot above except `prompt.block` and
-`reply.post` is a *replace* slot — one addon is in charge, and when several
+**One provider or many:** every slot above except `prompt.block`, `reply.post`
+and `import.format` is a *replace* slot — one addon is in charge, and when several
 installed extensions declare it the user's pick in Settings → Addons wins
 (otherwise the earliest install). `prompt.block` is an *extend* slot: all active
 providers run in parallel (in the user's order, then install order) and each
 contributes its own headed section to the prompt. `reply.post` is also an
 *extend* slot, but its providers run as a **chain** in that order: each receives
-the previous provider's text, and a failed provider is skipped.
+the previous provider's text, and a failed provider is skipped. `import.format`
+is an *extend*/first-claim slot: providers run in that order, and the first valid
+non-null `chat` wins. Return `{ chat: null }` for files you do not handle; it
+receives text files only.
 
 **What the host validates:** a wrong shape means the built-in fallback for
 that call. Beyond the general cleaning above:
@@ -601,12 +609,28 @@ that call. Beyond the general cleaning above:
   `user` or `assistant` and string content. The last message's role must match
   the original, and the total content may not exceed twice the original total
   plus 20000 chars. Anything else falls back to the original prompt.
+- `card.assist` — `text` is trimmed, must be non-empty and is capped at 20000
+  chars. Persona target fields are sent only when the addon also has
+  `personas.read`.
+- `world.convert` — `premise` must be non-empty; strings are trimmed. NPC and
+  location arrays are capped at 40 entries, entries need a non-empty name, and
+  names matching the character or persona are dropped case-insensitively.
+- `import.format` — `chat: null` passes to the next provider. Otherwise `title`,
+  `userName` and `characterName` are strings with defaults; `messages` must be a
+  non-empty array of at most 20000 entries. Each message needs role `user` or
+  `assistant`, string `name` and `content`, and a finite numeric `created_at`
+  (defaulting to the current time plus its index). The host sets `format` to
+  `addon`.
 
 **What the user sees:** `speaker.pick` adds a “picked by `<addon>`” marker with
 the tooltip “An addon chose who speaks”. `reply.post` adds “polished by
 `<names>`” and, when the original text is kept, a **Show original** toggle.
 `prompt.final` does not add a header badge; the model-used text has the title
 “Prompt adjusted by `<addon>`” when the provider changed the prompt.
+`card.assist` adds `(by <addon>)` to its success toast. `world.convert` shows
+“Drafted by `<addon>`” under the dialog heading. For `import.format`, the file
+name shows “Read by `<addon>`” next to it; with an `import.format` addon
+installed, the file picker accepts any file.
 
 **`prompt.final` is the most powerful slot:** it sees the whole prompt,
 including character cards and chat history, and can change what is sent to the

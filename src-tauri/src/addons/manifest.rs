@@ -25,7 +25,7 @@ pub const KNOWN_PERMISSIONS: [&str; 10] = [
 
 /// Slots a background addon can provide (API v2). Each needs `pipeline.provide`
 /// plus the permissions from [`slot_permissions`].
-pub const KNOWN_SLOTS: [&str; 21] = [
+pub const KNOWN_SLOTS: [&str; 24] = [
     "summary",
     "memory.extract",
     "memory.recall",
@@ -47,6 +47,9 @@ pub const KNOWN_SLOTS: [&str; 21] = [
     "backdrop.prompt",
     "reply.post",
     "prompt.final",
+    "card.assist",
+    "world.convert",
+    "import.format",
 ];
 
 /// Events a background addon can subscribe to (API v2).
@@ -75,6 +78,9 @@ pub fn slot_permissions(slot: &str) -> &'static [&'static str] {
         "prompt.block" | "lorebook.match" => &["chat.read", "prompt.write"],
         "speaker.pick" | "impersonate" | "scene.trigger" | "backdrop.prompt" => &["chat.read"],
         "reply.post" | "prompt.final" => &["chat.read", "prompt.write"],
+        "card.assist" => &["cards.read"],
+        "world.convert" => &["chat.read", "memory.read", "cards.read"],
+        "import.format" => &[],
         _ => &[],
     }
 }
@@ -969,6 +975,50 @@ mod tests {
                 expect_err(&m, "0.3.2").contains(&format!("The slot \"{slot}\" needs the permission \"prompt.write\"."))
             );
         }
+    }
+
+    #[test]
+    fn phase_four_slots_validate_their_permissions() {
+        let mut card = extension();
+        card.slots = vec!["card.assist".to_string()];
+        card.events.clear();
+        card.permissions = vec![
+            "cards.read".to_string(),
+            "pipeline.provide".to_string(),
+        ];
+        assert!(card.validate("0.3.2").is_ok());
+        card.permissions.retain(|p| p != "cards.read");
+        assert!(
+            expect_err(&card, "0.3.2")
+                .contains("The slot \"card.assist\" needs the permission \"cards.read\".")
+        );
+
+        let mut world = extension();
+        world.slots = vec!["world.convert".to_string()];
+        world.events.clear();
+        world.permissions = vec![
+            "cards.read".to_string(),
+            "chat.read".to_string(),
+            "memory.read".to_string(),
+            "pipeline.provide".to_string(),
+        ];
+        assert!(world.validate("0.3.2").is_ok());
+        world.permissions.retain(|p| p != "memory.read");
+        assert!(
+            expect_err(&world, "0.3.2")
+                .contains("The slot \"world.convert\" needs the permission \"memory.read\".")
+        );
+
+        let mut import = extension();
+        import.slots = vec!["import.format".to_string()];
+        import.events.clear();
+        import.permissions = vec!["pipeline.provide".to_string()];
+        assert!(import.validate("0.3.2").is_ok());
+        import.permissions.clear();
+        assert!(
+            expect_err(&import, "0.3.2")
+                .contains("The slot \"import.format\" needs the permission \"pipeline.provide\".")
+        );
     }
 
     #[test]

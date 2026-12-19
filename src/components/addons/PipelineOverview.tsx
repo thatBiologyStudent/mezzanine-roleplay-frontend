@@ -30,6 +30,7 @@ const PHASES: Array<{ heading: string; slots: string[] }> = [
   { heading: 'Images', slots: ['scene.trigger', 'scene.prompt', 'backdrop.prompt'] },
   { heading: 'Replies', slots: ['speaker.pick', 'impersonate', 'reply.post'] },
   { heading: 'Prompt', slots: ['prompt.block', 'lorebook.match', 'prompt.final'] },
+  { heading: 'Editor & import', slots: ['card.assist', 'world.convert', 'import.format'] },
 ];
 
 /** Enabled extensions that can actually provide `slot` (declare it + hold its permissions). */

@@ -28,10 +28,10 @@ import {
 } from './services/cards/cardSessions';
 import { startAddonUpdateChecks } from './services/addons/updates';
 import { callAddonSlot } from './services/addons/backgroundHost';
-import { isExtension, resolveSlotProvider } from './services/addons/extensions';
+import { EXTEND_SLOTS, extendSlotProviders, isExtension, resolveSlotProvider } from './services/addons/extensions';
 import type { SlotOwnerInfo } from './components/addons/HandledBy';
 import { emitExtensionEvent } from './services/addons/events';
-import { createSlotRunner, builtinSceneTrigger, shouldAdvancePlanStep, shouldCheckStoryClock } from './services/addons/slots';
+import { createSlotRunner, builtinSceneTrigger, shouldAdvancePlanStep, shouldCheckStoryClock, type AddonSlotHelper, type SlotValidationContext } from './services/addons/slots';
 import { notifyAddonsChanged, useAddons } from './hooks/useAddons';
 import { AddonView } from './components/addons/AddonView';
 import { BackgroundAddonHost } from './components/addons/BackgroundAddonHost';
@@ -283,6 +283,44 @@ function StudioShell() {
   const slotCtx = (chat: ChatSession | null) => ({ addons: addonsRef.current, settings: settingsRef.current, chat });
   const slotProvider = (slot: string, chat: ChatSession | null) =>
     resolveSlotProvider(slot, addonsRef.current, settingsRef.current, chat);
+  const addonSlotHelper: AddonSlotHelper = {
+    async run<T>(
+      slot: string,
+      chat: ChatSession | null,
+      input: Record<string, unknown>,
+      builtin: () => Promise<T>,
+      adapt: (validated: unknown) => T,
+      validation: SlotValidationContext = {},
+      opts?: { requireExtra?: string[] },
+    ) {
+      const requireExtra = opts?.requireExtra;
+      if (requireExtra?.length) {
+        const provider = resolveSlotProvider(slot, addonsRef.current, settingsRef.current, chat);
+        if (requireExtra.some((permission) => !provider?.addon.grantedPermissions.includes(permission))) {
+          return { value: await builtin(), by: null };
+        }
+      }
+      const result = await slotRunner.runSlot<T>(slot, slotCtx(chat), input, builtin, adapt, validation);
+      return { value: result.value, by: result.by?.id ?? null };
+    },
+    async first<T>(
+      slot: string,
+      chat: ChatSession | null,
+      input: Record<string, unknown>,
+      adapt: (validated: unknown) => T,
+      validation: SlotValidationContext = {},
+    ) {
+      return slotRunner.runFirstSlot<T>(slot, slotCtx(chat), input, adapt, validation);
+    },
+    has(slot, chat) {
+      return EXTEND_SLOTS.has(slot)
+        ? extendSlotProviders(slot, addonsRef.current, settingsRef.current, chat).length > 0
+        : resolveSlotProvider(slot, addonsRef.current, settingsRef.current, chat) !== null;
+    },
+    name(addonId) {
+      return addonsRef.current.find((addon) => addon.id === addonId)?.manifest?.name ?? addonId.split('.').pop() ?? addonId;
+    },
+  };
   const emitEvent = (name: string, chat: ChatSession | null, data: Record<string, unknown>) =>
     emitExtensionEvent(addonsRef.current, settingsRef.current, chat, name, data);
   const finalPromptForTurn = async (
@@ -3965,7 +4003,7 @@ function StudioShell() {
       )}
 
       {/* Modals */}
-      {personasOpen && <PersonasModal settings={settings} personas={personas} onClose={() => setPersonasOpen(false)} />}
+      {personasOpen && <PersonasModal settings={settings} personas={personas} addonHelper={addonSlotHelper} onClose={() => setPersonasOpen(false)} />}
 
       {settingsOpen && (
         <SettingsModal
@@ -4026,6 +4064,7 @@ function StudioShell() {
           cards={cards}
           personas={personas}
           settings={settings}
+          addonHelper={addonSlotHelper}
           initialFile={chatImportFile}
           onClose={() => {
             setChatImportOpen(false);
@@ -4071,6 +4110,7 @@ function StudioShell() {
           initialType={cardEditorState.initialType}
           settings={settings}
           effectiveSpicy={effectiveSpicy}
+          addonHelper={addonSlotHelper}
           onSave={handleSaveCard}
           onDelete={cardEditorState.card ? handleDeleteCard : undefined}
           onClose={() => setCardEditorState({ open: false, card: null, initialType: 'character' })}
@@ -4098,6 +4138,7 @@ function StudioShell() {
           personaName={activePersona.name}
           settings={settings}
           spicy={effectiveSpicy}
+          addonHelper={addonSlotHelper}
           onCreate={handleConvertToWorld}
           onClose={() => setConvertToWorldOpen(false)}
         />

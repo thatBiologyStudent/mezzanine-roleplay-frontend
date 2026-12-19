@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChatSession, StoryPlan, StoryThread, StoryTime } from '../../types';
+import type { ImportedChat } from '../chatImport';
 import type { AddonInfo, Manifest } from './types';
 import {
   createSlotRunner,
@@ -486,6 +487,84 @@ test('validateSlotOutput: prompt.final checks roles, final role and size', () =>
   );
 });
 
+test('validateSlotOutput: card.assist trims, caps and rejects empty text', () => {
+  assert.equal(validateSlotOutput('card.assist', { text: '  Helpful text  ' }), 'Helpful text');
+  assert.equal((validateSlotOutput('card.assist', { text: 'x'.repeat(20001) }) as string).length, 20000);
+  assert.throws(() => validateSlotOutput('card.assist', { text: '   ' }), /empty/);
+  assert.throws(() => validateSlotOutput('card.assist', {}), /card.assist/);
+});
+
+test('validateSlotOutput: world.convert trims, excludes names and caps roster entries', () => {
+  const result = validateSlotOutput(
+    'world.convert',
+    {
+      name: '  New World  ',
+      premise: '  A premise.  ',
+      rules: '  Rules.  ',
+      npcs: [
+        { name: ' Card ', description: 'excluded' },
+        { name: ' ', description: 'empty' },
+        ...Array.from({ length: 45 }, (_, i) => ({ name: `NPC ${i}`, description: ` description ${i} ` })),
+      ],
+      locations: [{ name: ' PERSONA ', description: 'excluded' }, { name: ' Harbour ', description: ' A place. ' }],
+    },
+    { exclude: ['card', 'Persona'] },
+  ) as { name: string; premise: string; rules: string; npcs: Array<{ name: string; description: string }>; locations: Array<{ name: string; description: string }> };
+  assert.equal(result.name, 'New World');
+  assert.equal(result.premise, 'A premise.');
+  assert.equal(result.rules, 'Rules.');
+  assert.equal(result.npcs.length, 40);
+  assert.equal(result.npcs[0].name, 'NPC 0');
+  assert.equal(result.npcs[0].description, 'description 0');
+  assert.deepEqual(result.locations, [{ name: 'Harbour', description: 'A place.' }]);
+  assert.throws(
+    () => validateSlotOutput('world.convert', { premise: ' ', npcs: [], locations: [] }),
+    /premise/,
+  );
+  assert.throws(
+    () => validateSlotOutput('world.convert', { premise: 'ok', npcs: [{ name: 4 }], locations: [] }),
+    /name/,
+  );
+});
+
+test('validateSlotOutput: import.format applies defaults and validates messages', () => {
+  const result = validateSlotOutput(
+    'import.format',
+    {
+      chat: {
+        title: '  ',
+        messages: [
+          { role: 'user', name: 'You', content: ' Hello ' },
+          { role: 'assistant', name: 'Bot', content: 'Hi', created_at: 2000 },
+        ],
+      },
+    },
+    { now: 1000, fileName: 'my_file.json' },
+  ) as ImportedChat;
+  assert.equal(result.format, 'addon');
+  assert.equal(result.title, 'my file');
+  assert.equal(result.userName, 'You');
+  assert.equal(result.characterName, '');
+  assert.deepEqual(result.messages.map((message) => message.created_at), [1000, 2000]);
+  assert.equal(result.messages[0].content, ' Hello ');
+  assert.equal(validateSlotOutput('import.format', { chat: null }), null);
+  assert.throws(() => validateSlotOutput('import.format', { chat: { messages: [] } }), /non-empty/);
+  assert.throws(
+    () => validateSlotOutput('import.format', { chat: { messages: [{ role: 'tool', name: 'x', content: 'x' }] } }),
+    /role/,
+  );
+  assert.throws(
+    () => validateSlotOutput('import.format', { chat: { messages: [{ role: 'user', name: 'x', content: 'x', created_at: 'bad' }] } }),
+    /created_at/,
+  );
+  const many = validateSlotOutput('import.format', {
+    chat: {
+      messages: Array.from({ length: 20001 }, (_, i) => ({ role: 'user', name: 'You', content: `${i}` })),
+    },
+  }) as ImportedChat;
+  assert.equal(many.messages.length, 20000);
+});
+
 test('validateSlotOutput: unknown slot throws', () => {
   assert.throws(() => validateSlotOutput('nope', {}), /Unknown slot/);
 });
@@ -734,6 +813,136 @@ test('runExtendSlot: all providers run in order and one failure is skipped with 
 
   await runner.runExtendSlot('prompt.block', ctx, {}, adapt);
   assert.equal(notifications.length, 1, 'the same provider failure does not warn twice');
+});
+
+test('runFirstSlot: slot_order is respected and the first claim stops later providers', async () => {
+  const provider = (id: string, installedAt: number) =>
+    addon({
+      id,
+      installedAt,
+      grantedPermissions: ['pipeline.provide'],
+      manifest: manifest({ id, name: id, slots: ['import.format'] }),
+    });
+  const a = provider('com.example.a', 1000);
+  const b = provider('com.example.b', 2000);
+  const c = provider('com.example.c', 3000);
+  const claim = (name: string) => ({
+    chat: {
+      format: 'addon',
+      title: name,
+      userName: 'You',
+      characterName: 'Bot',
+      messages: [{ role: 'user', name: 'You', content: 'Hi', created_at: 1 }],
+    },
+  });
+  const { runner, calls } = setup({ callSlot: async (addon) => claim(addon.id) });
+  const result = await runner.runFirstSlot<ImportedChat>(
+    'import.format',
+    {
+      addons: [a, b, c],
+      settings: { addon_extensions: { slot_order: { 'import.format': [b.id, a.id, c.id] } } },
+      chat: null,
+    },
+    { fileName: 'x.custom', text: 'x' },
+    (value) => value as ImportedChat,
+  );
+  assert.equal(result?.by, b.id);
+  assert.equal(result?.value.title, b.id);
+  assert.deepEqual(calls.map((call) => call.addon.id), [b.id]);
+});
+
+test('runFirstSlot: a null result moves to the next provider', async () => {
+  const provider = (id: string, installedAt: number) =>
+    addon({
+      id,
+      installedAt,
+      grantedPermissions: ['pipeline.provide'],
+      manifest: manifest({ id, name: id, slots: ['import.format'] }),
+    });
+  const a = provider('com.example.a', 1000);
+  const b = provider('com.example.b', 2000);
+  const c = provider('com.example.c', 3000);
+  const { runner, calls } = setup({
+    callSlot: async (addon) =>
+      addon.id === b.id
+        ? { chat: null }
+        : {
+            chat: {
+              title: addon.id,
+              userName: 'You',
+              characterName: 'Bot',
+              messages: [{ role: 'user', name: 'You', content: 'Hi', created_at: 1 }],
+            },
+          },
+  });
+  const result = await runner.runFirstSlot<ImportedChat>(
+    'import.format',
+    {
+      addons: [a, b, c],
+      settings: { addon_extensions: { slot_order: { 'import.format': [b.id, a.id, c.id] } } },
+      chat: null,
+    },
+    { fileName: 'x.custom', text: 'x' },
+    (value) => value as ImportedChat,
+  );
+  assert.equal(result?.by, a.id);
+  assert.deepEqual(calls.map((call) => call.addon.id), [b.id, a.id]);
+});
+
+test('runFirstSlot: failures are skipped and nobody claims returns null', async () => {
+  const provider = (id: string) =>
+    addon({
+      id,
+      grantedPermissions: ['pipeline.provide'],
+      manifest: manifest({ id, name: id, slots: ['import.format'] }),
+    });
+  const a = provider('com.example.a');
+  const b = provider('com.example.b');
+  const { runner, notifications, calls } = setup({
+    callSlot: async (addon) => {
+      if (addon.id === a.id) throw new Error('bad format');
+      return {
+        chat: {
+          title: addon.id,
+          userName: 'You',
+          characterName: 'Bot',
+          messages: [{ role: 'user', name: 'You', content: 'Hi', created_at: 1 }],
+        },
+      };
+    },
+  });
+  const result = await runner.runFirstSlot<ImportedChat>(
+    'import.format',
+    { addons: [a, b], settings: {}, chat: null },
+    { fileName: 'x.custom', text: 'x' },
+    (value) => value as ImportedChat,
+  );
+  assert.equal(result?.by, b.id);
+  assert.deepEqual(calls.map((call) => call.addon.id), [a.id, b.id]);
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0].title, /failed: Chat import formats/);
+
+  const nobody = setup({ callSlot: async () => ({ chat: null }) });
+  assert.equal(
+    await nobody.runner.runFirstSlot<ImportedChat>(
+      'import.format',
+      { addons: [a, b], settings: {}, chat: null },
+      { fileName: 'x.custom', text: 'x' },
+      (value) => value as ImportedChat,
+    ),
+    null,
+  );
+
+  const empty = setup();
+  assert.equal(
+    await empty.runner.runFirstSlot<ImportedChat>(
+      'import.format',
+      { addons: [], settings: {}, chat: null },
+      {},
+      (value) => value as ImportedChat,
+    ),
+    null,
+  );
 });
 
 test('runChainSlot: providers run sequentially in slot_order and receive the previous text', async () => {
