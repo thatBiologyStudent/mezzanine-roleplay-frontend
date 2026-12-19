@@ -865,11 +865,17 @@ function StudioShell() {
           description: 'To use it as a portrait, drop it on the portrait in the card editor, the World tab or your persona.',
         });
       } else {
-        notify({
-          type: 'warning',
-          title: `Can't import "${file.name}"`,
-          description: 'Drop a character card (PNG, JSON, CHARX), a chat (JSONL, TXT), a lorebook (JSON) or a backup.',
-        });
+        if (!opened && addonSlotHelper.has('import.format', null)) {
+          opened = true;
+          setChatImportFile(file);
+          setChatImportOpen(true);
+        } else {
+          notify({
+            type: 'warning',
+            title: `Can't import "${file.name}"`,
+            description: 'Drop a character card (PNG, JSON, CHARX), a chat (JSONL, TXT), a lorebook (JSON) or a backup.',
+          });
+        }
       }
     }
   };
