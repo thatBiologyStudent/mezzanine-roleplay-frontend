@@ -8,7 +8,14 @@ Mezzanine repository
 
 ## Getting listed
 
-Open a pull request on that repository adding your entry to `catalog.json`.
+Apply in the **#addon-verification** forum on our
+[Discord](https://discord.gg/xmERHKqrb5): one post per addon, with the
+addon's name and id, the GitHub repo (with a release carrying the
+`.mzaddon`), what it does, which permissions and sites it asks for and why,
+and a screenshot. We review it against the checks below and add it to
+`catalog.json`. You can also open a pull request on that repository adding
+your entry yourself; link it in your post.
+
 The file looks like this:
 
 ```json
