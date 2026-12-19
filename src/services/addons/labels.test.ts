@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addonSourceLabel, eventLabel, permissionLabel, slotLabel, sourceLabel, EVENT_LABELS, SLOT_LABELS } from './labels';
+import { addonSourceLabel, eventLabel, permissionIsRisky, permissionLabel, slotLabel, sourceLabel, EVENT_LABELS, SLOT_LABELS } from './labels';
 import type { AddonInfo } from './types';
 
 test('permissionLabel: every known permission has plain words', () => {
@@ -21,6 +21,12 @@ test('permissionLabel: every known permission has plain words', () => {
     assert.notEqual(label, p, `${p} should have a plain-word label`);
     assert.ok(label.length > 0);
   }
+});
+
+test('permissionLabel: prompt.write is live and warning-styled', () => {
+  assert.equal(permissionLabel('prompt.write'), 'Can change what is sent to the AI');
+  assert.equal(permissionIsRisky('prompt.write'), true);
+  assert.equal(permissionIsRisky('chat.read'), false);
 });
 
 test('permissionLabel: unknown permissions fall back to the raw name', () => {

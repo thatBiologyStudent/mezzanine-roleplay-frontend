@@ -19,8 +19,8 @@ background extensions). Anything else in the manifest is rejected at install.
 | `chat.read` | "Read the chat you have open" | `chat.current` — the currently open chat: card, and the last 200 messages. API v3 adds `chat.get`: any chat's branch by id. Also gates the chat-discovered entries in `cards.images` (API v2), chat targets (`chatId`) in `cards.setImage` (API v2), every pipeline event, and the `summary`, `memory.extract`, `relations` and `scene.prompt` slots. |
 | `memory.read` | "Read what the AI remembers" (memories, summary, story notes, relationships) | `memory.list` and `chat.state` (API v3). Also needed for the `memory.recall` and `memory.embed` slots and the `summary.updated` / `memories.changed` events. |
 | `memory.write` | "Change what the AI remembers" | `memory.add`, `memory.update`, `memory.remove` and `chat.setState` (API v3). Also needed for the `summary`, `memory.extract`, `memory.keywords` and `relations` slots. |
-| `pipeline.provide` | "Take over parts of how your chats run" | Required for every slot a background extension declares in `slots`. When the extension is on, Mezzanine calls your handler instead of its built-in step (with a fallback per call). |
-| `prompt.write` | "Change what is sent to the AI" | Reserved for extensions that rewrite prompts. No current API method or slot requires it — the `scene.prompt` slot needs `chat.read` instead. |
+| `pipeline.provide` | "Take over parts of how your chats run" | Required for every slot a background extension declares in `slots`. Replace slots call your handler instead of the built-in step (with a fallback per call); `prompt.block` combines all active providers. |
+| `prompt.write` | "Can change what is sent to the AI" | Required for the `prompt.block` and `lorebook.match` slots; lets an extension contribute prompt blocks or choose lorebook entries. |
 
 Always allowed (no permission needed): `storage.get/set/remove/keys`,
 `blobs.put/get/remove/list/usage` (API v2), `settings.get` (API v3),

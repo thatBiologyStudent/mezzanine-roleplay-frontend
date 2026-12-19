@@ -42,6 +42,7 @@ import { FileDropTarget, isJsonFile } from '../ui/FileDropTarget';
 import { useToast } from '../ui/ToastProvider';
 import { AdvancedPromptPanel } from './AdvancedPromptPanel';
 import type { SlotOwnerInfo } from '../addons/HandledBy';
+import type { AddonInfo } from '../../services/addons/types';
 import { ImageProfileEditor } from './ImageProfileEditor';
 import { ImageConnectionsPanel } from './ImageConnectionsPanel';
 import { ArtStylesPanel } from './ArtStylesPanel';
@@ -75,6 +76,8 @@ interface SettingsModalProps {
   onOpenAddon?: (id: string) => void;
   /** Global pipeline-slot owners (Settings has no active chat): pills on addon-run jobs. */
   slotOwners?: Partial<Record<string, SlotOwnerInfo>>;
+  /** Installed addons for the Prompt Order addon-block row. */
+  addons?: AddonInfo[];
 }
 
 export function SettingsModal({
@@ -85,6 +88,7 @@ export function SettingsModal({
   initialTab,
   onOpenAddon,
   slotOwners,
+  addons = [],
 }: SettingsModalProps) {
   const { notify, confirm } = useToast();
   const hasAddons = isTauriRuntime();
@@ -867,7 +871,7 @@ export function SettingsModal({
           )}
 
           {tab === 'advanced' && (
-            <AdvancedPromptPanel draft={draft} setDraft={setDraft} slotOwners={slotOwners} />
+            <AdvancedPromptPanel draft={draft} setDraft={setDraft} slotOwners={slotOwners} addons={addons} />
           )}
 
           {tab === 'image' && (

@@ -343,6 +343,27 @@ test('validateSlotOutput: discovery reuses scan cleaning', () => {
   assert.throws(() => validateSlotOutput('discovery', { npcs: 'x', places: [] }), /discovery/);
 });
 
+test('validateSlotOutput: lorebook.match keeps candidate order and drops unknown or duplicate ids', () => {
+  assert.deepEqual(
+    validateSlotOutput('lorebook.match', { ids: ['b', 'unknown', 'a', 'b'] }, { lorebookIds: ['a', 'b'] }),
+    { ids: ['b', 'a'] },
+  );
+  assert.deepEqual(validateSlotOutput('lorebook.match', { ids: ['a', 'a'] }), { ids: ['a'] });
+  assert.throws(() => validateSlotOutput('lorebook.match', { ids: 'a' }), /lorebook.match/);
+  assert.throws(() => validateSlotOutput('lorebook.match', { ids: [1] }), /strings/);
+});
+
+test('validateSlotOutput: prompt.block trims and caps text; empty means no block', () => {
+  assert.deepEqual(validateSlotOutput('prompt.block', { text: '  hello  ' }), { text: 'hello' });
+  assert.deepEqual(validateSlotOutput('prompt.block', { text: '   ' }), { text: '' });
+  assert.equal(
+    (validateSlotOutput('prompt.block', { text: 'x'.repeat(5000) }) as { text: string }).text.length,
+    4000,
+  );
+  assert.throws(() => validateSlotOutput('prompt.block', {}), /prompt.block/);
+  assert.throws(() => validateSlotOutput('prompt.block', { text: 4 }), /prompt.block/);
+});
+
 test('validateSlotOutput: unknown slot throws', () => {
   assert.throws(() => validateSlotOutput('nope', {}), /Unknown slot/);
 });
@@ -557,6 +578,40 @@ test('runSlot: a failing builtin propagates its error', async () => {
     ),
     /builtin broke/,
   );
+});
+
+test('runExtendSlot: all providers run in order and one failure is skipped with one warning', async () => {
+  const blockProvider = (id: string, name: string, installedAt: number) =>
+    addon({
+      id,
+      installedAt,
+      grantedPermissions: ['pipeline.provide', 'chat.read', 'prompt.write'],
+      manifest: manifest({ id, name, slots: ['prompt.block'] }),
+    });
+  const a = blockProvider('com.example.a', 'A', 1000);
+  const b = blockProvider('com.example.b', 'B', 2000);
+  const { runner, notifications, calls } = setup({
+    callSlot: async (addon) => {
+      if (addon.id === a.id) throw new Error('timeout');
+      return { text: '  from B  ' };
+    },
+  });
+  const ctx = {
+    addons: [a, b],
+    settings: { addon_extensions: { slot_order: { 'prompt.block': [b.id, a.id] } } },
+    chat: chat(),
+  };
+  const adapt = (value: unknown) => value as { text: string };
+  const first = await runner.runExtendSlot('prompt.block', ctx, { recentText: 'story' }, adapt);
+  assert.deepEqual(first, [{ addonId: b.id, name: 'B', value: { text: 'from B' } }]);
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every((call) => call.timeoutMs === 5000));
+  assert.equal((calls[0].input as Record<string, unknown>).chatId, 'chat-1');
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0].title, /A failed: Prompt blocks/);
+
+  await runner.runExtendSlot('prompt.block', ctx, {}, adapt);
+  assert.equal(notifications.length, 1, 'the same provider failure does not warn twice');
 });
 
 test('story decisions: clock check and plan tag rules stay pure', () => {

@@ -165,6 +165,9 @@ export const SLOT_REQUIRED_PERMISSIONS: Record<string, string[]> = {
   'lorebook.match': ['pipeline.provide', 'chat.read', 'prompt.write'],
 };
 
+/** Slots whose active providers all contribute, rather than one replace provider. */
+export const EXTEND_SLOTS: ReadonlySet<string> = new Set(['prompt.block']);
+
 /**
  * Pick the addon that provides `slot` for this chat. Candidates declare the slot,
  * hold every required permission and are effectiveEnabled for the chat. One
@@ -177,6 +180,7 @@ export function resolveSlotProvider(
   settings: AddonRunSettings,
   chat?: AddonChatContext | null,
 ): { addon: AddonInfo; conflict: boolean } | null {
+  if (EXTEND_SLOTS.has(slot)) return null;
   const required = SLOT_REQUIRED_PERMISSIONS[slot] ?? [];
   const candidates = addons.filter((addon) => {
     if (!addon.manifest?.slots?.includes(slot)) return false;
@@ -190,6 +194,36 @@ export function resolveSlotProvider(
   if (owner) return { addon: owner, conflict: false };
   const earliest = [...candidates].sort((a, b) => a.installedAt - b.installedAt)[0];
   return { addon: earliest, conflict: true };
+}
+
+/**
+ * Every addon that contributes to an extend slot, in contribution order. The
+ * user's slot_order picks come first; all other candidates follow by install time.
+ */
+export function extendSlotProviders(
+  slot: string,
+  addons: AddonInfo[],
+  settings: AddonRunSettings,
+  chat?: AddonChatContext | null,
+): AddonInfo[] {
+  const required = SLOT_REQUIRED_PERMISSIONS[slot] ?? [];
+  const candidates = addons.filter((addon) => {
+    if (!addon.manifest?.slots?.includes(slot)) return false;
+    if (!required.every((p) => addon.grantedPermissions.includes(p))) return false;
+    return activeForChat(addon, settings, chat);
+  });
+  const order = settings.addon_extensions?.slot_order?.[slot] ?? [];
+  const orderIndex = new Map(order.map((id, index) => [id, index] as const));
+  return candidates.sort((a, b) => {
+    const ai = orderIndex.get(a.id);
+    const bi = orderIndex.get(b.id);
+    if (ai !== undefined || bi !== undefined) {
+      if (ai === undefined) return 1;
+      if (bi === undefined) return -1;
+      return ai - bi;
+    }
+    return a.installedAt - b.installedAt || a.id.localeCompare(b.id);
+  });
 }
 
 /**
@@ -207,6 +241,7 @@ export function contestedSlots(
   const others = addons.filter((a) => a.id !== addon.id);
   const contested: Array<{ slot: string; ownerId: string }> = [];
   for (const slot of addon.manifest?.slots ?? []) {
+    if (EXTEND_SLOTS.has(slot)) continue;
     if (ownerPick?.[slot] === addon.id) continue;
     const provider = resolveSlotProvider(slot, others, settings, null);
     if (provider && provider.addon.id !== addon.id) {
@@ -221,6 +256,7 @@ export function slotConflicts(
 ): Array<{ slot: string; other: AddonInfo }> {
   const conflicts: Array<{ slot: string; other: AddonInfo }> = [];
   for (const slot of addon.manifest?.slots ?? []) {
+    if (EXTEND_SLOTS.has(slot)) continue;
     for (const other of addons) {
       if (other.id === addon.id || !other.enabled || !isExtension(other.manifest)) continue;
       if (other.manifest?.slots?.includes(slot)) {

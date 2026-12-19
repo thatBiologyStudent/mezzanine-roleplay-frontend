@@ -66,6 +66,9 @@ import {
 import { enforceBannedPhrases, findBannedHits, parseBannedList } from './services/llm/bannedPhrases';
 import {
   assemblePromptMessages,
+  lorebookCandidates,
+  lorebookRecentText,
+  matchLorebookEntries,
   buildForkedChatMessages,
   compareStoryTime,
   exportChatToMarkdown,
@@ -104,6 +107,8 @@ import {
   STORY_TIME_FALLBACK_MINUTES,
   DEFAULT_MEMORY_LIMIT,
   type MemoryRecallOverride,
+  type LoreMatchOverride,
+  type AddonPromptBlock,
 } from './services/llm/logic';
 import { conflictFields, findPromptConflicts, removeConflicts, type PromptConflict } from './services/llm/promptConflicts';
 import { PromptConflictReview } from './components/modals/PromptConflictReview';
@@ -276,6 +281,9 @@ function StudioShell() {
     resolveSlotProvider(slot, addonsRef.current, settingsRef.current, chat);
   const emitEvent = (name: string, chat: ChatSession | null, data: Record<string, unknown>) =>
     emitExtensionEvent(addonsRef.current, settingsRef.current, chat, name, data);
+
+  // The synchronous preview reuses the last real-send addon inputs for each chat.
+  const lastPromptOverridesRef = useRef<Record<string, { loreMatchOverride?: LoreMatchOverride; addonBlocks?: AddonPromptBlock[] }>>({});
 
   /**
    * The memory context for one reply: meaning scores (the memory.embed slot, or the
@@ -570,6 +578,7 @@ function StudioShell() {
         prunedMessageCount: 0,
       };
     }
+    const lastPromptOverrides = lastPromptOverridesRef.current[activeChat.id];
     return assemblePromptMessages({
       card: activeCast?.scene ?? activeCard,
       groupCards: activeCast?.group ?? [],
@@ -584,6 +593,8 @@ function StudioShell() {
       extraLore: collectExtraLore(activeCast?.all ?? [activeCard], activeChat),
       allowSceneImages: settings.advanced.ai_scene_visualization,
       memorySimilarity: previewSimilarity,
+      loreMatchOverride: lastPromptOverrides?.loreMatchOverride,
+      addonBlocks: lastPromptOverrides?.addonBlocks,
     });
   }, [
     previewSimilarity,
@@ -979,6 +990,72 @@ function StudioShell() {
           : card.name,
     [activePersona.name]
   );
+
+  /** Addon lorebook and prompt-block inputs for one real reply. */
+  const addonPromptInputs = async (
+    chat: ChatSession,
+    card: StoryCard,
+    groupCards: StoryCard[],
+    extraLore: LorebookEntry[],
+    branch: ChatMessage[],
+  ): Promise<{ loreMatchOverride?: LoreMatchOverride; addonBlocks: AddonPromptBlock[] }> => {
+    const candidates = lorebookCandidates(card, groupCards, extraLore);
+    const candidateIds = candidates.map((entry) => entry.id);
+    const recentCorpus = lorebookRecentText(branch, chat.scan_depth);
+    const recentText = branch
+      .slice(-4)
+      .map((m) => `${speakerLabel(m, card, chat)}: ${flattenSpeakerMarkers(m.content)}`)
+      .join('\n\n');
+    const location =
+      getChatLocations(card, chat).find((entry) => entry.location.id === chat.current_location_id)?.location.name ?? null;
+
+    const [lore, blocks] = await Promise.all([
+      slotRunner.runSlot<{ ids: string[] }>(
+        'lorebook.match',
+        slotCtx(chat),
+        {
+          entries: candidates.map((entry) => ({
+            id: entry.id,
+            keys: entry.keys,
+            content: entry.content,
+            enabled: entry.enabled,
+            ...(entry.name !== undefined ? { name: entry.name } : {}),
+            ...(entry.priority !== undefined ? { priority: entry.priority } : {}),
+            ...(entry.constant !== undefined ? { constant: entry.constant } : {}),
+          })),
+          recentText: recentCorpus,
+          scanDepth: chat.scan_depth,
+        },
+        () =>
+          Promise.resolve({
+            ids: matchLorebookEntries(candidates, branch, chat.scan_depth).map((entry) => entry.id),
+          }),
+        (value) => value as { ids: string[] },
+        { lorebookIds: candidateIds },
+      ),
+      slotRunner.runExtendSlot<{ text: string }>(
+        'prompt.block',
+        slotCtx(chat),
+        {
+          recentText,
+          cardName: card.name,
+          personaName: activePersona.name,
+          storyTime: chat.current_story_time ?? null,
+          location,
+        },
+        (value) => value as { text: string },
+      ),
+    ]);
+
+    const loreMatchOverride: LoreMatchOverride | undefined = lore.by
+      ? { ids: lore.value.ids, by: lore.by.id }
+      : undefined;
+    const addonBlocks = blocks
+      .map((block) => ({ addonId: block.addonId, name: block.name, text: block.value.text }))
+      .filter((block) => block.text.length > 0);
+    lastPromptOverridesRef.current[chat.id] = { loreMatchOverride, addonBlocks };
+    return { loreMatchOverride, addonBlocks };
+  };
 
   // Scene Visualization Pipeline for an assistant message
   const visualizeMessage = useCallback(
@@ -1980,10 +2057,19 @@ function StudioShell() {
 
     const memories = await db.memories.where('chat_id').equals(chat.id).toArray();
     const freshBooks = await db.lorebooks.toArray();
-    const { memorySimilarity, memoryRecallOverride } = await recallForTurn(chat, memories, historyBranch);
+    const extraLore = collectExtraLore(castCards, chat, freshBooks);
+    const [
+      { memorySimilarity, memoryRecallOverride },
+      { loreMatchOverride, addonBlocks },
+    ] = await Promise.all([
+      recallForTurn(chat, memories, historyBranch),
+      addonPromptInputs(chat, card, groupCards, extraLore, historyBranch),
+    ]);
     const assembled = assemblePromptMessages({
       memorySimilarity,
       memoryRecallOverride,
+      loreMatchOverride,
+      addonBlocks,
       card,
       chat,
       branchMessages: historyBranch,
@@ -1993,7 +2079,7 @@ function StudioShell() {
       maxTokens: sampling.max_tokens,
       spicyAppendix: spicyFlag ? appendix : '',
       advanced: settings.advanced,
-      extraLore: collectExtraLore(castCards, chat, freshBooks),
+      extraLore,
       allowSceneImages: settings.advanced.ai_scene_visualization,
       groupCards,
       respondAs: opts.respondAs,
@@ -2658,10 +2744,19 @@ function StudioShell() {
     }
     const memories = await db.memories.where('chat_id').equals(activeChat.id).toArray();
     const freshBooks = await db.lorebooks.toArray();
-    const { memorySimilarity, memoryRecallOverride } = await recallForTurn(activeChat, memories, history);
+    const extraLore = collectExtraLore(castCards, activeChat, freshBooks);
+    const [
+      { memorySimilarity, memoryRecallOverride },
+      { loreMatchOverride, addonBlocks },
+    ] = await Promise.all([
+      recallForTurn(activeChat, memories, history),
+      addonPromptInputs(activeChat, card, groupCards, extraLore, history),
+    ]);
     const assembled = assemblePromptMessages({
       memorySimilarity,
       memoryRecallOverride,
+      loreMatchOverride,
+      addonBlocks,
       card,
       chat: activeChat,
       branchMessages: history,
@@ -2671,7 +2766,7 @@ function StudioShell() {
       maxTokens: sampling.max_tokens,
       spicyAppendix: spicyFlag ? spicyAppendix : '',
       advanced: settings.advanced,
-      extraLore: collectExtraLore(castCards, activeChat, freshBooks),
+      extraLore,
       allowSceneImages: false,
       groupCards,
     });
@@ -3679,6 +3774,7 @@ function StudioShell() {
           settings={settings}
           initialTab={settingsTab}
           slotOwners={globalSlotOwners}
+          addons={addons}
           onOpenAddon={(id) => {
             setSettingsOpen(false);
             setSettingsTab('text');

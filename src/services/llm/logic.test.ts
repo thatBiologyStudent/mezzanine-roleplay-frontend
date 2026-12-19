@@ -14,6 +14,7 @@ import {
   getActiveBranchMessages,
   getSiblingsForMessage,
   matchMemories,
+  lorebookEntriesFromIds,
   rankMemories,
   parseAndStripNewNpcTags,
   parseStructuredTags,
@@ -554,4 +555,60 @@ test('assemblePromptMessages matches an old chat without greeting_index by the r
   });
   assert.ok(sys.includes('ALT TWO SCENARIO'), 'matched after {{user}} macro replacement');
   assert.ok(!sys.includes('CARD SCENARIO'));
+});
+
+test('assemblePromptMessages honours lore overrides and renders addon blocks at their ordered position', () => {
+  const card: StoryCard = {
+    id: 'w', type: 'world', name: 'World', description: '', personality: '', scenario: '',
+    first_message: '', mes_example: '', system_prompt: '', visual_tags: '',
+    lorebook: [
+      { id: 'l1', keys: ['alpha'], content: 'First lore', enabled: true },
+      { id: 'l2', keys: ['beta'], content: 'Second lore', enabled: true },
+      { id: 'l3', keys: ['gamma'], content: 'Third lore', enabled: true },
+    ],
+    npcs: [], locations: [], tags: [], created_at: 0, updated_at: 0,
+  };
+  const chat = {
+    id: 'c', card_id: 'w', title: 't', persona_id: 'p', active_leaf_id: null, active_children: {},
+    authors_note: '', authors_note_depth: 2, scan_depth: 4, memory_interval: 8, summary_interval: 12,
+    last_memory_msg_count: 0, last_summary_msg_count: 0, rolling_summary: 'Summary', auto_visualize_every: 0,
+    spicy_override: 'inherit', created_at: 0, updated_at: 0,
+  } as ChatSession;
+  const persona: UserPersona = { id: 'p', name: 'Rowan', bio: '', created_at: 0 };
+  const branch: ChatMessage[] = [
+    { id: 'm', chat_id: 'c', parent_id: null, role: 'user', content: 'alpha beta gamma', created_at: 1, updated_at: 1 },
+  ];
+  const advanced = {
+    ...DEFAULT_ADVANCED_SETTINGS,
+    block_order: [
+      { id: 'main' as const, enabled: true },
+      { id: 'addons' as const, enabled: true },
+      { id: 'summary' as const, enabled: true },
+      { id: 'lore' as const, enabled: true },
+    ],
+  };
+  const result = assemblePromptMessages({
+    card, chat, branchMessages: branch, memories: [], persona, contextBudget: 8000, maxTokens: 400, advanced,
+    loreMatchOverride: { ids: ['l3', 'unknown', 'l1', 'l3'] },
+    addonBlocks: [
+      { addonId: 'a', name: 'Addon A', text: 'Block A' },
+      { addonId: 'b', name: 'Addon B', text: 'Block B' },
+    ],
+  });
+  const sys = result.messages[0].content;
+  assert.deepEqual(result.matchedLoreIds, ['l3', 'l1']);
+  assert.ok(sys.indexOf('## Addon A') < sys.indexOf('## Story So Far'));
+  assert.ok(sys.indexOf('## Addon B') < sys.indexOf('## Story So Far'));
+  assert.ok(sys.indexOf('Third lore') < sys.indexOf('First lore'));
+  assert.ok(!sys.includes('unknown'));
+  assert.deepEqual(lorebookEntriesFromIds(card.lorebook, ['l2', 'l2', 'missing']), [card.lorebook[1]]);
+
+  const disabled = assemblePromptMessages({
+    card, chat, branchMessages: branch, memories: [], persona, contextBudget: 8000, maxTokens: 400,
+    advanced: { ...advanced, block_order: advanced.block_order.map((block) =>
+      block.id === 'addons' ? { ...block, enabled: false } : block
+    ) },
+    addonBlocks: [{ addonId: 'a', name: 'Addon A', text: 'Block A' }],
+  });
+  assert.ok(!disabled.messages[0].content.includes('## Addon A'));
 });

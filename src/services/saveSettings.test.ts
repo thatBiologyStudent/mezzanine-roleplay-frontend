@@ -16,6 +16,7 @@ test('mergeSaveSettings: the stored addon_extensions wins over the stale draft',
     addon_extensions: {
       values: { 'app.mezzanine.everyone-is-a-cat': { dev_fail: 'throw' } },
       slot_owners: { 'scene.prompt': 'app.mezzanine.everyone-is-a-cat' },
+      slot_order: { 'prompt.block': ['app.mezzanine.everyone-is-a-cat'] },
     },
   });
   const merged = mergeSaveSettings(draft, stored);

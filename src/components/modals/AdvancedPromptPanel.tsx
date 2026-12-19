@@ -12,12 +12,16 @@ import type { AdvancedPromptSettings, AppSettings, FinalInstructionsPlacement } 
 import { useEmbedderState } from '../../services/memory/recall';
 import { EMBEDDING_MODEL_LABEL, loadEmbedder } from '../../services/memory/semantic';
 import { HandledBy, type SlotOwnerInfo } from '../addons/HandledBy';
+import { extendSlotProviders } from '../../services/addons/extensions';
+import type { AddonInfo } from '../../services/addons/types';
 
 interface AdvancedPromptPanelProps {
   draft: AppSettings;
   setDraft: React.Dispatch<React.SetStateAction<AppSettings>>;
   /** Global pipeline-slot owners (no active chat in Settings): pills on addon-run jobs. */
   slotOwners?: Partial<Record<string, SlotOwnerInfo>>;
+  /** Installed addons, used to show the addon-block row and its providers. */
+  addons?: AddonInfo[];
 }
 
 type TextKey = {
@@ -29,8 +33,10 @@ type TextKey = {
 const textareaCls =
   'mt-1 w-full rounded-lg border border-[#2A2A34] bg-[#0E0E12] p-2.5 text-xs leading-relaxed text-[#ECEAE4] placeholder-[#6B6860] focus:border-[#D99B3E] focus:outline-none';
 
-export function AdvancedPromptPanel({ draft, setDraft, slotOwners }: AdvancedPromptPanelProps) {
+export function AdvancedPromptPanel({ draft, setDraft, slotOwners, addons = [] }: AdvancedPromptPanelProps) {
   const adv = draft.advanced;
+  const promptBlockProviders = extendSlotProviders('prompt.block', addons, draft, null);
+  const hasPromptBlockExtension = addons.some((addon) => addon.manifest?.slots?.includes('prompt.block'));
   const embedder = useEmbedderState();
   const patch = (p: Partial<AdvancedPromptSettings>) =>
     setDraft((prev) => ({ ...prev, advanced: { ...prev.advanced, ...p } }));
@@ -271,6 +277,7 @@ export function AdvancedPromptPanel({ draft, setDraft, slotOwners }: AdvancedPro
         <ol className="space-y-1">
           {adv.block_order.map((block, idx) => {
             const meta = PROMPT_BLOCK_META[block.id];
+            if (block.id === 'addons' && !hasPromptBlockExtension) return null;
             return (
               <li
                 key={block.id}
@@ -298,7 +305,13 @@ export function AdvancedPromptPanel({ draft, setDraft, slotOwners }: AdvancedPro
                 <span className="min-w-0 flex-1">
                   <span className="text-xs font-medium text-[#ECEAE4]">{meta.label}</span>
                   {meta.worldOnly && <span className="ml-1.5 text-[10px] text-[#706D64]">world cards</span>}
-                  <span className="block truncate text-[11px] text-[#706D64]">{meta.description}</span>
+                  <span className="block text-[11px] text-[#706D64]">
+                    {block.id === 'addons'
+                      ? promptBlockProviders.length > 0
+                        ? `Filled by ${promptBlockProviders.map((addon) => addon.manifest?.name ?? addon.id).join(', ')}`
+                        : 'No active addon providers.'
+                      : meta.description}
+                  </span>
                 </span>
                 <button
                   type="button"

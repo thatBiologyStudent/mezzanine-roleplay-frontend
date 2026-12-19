@@ -330,6 +330,20 @@ function withSogniFilterDefault(sogni: SogniImageConfig): SogniImageConfig {
 
 export function normalizeSettings(stored: Partial<AppSettings> | undefined | null): AppSettings {
   if (!stored) return DEFAULT_SETTINGS;
+  const hadAddonBlock = stored.advanced?.block_order?.some((block) => block.id === 'addons') === true;
+  const storedHasSummary = stored.advanced?.block_order
+    ? stored.advanced.block_order.some((block) => block.id === 'summary')
+    : true;
+  const advanced = normalizeAdvancedSettings(stored.advanced);
+  if (!hadAddonBlock) {
+    // The addon block belongs immediately before the rolling summary on upgraded settings.
+    const order = advanced.block_order.filter((block) => block.id !== 'addons');
+    const addonBlock = { id: 'addons' as const, enabled: true };
+    const summaryIndex = storedHasSummary ? order.findIndex((block) => block.id === 'summary') : -1;
+    if (summaryIndex >= 0) order.splice(summaryIndex, 0, addonBlock);
+    else order.push(addonBlock);
+    advanced.block_order = order;
+  }
   const withProfile = (p: AppSettings['image_profile'] | undefined, d: AppSettings['image_profile']) =>
     p
       ? {
@@ -352,7 +366,7 @@ export function normalizeSettings(stored: Partial<AppSettings> | undefined | nul
     // Presets always come from the current defaults (so new presets appear on upgrade); customs carry over.
     art_styles: [...DEFAULT_ART_STYLES, ...(stored.art_styles ?? []).filter((s) => s && !s.preset)],
     task_models: stored.task_models ?? {},
-    advanced: normalizeAdvancedSettings(stored.advanced),
+    advanced,
   };
   const withText = adoptPrimaryProvider(
     deriveTextConnections(merged, Array.isArray(stored.text_connections) ? stored.text_connections : [])

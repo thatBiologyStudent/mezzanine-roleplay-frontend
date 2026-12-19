@@ -12,6 +12,7 @@ export const PROMPT_BLOCK_META: Record<
   formatting: { label: 'Formatting Rules', description: 'Action / thought / speech conventions.' },
   prose_rules: { label: 'Prose Rules', description: 'Style guidance for the writing itself.' },
   spicy: { label: 'Spicy Directive', description: 'Spicy profile appendix (only when Spicy Mode is on).' },
+  addons: { label: 'Addon blocks', description: 'Contributions from background extensions.' },
   summary: {
     label: 'Story Summary',
     description: 'Rolling summary. Always included whenever a summary exists.',
@@ -33,6 +34,7 @@ export const DEFAULT_BLOCK_ORDER: PromptBlockSetting[] = [
   { id: 'prose_rules', enabled: true },
   { id: 'custom', enabled: true },
   { id: 'spicy', enabled: true },
+  { id: 'addons', enabled: true },
   { id: 'summary', enabled: true },
   { id: 'lore', enabled: true },
   { id: 'memories', enabled: true },

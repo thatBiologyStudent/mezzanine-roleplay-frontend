@@ -500,6 +500,7 @@ export type PromptBlockId =
   | 'formatting'
   | 'prose_rules'
   | 'spicy'
+  | 'addons'
   | 'summary'
   | 'lore'
   | 'memories'
@@ -746,6 +747,8 @@ export interface AppSettings {
     values?: Record<string, Record<string, unknown>>;
     /** addonId -> true: the extension may run in chats where Spicy Mode is in effect (default off). */
     spicy_allowed?: Record<string, boolean>;
+    /** slot name -> addon ids in the order their contributions are combined. */
+    slot_order?: Record<string, string[]>;
   };
 }
 

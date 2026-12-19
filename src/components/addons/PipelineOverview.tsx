@@ -7,7 +7,7 @@ import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import type { AppSettings } from '../../types';
 import { getPipelineLog, lastPipelineError, onPipelineLog } from '../../services/addons/slots';
-import { isExtension, resolveSlotProvider, SLOT_REQUIRED_PERMISSIONS } from '../../services/addons/extensions';
+import { extendSlotProviders, isExtension, resolveSlotProvider, SLOT_REQUIRED_PERMISSIONS } from '../../services/addons/extensions';
 import { slotLabel } from '../../services/addons/labels';
 import type { AddonInfo } from '../../services/addons/types';
 
@@ -19,7 +19,7 @@ const selectInput =
 /**
  * Slots grouped for display (the plan's grouping). Phase 2 story-state slots are
  * all replace slots for now, including the plan's R/E entries: one provider wins.
- * prompt.block and lorebook.match are registered but wired in phase 2b.
+ * prompt.block combines all active providers; lorebook.match is a replace slot.
  */
 const PHASES: Array<{ heading: string; slots: string[] }> = [
   { heading: 'Memory', slots: ['summary', 'memory.extract', 'memory.recall', 'memory.embed', 'memory.keywords'] },
@@ -28,6 +28,7 @@ const PHASES: Array<{ heading: string; slots: string[] }> = [
     slots: ['relations', 'threads', 'storyPlan.create', 'storyPlan.check', 'clock', 'discovery', 'presence'],
   },
   { heading: 'Images', slots: ['scene.prompt'] },
+  { heading: 'Prompt', slots: ['prompt.block', 'lorebook.match'] },
 ];
 
 /** Enabled extensions that can actually provide `slot` (declare it + hold its permissions). */
@@ -46,10 +47,12 @@ export function PipelineOverview({
   addons,
   settings,
   onSlotOwner,
+  onSlotOrder,
 }: {
   addons: AddonInfo[];
   settings: Pick<AppSettings, 'addon_extensions'>;
   onSlotOwner: (slot: string, addonId: string) => void;
+  onSlotOrder: (slot: string, addonIds: string[]) => void;
 }) {
   const [open, setOpen] = useState(true);
   // Re-render when the pipeline log changes so errors appear/disappear live.
@@ -71,13 +74,58 @@ export function PipelineOverview({
                 {phase.slots.map((slot) => {
                   const provider = resolveSlotProvider(slot, addons, settings, null);
                   const candidates = slotCandidates(slot, addons);
+                  const orderedProviders =
+                    slot === 'prompt.block' ? extendSlotProviders(slot, addons, settings, null) : [];
+                  const moveProvider = (index: number, direction: -1 | 1) => {
+                    const ids = orderedProviders.map((addon) => addon.id);
+                    const target = index + direction;
+                    if (target < 0 || target >= ids.length) return;
+                    [ids[index], ids[target]] = [ids[target], ids[index]];
+                    onSlotOrder(slot, ids);
+                  };
                   // Newest failed run of this slot, when the latest one failed.
                   const error = lastPipelineError(slot);
                   return (
                     <li key={slot}>
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-xs text-[#CFCBC0]">{slotLabel(slot)}</span>
-                        {candidates.length > 1 ? (
+                        {slot === 'prompt.block' ? (
+                          orderedProviders.length === 0 ? (
+                            <span className="text-[11px] text-[#9C988D]">Built-in (no addon blocks)</span>
+                          ) : (
+                            <span className="flex flex-wrap items-center gap-1">
+                              {orderedProviders.map((addon, index) => (
+                                <span key={addon.id} className="inline-flex items-center gap-1">
+                                  <span className="text-[11px] text-[#9C988D]">
+                                    {addon.manifest?.name ?? addon.id}
+                                  </span>
+                                  {orderedProviders.length > 1 && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={index === 0}
+                                        onClick={() => moveProvider(index, -1)}
+                                        aria-label={`Move ${addon.manifest?.name ?? addon.id} up`}
+                                        className="rounded p-0.5 text-[#9C988D] hover:text-[#ECEAE4] disabled:opacity-30"
+                                      >
+                                        <ChevronUp className="h-3 w-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={index === orderedProviders.length - 1}
+                                        onClick={() => moveProvider(index, 1)}
+                                        aria-label={`Move ${addon.manifest?.name ?? addon.id} down`}
+                                        className="rounded p-0.5 text-[#9C988D] hover:text-[#ECEAE4] disabled:opacity-30"
+                                      >
+                                        <ChevronDown className="h-3 w-3" />
+                                      </button>
+                                    </>
+                                  )}
+                                </span>
+                              ))}
+                            </span>
+                          )
+                        ) : candidates.length > 1 ? (
                           <select
                             className={selectInput}
                             value={provider?.addon.id ?? ''}

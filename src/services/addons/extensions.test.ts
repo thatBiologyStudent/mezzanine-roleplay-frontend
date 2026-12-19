@@ -6,6 +6,7 @@ import {
   coerceSettingValue,
   effectiveEnabled,
   effectiveSettings,
+  extendSlotProviders,
   isExtension,
   contestedSlots,
   resolveSlotProvider,
@@ -393,5 +394,44 @@ test('spicy chats: an addon without the opt-in is off, an allowed one runs', () 
     resolveSlotProvider('summary', [provider], allowed, null)?.addon.id,
     'com.example.a',
     'global spicy, allowed: provider',
+  );
+});
+
+test('extendSlotProviders: slot_order first, then install time; permissions and spicy filter', () => {
+  const provider = (id: string, installedAt: number, extra: Partial<AddonInfo> = {}) =>
+    addon({
+      id,
+      installedAt,
+      grantedPermissions: ['pipeline.provide', 'chat.read', 'prompt.write'],
+      manifest: manifest({ id, slots: ['prompt.block'] }),
+      ...extra,
+    });
+  const a = provider('com.example.a', 1000);
+  const b = provider('com.example.b', 2000);
+  const c = provider('com.example.c', 3000);
+  const noPermission = provider('com.example.no', 500, { grantedPermissions: ['pipeline.provide', 'chat.read'] });
+  const off = provider('com.example.off', 100, { enabled: false });
+  const addons = [a, b, c, noPermission, off];
+
+  assert.equal(resolveSlotProvider('prompt.block', [a], {}), null, 'extend slots have no single owner');
+  assert.deepEqual(contestedSlots(a, [a, b], {}), [], 'extend slots do not trigger replace-slot conflicts');
+  assert.deepEqual(
+    extendSlotProviders('prompt.block', addons, {}, null).map((addon) => addon.id),
+    ['com.example.a', 'com.example.b', 'com.example.c'],
+  );
+  assert.deepEqual(
+    extendSlotProviders(
+      'prompt.block',
+      addons,
+      { addon_extensions: { slot_order: { 'prompt.block': ['com.example.c', 'com.example.a'] } } },
+      null,
+    ).map((addon) => addon.id),
+    ['com.example.c', 'com.example.a', 'com.example.b'],
+  );
+
+  const spicy = { global_spicy_mode: true, addon_extensions: { spicy_allowed: { 'com.example.a': true } } };
+  assert.deepEqual(
+    extendSlotProviders('prompt.block', [a, b], spicy, null).map((addon) => addon.id),
+    ['com.example.a'],
   );
 });

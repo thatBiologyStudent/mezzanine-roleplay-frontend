@@ -1711,17 +1711,29 @@ export function keywordMatches(keyword: string, corpusStems: Set<string>): boole
   return meaningful.length >= 3 ? found >= meaningful.length - 1 : found === meaningful.length;
 }
 
+/** The lorebook candidate list shared by prompt assembly and the addon slot pre-step. */
+export function lorebookCandidates(
+  card: StoryCard,
+  groupCards: StoryCard[],
+  extraLore: LorebookEntry[],
+): LorebookEntry[] {
+  return [...card.lorebook, ...groupCards.flatMap((c) => c.lorebook), ...extraLore];
+}
+
+/** The recent message corpus scanned by the built-in lorebook matcher. */
+export function lorebookRecentText(branchMessages: ChatMessage[], scanDepth: number): string {
+  return branchMessages
+    .slice(-Math.max(1, scanDepth))
+    .map((m) => m.content)
+    .join('\n');
+}
+
 export function matchLorebookEntries(
   entries: LorebookEntry[],
   branchMessages: ChatMessage[],
   scanDepth: number
 ): LorebookEntry[] {
-  const depth = Math.max(1, scanDepth);
-  const recentCorpus = branchMessages
-    .slice(-depth)
-    .map((m) => m.content)
-    .join('\n')
-    .toLowerCase();
+  const recentCorpus = lorebookRecentText(branchMessages, scanDepth).toLowerCase();
 
   return entries
     .filter((entry) => {
@@ -1736,10 +1748,38 @@ export function matchLorebookEntries(
     .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
 }
 
+/** Resolve an addon's lorebook ids in its order, dropping unknown ids and duplicates. */
+export function lorebookEntriesFromIds(entries: LorebookEntry[], ids: string[]): LorebookEntry[] {
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const seen = new Set<string>();
+  const matched: LorebookEntry[] = [];
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    const entry = byId.get(id);
+    if (!entry) continue;
+    seen.add(id);
+    matched.push(entry);
+  }
+  return matched;
+}
+
 export function replaceMacros(text: string, charName: string, userName: string): string {
   return text
     .replace(/\{\{char\}\}/gi, charName)
     .replace(/\{\{user\}\}/gi, userName);
+}
+
+/** An addon extension's lorebook pick for this turn (lorebook.match slot). */
+export interface LoreMatchOverride {
+  ids: string[];
+  by?: string;
+}
+
+/** One addon's contribution to the addon prompt block. */
+export interface AddonPromptBlock {
+  addonId: string;
+  name: string;
+  text: string;
 }
 
 export interface AssemblePromptInput {
@@ -1775,6 +1815,10 @@ export interface AssemblePromptInput {
   memorySimilarity?: Map<string, number>;
   /** An addon extension chose the recalled memories this turn (memory.recall slot). */
   memoryRecallOverride?: MemoryRecallOverride;
+  /** An addon extension chose the lorebook entries this turn (lorebook.match slot). */
+  loreMatchOverride?: LoreMatchOverride;
+  /** Contributions from every active prompt.block provider, in provider order. */
+  addonBlocks?: AddonPromptBlock[];
 }
 
 export interface AssembledPromptResult {
@@ -1847,20 +1891,16 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
       : '';
   const scenarioText = openingScenario || card.scenario;
 
-  const matchedLore = matchLorebookEntries(
-    [...card.lorebook, ...groupCards.flatMap((c) => c.lorebook), ...extraLore],
-    branchMessages,
-    chat.scan_depth
-  );
+  const loreCandidates = lorebookCandidates(card, groupCards, extraLore);
+  const matchedLore = input.loreMatchOverride
+    ? lorebookEntriesFromIds(loreCandidates, input.loreMatchOverride.ids)
+    : matchLorebookEntries(loreCandidates, branchMessages, chat.scan_depth);
   const recall = input.memoryRecallOverride
     ? recallMemoriesFromIds(memories, input.memoryRecallOverride, chat.memory_limit ?? DEFAULT_MEMORY_LIMIT, input.memorySimilarity)
     : recallMemories(memories, branchMessages, chat.scan_depth, chat.memory_limit ?? DEFAULT_MEMORY_LIMIT, input.memorySimilarity);
   const matchedMems = recall.memories;
   /** What NPC and location keywords are looked for in: the same recent messages as lorebooks. */
-  const recentText = branchMessages
-    .slice(-Math.max(1, chat.scan_depth))
-    .map((m) => m.content)
-    .join('\n');
+  const recentText = lorebookRecentText(branchMessages, chat.scan_depth);
 
   const renderBlock = (id: PromptBlockSetting['id']): string[] => {
     switch (id) {
@@ -1995,6 +2035,10 @@ export function assemblePromptMessages(input: AssemblePromptInput): AssembledPro
         return spicyAppendix && spicyAppendix.trim()
           ? [`## Narrative Directive\n${macro(spicyAppendix.trim())}`]
           : [];
+      case 'addons':
+        return (input.addonBlocks ?? [])
+          .filter((block) => block.text.trim().length > 0)
+          .map((block) => `## ${block.name}\n${block.text}`);
       case 'summary': {
         const parts = chat.rolling_summary.trim()
           ? [`## Story So Far (Rolling Summary)\n${chat.rolling_summary.trim()}`]

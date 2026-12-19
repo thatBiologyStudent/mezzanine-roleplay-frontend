@@ -46,7 +46,7 @@ import { fetchCatalog, type CatalogEntry } from '../../services/addons/catalog';
 import { inspectDevAddon } from '../../services/addons/dev';
 import { notifyAddonSettingsChanged } from '../../services/addons/backgroundHost';
 import { contestedSlots, effectiveSettings, isExtension, resolveSlotProvider } from '../../services/addons/extensions';
-import { addonSourceLabel, eventLabel, permissionLabel, slotLabel } from '../../services/addons/labels';
+import { addonSourceLabel, eventLabel, permissionIsRisky, permissionLabel, slotLabel } from '../../services/addons/labels';
 import { lastPipelineError, onPipelineLog, type PipelineEntry } from '../../services/addons/slots';
 import { checkNow, updateGrants } from '../../services/addons/updates';
 import type { AddonInfo, UpdateOutcome } from '../../services/addons/types';
@@ -228,6 +228,17 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
         ...settings.addon_extensions,
         slot_owners: { ...settings.addon_extensions?.slot_owners, [slot]: addonId },
       },
+    });
+  };
+
+  /** Set the contribution order for an extend slot. */
+  const setSlotOrder = async (slot: string, addonIds: string[]) => {
+    const slotOrder = { ...settings.addon_extensions?.slot_order };
+    if (addonIds.length === 0) delete slotOrder[slot];
+    else slotOrder[slot] = addonIds;
+    await db.settings.put({
+      ...settings,
+      addon_extensions: { ...settings.addon_extensions, slot_order: slotOrder },
     });
   };
 
@@ -685,7 +696,8 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
               {addon.grantedPermissions.length === 0 && <li>None.</li>}
               {addon.grantedPermissions.map((p) => (
                 <li key={p}>
-                  {permissionLabel(p)} <span className="font-mono text-[10px] text-[#706D64]">{p}</span>
+                  <span className={permissionIsRisky(p) ? 'text-[#E5AB52]' : undefined}>{permissionLabel(p)}</span>{' '}
+                  <span className="font-mono text-[10px] text-[#706D64]">{p}</span>
                 </li>
               ))}
             </ul>
@@ -767,7 +779,12 @@ export function AddonsPanel({ onOpenAddon }: { onOpenAddon?: (id: string) => voi
               <section>
                 <h4 className={sectionTitle}>Extensions</h4>
                 <p className={hint}>Run in the background and take over parts of the story pipeline.</p>
-                <PipelineOverview addons={addons} settings={settings} onSlotOwner={(slot, id) => void setSlotOwner(slot, id)} />
+                <PipelineOverview
+                  addons={addons}
+                  settings={settings}
+                  onSlotOwner={(slot, id) => void setSlotOwner(slot, id)}
+                  onSlotOrder={(slot, ids) => void setSlotOrder(slot, ids)}
+                />
                 <ul className="mt-2 space-y-2">{extensions.map(addonRow)}</ul>
               </section>
             )}

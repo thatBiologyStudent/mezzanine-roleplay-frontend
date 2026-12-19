@@ -18,8 +18,16 @@ const PERMISSION_LABELS: Record<string, string> = {
   'memory.read': 'Read what the AI remembers',
   'memory.write': 'Change what the AI remembers',
   'pipeline.provide': 'Take over parts of how your chats run',
-  'prompt.write': 'Change what is sent to the AI',
+  'prompt.write': 'Can change what is sent to the AI',
 };
+
+/** Permissions that can change app or prompt behaviour need a visible warning colour. */
+const RISKY_PERMISSIONS = new Set(['pipeline.provide', 'prompt.write']);
+
+/** True when a permission should be shown with the install dialog's warning styling. */
+export function permissionIsRisky(permission: string): boolean {
+  return RISKY_PERMISSIONS.has(permission);
+}
 
 /** Plain words for a permission; unknown permissions show their raw name. */
 export function permissionLabel(permission: string): string {

@@ -9,7 +9,7 @@ import {
 } from '../llm/logic';
 import { parsePlan } from '../llm/storyPlan';
 import { parseScannedEntries } from '../llm/npcScan';
-import { effectiveSettings, resolveSlotProvider, type AddonRunSettings } from './extensions';
+import { effectiveSettings, extendSlotProviders, resolveSlotProvider, type AddonRunSettings } from './extensions';
 import { slotLabel } from './labels';
 import type { AddonInfo } from './types';
 
@@ -134,6 +134,35 @@ export interface DiscoverySlotOutput {
   places: Array<{ name: string; desc?: string }>;
 }
 
+/** Input and output contracts for the phase-2 prompt slots. */
+export interface LorebookMatchSlotInput {
+  entries: Array<{
+    id: string;
+    keys: string[];
+    content: string;
+    enabled: boolean;
+    name?: string;
+    priority?: number;
+    constant?: boolean;
+  }>;
+  recentText: string;
+  scanDepth: number;
+}
+export interface LorebookMatchSlotOutput {
+  ids: string[];
+}
+
+export interface PromptBlockSlotInput {
+  recentText: string;
+  cardName: string;
+  personaName: string;
+  storyTime: StoryTime | null;
+  location: string | null;
+}
+export interface PromptBlockSlotOutput {
+  text: string;
+}
+
 /** Host values needed by validators that assign ids or enforce chat state. */
 export interface SlotValidationContext {
   now?: number;
@@ -144,6 +173,8 @@ export interface SlotValidationContext {
   maxOpen?: number;
   reply?: string;
   speakers?: string[];
+  /** Candidate lorebook entry ids; unknown ids in a lorebook.match result are dropped. */
+  lorebookIds?: string[];
 }
 
 /** The built-in clock decision, kept pure so the fallback can be tested. */
@@ -434,6 +465,28 @@ export function validateSlotOutput(
       }
       return parseScannedEntries(raw, context.reply, context.speakers ?? []);
     }
+    case 'lorebook.match': {
+      if (!isRecord(raw) || !Array.isArray(raw.ids)) {
+        throw new Error('lorebook.match: expected { ids: string[] }.');
+      }
+      const candidates = context.lorebookIds ? new Set(context.lorebookIds) : null;
+      const seen = new Set<string>();
+      const ids: string[] = [];
+      for (const id of raw.ids) {
+        if (typeof id !== 'string') throw new Error('lorebook.match: ids must be strings.');
+        if (candidates && !candidates.has(id)) continue;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        ids.push(id);
+      }
+      return { ids };
+    }
+    case 'prompt.block': {
+      if (!isRecord(raw) || typeof raw.text !== 'string') {
+        throw new Error('prompt.block: expected { text: string }.');
+      }
+      return { text: raw.text.trim().slice(0, 4000) };
+    }
     default:
       throw new Error(`Unknown slot "${slot}".`);
   }
@@ -502,18 +555,53 @@ export interface SlotRunResult<T> {
   fallbackReason?: string;
 }
 
+export interface SlotRunContext {
+  addons: AddonInfo[];
+  settings: AddonRunSettings;
+  chat: ChatSession | null;
+}
+
+export interface ExtendSlotContribution<T> {
+  addonId: string;
+  name: string;
+  value: T;
+}
+
+function addonSlotInput(
+  addon: AddonInfo,
+  ctx: SlotRunContext,
+  input: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    ...input,
+    chatId: ctx.chat?.id ?? null,
+    settings: effectiveSettings(
+      addon.manifest!,
+      ctx.settings.addon_extensions?.values?.[addon.id],
+      ctx.chat?.addon_overrides?.[addon.id]?.values,
+    ),
+  };
+}
+
 export function createSlotRunner(deps: SlotRunnerDeps) {
   const now = deps.now ?? Date.now;
   // One warning per addon+slot pair per runner (session).
   const notified = new Set<string>();
 
+  const warnOnce = (addon: AddonInfo, slot: string, description: string) => {
+    const key = `${addon.id}:${slot}`;
+    if (notified.has(key)) return;
+    notified.add(key);
+    deps.notify({
+      type: 'warning',
+      title: `${addon.manifest!.name} failed: ${slotLabel(slot)}`,
+      description,
+    });
+  };
+
   async function runSlot<T>(
     slot: string,
-    ctx: {
-      addons: AddonInfo[];
-      settings: AddonRunSettings;
-      chat: ChatSession | null;
-    },
+    ctx: SlotRunContext,
     input: Record<string, unknown>,
     builtin: () => Promise<T>,
     adapt: (validated: unknown) => T,
@@ -525,18 +613,14 @@ export function createSlotRunner(deps: SlotRunnerDeps) {
     }
     const addon = provider.addon;
     const manifest = addon.manifest!;
-    const addonInput = {
-      ...input,
-      chatId: ctx.chat?.id ?? null,
-      settings: effectiveSettings(
-        manifest,
-        ctx.settings.addon_extensions?.values?.[addon.id],
-        ctx.chat?.addon_overrides?.[addon.id]?.values,
-      ),
-    };
     const started = now();
     try {
-      const raw = await deps.callSlot(addon, slot, addonInput, SLOT_TIMEOUTS_MS[slot] ?? 30000);
+      const raw = await deps.callSlot(
+        addon,
+        slot,
+        addonSlotInput(addon, ctx, input),
+        SLOT_TIMEOUTS_MS[slot] ?? 30000,
+      );
       const value = adapt(validateSlotOutput(slot, raw, validation));
       recordPipelineRun({
         at: started,
@@ -558,19 +642,60 @@ export function createSlotRunner(deps: SlotRunnerDeps) {
         ok: false,
         error: message,
       });
-      const key = `${addon.id}:${slot}`;
-      if (!notified.has(key)) {
-        notified.add(key);
-        deps.notify({
-          type: 'warning',
-          title: `${manifest.name} failed: ${slotLabel(slot)}`,
-          description: `Used Mezzanine's built-in step instead. ${message}`,
-        });
-      }
+      warnOnce(addon, slot, `Used Mezzanine's built-in step instead. ${message}`);
       // If builtin itself throws, that error propagates (same as today).
       return { value: await builtin(), by: null, fallbackReason: message };
     }
   }
 
-  return { runSlot };
+  /** Run an extend slot against every eligible provider, in provider order. */
+  async function runExtendSlot<T = unknown>(
+    slot: string,
+    ctx: SlotRunContext,
+    input: Record<string, unknown>,
+    adapt: (validated: unknown) => T = (value) => value as T,
+    validation: SlotValidationContext = {},
+  ): Promise<Array<ExtendSlotContribution<T>>> {
+    const providers = extendSlotProviders(slot, ctx.addons, ctx.settings, ctx.chat);
+    const results = await Promise.all(
+      providers.map(async (addon): Promise<ExtendSlotContribution<T> | null> => {
+        const manifest = addon.manifest!;
+        const started = now();
+        try {
+          const raw = await deps.callSlot(
+            addon,
+            slot,
+            addonSlotInput(addon, ctx, input),
+            SLOT_TIMEOUTS_MS[slot] ?? 30000,
+          );
+          const value = adapt(validateSlotOutput(slot, raw, validation));
+          recordPipelineRun({
+            at: started,
+            slot,
+            addonId: addon.id,
+            addonName: manifest.name,
+            ms: now() - started,
+            ok: true,
+          });
+          return { addonId: addon.id, name: manifest.name, value };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          recordPipelineRun({
+            at: started,
+            slot,
+            addonId: addon.id,
+            addonName: manifest.name,
+            ms: now() - started,
+            ok: false,
+            error: message,
+          });
+          warnOnce(addon, slot, `Skipped this addon's contribution. ${message}`);
+          return null;
+        }
+      }),
+    );
+    return results.filter((result): result is ExtendSlotContribution<T> => result !== null);
+  }
+
+  return { runSlot, runExtendSlot };
 }

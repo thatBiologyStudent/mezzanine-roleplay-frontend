@@ -10,7 +10,7 @@
  */
 import { Loader2, Puzzle } from 'lucide-react';
 import type { AddonInfo, InspectResult, Manifest } from '../../services/addons/types';
-import { eventLabel, permissionLabel, slotLabel, sourceLabel } from '../../services/addons/labels';
+import { eventLabel, permissionIsRisky, permissionLabel, slotLabel, sourceLabel } from '../../services/addons/labels';
 
 export interface ConsentView {
   name: string;
@@ -151,7 +151,7 @@ export function ConsentPanel({
         {view.permissions.length === 0 && <li>None beyond the always-allowed calls.</li>}
         {view.permissions.map((p) => (
           <li key={p}>
-            {permissionLabel(p)}
+            <span className={permissionIsRisky(p) ? 'text-[#E5AB52]' : undefined}>{permissionLabel(p)}</span>
             <span className="ml-1.5 font-mono text-[10px] text-[#706D64]">{p}</span>
             {showNew && view.newPermissions.includes(p) && <NewTag />}
           </li>
