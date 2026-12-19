@@ -602,15 +602,24 @@ export function parseStoryTimeTag(attrs: Record<string, string>): StoryTime | nu
 
 /**
  * Order two in-story times: -1 when `a` is before `b`. Months and weekdays compare by the
- * canonical name order; an unknown name sorts after all known ones, so it never reads as
- * "before" a known time unless day or clock time says so.
+ * canonical name order; an unknown name sorts after all known ones. Two different unknown
+ * months use the forward-diff convention instead of guessing a lexical order.
  */
 export function compareStoryTime(a: StoryTime, b: StoryTime): number {
   const monthIndex = (m: string) => {
     const i = MONTH_NAMES.findIndex((n) => n.toLowerCase() === m.trim().toLowerCase());
     return i >= 0 ? i : MONTH_NAMES.length;
   };
-  const byMonth = monthIndex(a.month) - monthIndex(b.month);
+  const aMonth = monthIndex(a.month);
+  const bMonth = monthIndex(b.month);
+  if (
+    aMonth === MONTH_NAMES.length &&
+    bMonth === MONTH_NAMES.length &&
+    a.month.trim().toLowerCase() !== b.month.trim().toLowerCase()
+  ) {
+    return -Math.sign(storyTimeDiffMinutes(a, b));
+  }
+  const byMonth = aMonth - bMonth;
   if (byMonth !== 0) return byMonth;
   if (a.day !== b.day) return a.day - b.day;
   return timeToMinutes(a.time) - timeToMinutes(b.time);
@@ -623,6 +632,7 @@ export const STORY_TIME_INSTRUCTION =
   'Move the clock as far as the reply\'s events take: an exchange of dialogue is a few minutes. When the reply ' +
   'passes over an uneventful stretch (the hour on the road after a fight, a wait, the walk home, a night\'s sleep), ' +
   'say so briefly in the prose ("An hour later…", "By the time they reach the gate…") and move the clock by that much. ' +
+  'A day starts at midnight: once the clock is past 00:00, a night\'s sleep ends on that same date, not the one after. ' +
   'Never move the time backwards and never repeat an earlier one.';
 
 /** Where the clock starts when a card sets no start time: January - Day 1 - Monday - 12:00. */
@@ -641,15 +651,12 @@ export const STORY_TIME_MAX_JUMP_MINUTES = 6 * 60;
 const TIME_SKIP_CUES = /\b(sleep|slept|sleeping|night|nightfall|dawn|morning|woke|woken|travel|travelled|traveled|journey|hours? later|days? later|weeks? later|next day)\b/i;
 
 /**
- * Approximate minutes between two in-story times (months count as 30 days). For the jump cap only.
+ * Minutes from `a` to `b`, using real month lengths when they are known. Different unknown
+ * months are treated as one forward month transition.
  */
 export function storyTimeDiffMinutes(a: StoryTime, b: StoryTime): number {
-  const monthIndex = (m: string) => {
-    const i = MONTH_NAMES.findIndex((n) => n.toLowerCase() === m.trim().toLowerCase());
-    return i >= 0 ? i : MONTH_NAMES.length;
-  };
-  const dayOfYear = (t: StoryTime) => monthIndex(t.month) * 30 + t.day;
-  return (dayOfYear(b) - dayOfYear(a)) * 24 * 60 + (timeToMinutes(b.time) - timeToMinutes(a.time));
+  const days = storyDaysBetween(a, b) ?? (b.day + Math.max(0, 30 - a.day));
+  return days * 24 * 60 + (timeToMinutes(b.time) - timeToMinutes(a.time));
 }
 
 /**
@@ -692,8 +699,10 @@ export function dayChangeExplained(prev: StoryTime, next: StoryTime, replyText: 
   const b = timeToMinutes(next.time);
   const clockGap = Math.min(Math.abs(a - b), 1440 - Math.abs(a - b));
   if (clockGap <= 120) return false;
-  if (OVERNIGHT_CUES.test(narration)) return isMorningish(next.time);
+  if (OVERNIGHT_CUES.test(narration) && isMorningish(next.time) && jump < 24 * 60) return true;
   if (HOURS_LATER_CUES.test(narration)) return jump <= 18 * 60;
+  const dayJump = storyDaysBetween(prev, next) ?? (next.day + Math.max(0, 30 - prev.day));
+  if (jump > 0 && jump < 24 * 60 && dayJump === 1 && TIME_SKIP_CUES.test(narration)) return true;
   return false;
 }
 
@@ -741,7 +750,7 @@ export function storyTimeConsistent(prev: StoryTime, next: StoryTime): boolean {
 
 /** True when `next` jumps further from `prev` than one conversation turn reasonably takes. */
 export function storyTimeJumpTooLarge(prev: StoryTime, next: StoryTime, replyText: string): boolean {
-  if (compareStoryTime(next, prev) < 0) return true;
+  if (compareStoryTime(prev, next) > 0) return true;
   // A new day needs the reply to say so ("next morning", "they slept"), however small the clock change looks.
   if (storyDateChanged(prev, next)) return !dayChangeExplained(prev, next, replyText);
   const jump = storyTimeDiffMinutes(prev, next);
@@ -807,7 +816,8 @@ export function storyClockPrompt(
         'The day only changes when the narration moves to another day (sleep, "the next morning", a time skip); plans or talk about ' +
         'tomorrow in dialogue do not move it. Otherwise keep the same day ' +
         'and move only the clock. The weekday always moves together with the day. ' +
-        'The clock never goes backwards. Answer with exactly one tag and nothing else:\n' +
+        'The clock never goes backwards. A day starts at midnight: once the clock is past 00:00, a night\'s sleep ends on that same date, not the one after. ' +
+        'Answer with exactly one tag and nothing else:\n' +
         '<story_time month="Month name" day="Day of the month" weekday="Weekday name" time="HH:MM" />',
     },
     {
@@ -833,11 +843,15 @@ export function storyTimeFromCheck(prev: StoryTime, answer: string, replyText?: 
   const attrs: Record<string, string> = {};
   if (tag) for (const m of tag[1].matchAll(/(\w+)\s*=\s*"([^"]*)"/g)) attrs[m[1].toLowerCase()] = m[2];
   const next = tag ? parseStoryTimeTag(attrs) : null;
-  if (!next || compareStoryTime(next, prev) <= 0 || storyTimeDiffMinutes(prev, next) > 60 * 24 * 60) {
+  if (!next || compareStoryTime(prev, next) >= 0 || storyTimeDiffMinutes(prev, next) > 60 * 24 * 60) {
     return advanceStoryTime(prev, STORY_TIME_FALLBACK_MINUTES);
   }
   if (replyText !== undefined && storyDateChanged(prev, next) && !dayChangeExplained(prev, next, replyText)) {
     const clockDiff = (((timeToMinutes(next.time) - timeToMinutes(prev.time)) % 1440) + 1440) % 1440;
+    const narration = narrationOnly(replyText);
+    if (clockDiff > 0 && (TIME_SKIP_CUES.test(narration) || OVERNIGHT_CUES.test(narration))) {
+      return advanceStoryTime(prev, clockDiff);
+    }
     // A clock that went "back" (12:30 → 09:00) with no new day can't be right either: a few minutes on.
     return advanceStoryTime(prev, clockDiff > 0 && clockDiff <= STORY_TIME_MAX_JUMP_MINUTES ? clockDiff : STORY_TIME_FALLBACK_MINUTES);
   }
