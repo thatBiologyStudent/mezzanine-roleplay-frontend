@@ -1,6 +1,6 @@
 [package]
 name = "foliorp"
-version = "0.10.0"
+version = "0.10.1"
 description = "Mezzanine roleplay client"
 authors = []
 license = "GPL-3.0-or-later"
