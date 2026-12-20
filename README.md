@@ -4,10 +4,12 @@
 
 # Mezzanine
 
-**A local-first roleplay client for Windows and Android.**
+**A local-first roleplay client for Windows, macOS and Android.**
 Bring your own model, keep your stories on your own devices.
 
 <a href="https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases/download/v0.10.1/Mezzanine_0.10.1_x64-setup.exe"><img src="https://img.shields.io/badge/Download-Windows-D99B3E?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows" height="40" /></a>
+&nbsp;
+<a href="https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases/latest"><img src="https://img.shields.io/badge/Download-macOS-D99B3E?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS" height="40" /></a>
 &nbsp;
 <a href="https://apps.obtainium.imranr.dev/redirect?r=obtainium://add/https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend"><img src="https://img.shields.io/badge/Get_it_on-Obtainium-6750A4?style=for-the-badge&logo=android&logoColor=white" alt="Get it on Obtainium" height="40" /></a>
 &nbsp;
@@ -113,6 +115,8 @@ Left alone, models wander or rush. Give the story a plan, a clock and a pace, an
 
 **Windows:** download `Mezzanine_x.y.z_x64-setup.exe` from the [releases](https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases) and run it. The app shows a banner when a new release is out.
 
+**macOS (Apple silicon):** download `Mezzanine_x.y.z_aarch64.dmg` from the [releases](https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases), open it and drag Mezzanine into Applications. The app isn't notarized by Apple, so the first time right-click it and choose **Open** (or allow it under System Settings → Privacy & Security). The banner tells you when a new release is out; download it the same way.
+
 **Android (arm64):** add `https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend` in [Obtainium](https://github.com/ImranR98/Obtainium) to get updates automatically, or install the APK from the releases page.
 
 Then open **Settings → Providers**, add a connection with your API key, and pick a model.
@@ -126,6 +130,8 @@ bun install
 bun run dev                                  # browser preview at http://localhost:3000
 bunx tauri build                             # Windows installer
 bunx tauri android build --apk --target aarch64
+# macOS dmg (Apple silicon), or run scripts/build-mac.command
+bunx tauri build --target aarch64-apple-darwin --bundles dmg
 ```
 
 Tests: `bunx tsx --test "src/**/*.test.ts"`
