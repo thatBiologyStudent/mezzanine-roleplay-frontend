@@ -17,13 +17,13 @@ The guide assumes you know how to build, pack and dev-load an addon (see
 This guide has a working reference implementation in the template repo:
 [`examples/world-info-drawer/`](https://github.com/thatBiologyStudent/mezzanine-addon-template/tree/main/examples/world-info-drawer)
 — a proof-of-concept port of World Info Drawer built by following exactly the
-steps below. It implements the book browser (all cards, search, folders),
-the entry editor (name, keys, content, enabled, constant, priority),
-multi-select move/copy, the entry-manager table with bulk editing, entry
-tags, sorting, a persisted splitter, manifest settings, and card-action
-launch with `mz.context()`. It passes `npm run build && npm run pack` when
+steps below. It implements the book browser (all cards plus the
+standalone lorebooks, search, folders), the entry editor (name, keys,
+content, enabled, constant, priority), multi-select move/copy, the
+entry-manager table with bulk editing, entry tags, sorting, a persisted
+splitter, manifest settings, and card-action launch with `mz.context()`. It passes `npm run build && npm run pack` when
 swapped into the template root (commands in its README), and a ready-built
-`.mzaddon` is attached to the template repo's `wid-v0.1.0` release. Where the
+`.mzaddon` is attached to the template repo's `wid-v0.2.0` release. Where the
 guide says "drop", the example's README lists what was actually dropped and
 why. Appendix B maps each WID feature to what the reference port does with it.
 
@@ -220,7 +220,9 @@ Notes on the choices above:
 
 - **Permissions are the port's declaration of host access.** WID reads and
   writes lorebooks, which in Mezzanine live on cards — so `cards.read` +
-  `cards.write`. It needs no `llm.chat` (it never calls AI), no `network`
+  `cards.write` (the standalone Lorebook Manager books, exposed since
+  Mezzanine 0.10.1, would add `lorebooks.read` / `lorebooks.write`). It needs
+  no `llm.chat` (it never calls AI), no `network`
   (the wiee plugin call is dropped), and no `chat.read` unless you want
   chat-scoped data. Only declare what you use: every permission is a line on
   the user's consent panel, and adding permissions later forces re-consent on
@@ -469,11 +471,16 @@ characters, chats and personas; entries are rich objects (`key`,
 **Mezzanine:** lorebooks live **on cards**. Every card (character or world)
 carries a `lorebook` list, exported/imported as CCv3
 `data.character_book.entries`. The app also has standalone lorebooks (the
-Lorebook Manager) and chat-linked ones, but **the addon API does not expose
-those** — only card-attached lorebooks, via `mz.cards.list/get/save`.
+Lorebook Manager) and chat-linked ones. Since Mezzanine 0.10.1 the addon API
+exposes the standalone ones via `mz.lorebooks.list/get/save` (permissions
+`lorebooks.read` / `lorebooks.write`); card-attached lorebooks stay on
+`mz.cards.list/get/save`. Chat- and persona-linked lorebooks are still not
+exposed.
 
 The entry fields that survive a `cards.get` → `cards.save` round-trip
-(verified against Mezzanine's card parser, `src/utils/pngCard.ts`):
+(verified against Mezzanine's card parser, `src/utils/pngCard.ts`) — the same
+seven fields are the whitelist `mz.lorebooks.save` accepts for standalone
+books (0.10.1+):
 
 | SillyTavern entry field | Mezzanine `LorebookEntry` | Port note |
 |---|---|---|
@@ -499,9 +506,11 @@ Consequences for a WID port:
   shadow copy consistent; Mezzanine parses `character_book` itself on save.
 - **Book-level metadata** (`metadata.stwid` folders/sort): keep in
   `mz.storage` keyed by card id.
-- **Chat- and persona-attached books** (WID's source icons): no addon-API
-  equivalent. Your book browser lists cards (`mz.cards.list()`), and each
-  card's own `character_book`; chat-scoped lorebooks are invisible to you.
+- **Chat- and persona-attached books** (WID's source icons): still no
+  addon-API equivalent. Your book browser lists cards (`mz.cards.list()`),
+  each card's own `character_book`, and — since 0.10.1 — the standalone
+  Lorebook Manager books (`mz.lorebooks.list()`); chat-scoped lorebooks
+  remain invisible to you.
 - **Import/export:** users move lorebooks between apps as card JSON
   (CCv2/V3 `character_book`). WID's import buttons become "import card JSON"
   via `mz.files.open` + `mz.cards.save`, and export via `mz.files.save`.
@@ -583,9 +592,9 @@ Mezzanine equivalent exists by design.
 
 | SillyTavern | Mezzanine SDK | Permission |
 |---|---|---|
-| `loadWorldInfo` / `saveWorldInfo` | `mz.cards.get` / `mz.cards.save` (lorebook = card's `character_book`) | `cards.read` / `cards.write` |
-| `world_names`, `world_info`, `selected_world_info` | `mz.cards.list({ kind? })` | `cards.read` |
-| `createNewWorldInfo`, `createWorldInfoEntry` | `mz.cards.save` (create card / add entry to `character_book` and save) | `cards.write` |
+| `loadWorldInfo` / `saveWorldInfo` | `mz.cards.get` / `mz.cards.save` (lorebook = card's `character_book`), or `mz.lorebooks.get` / `mz.lorebooks.save` for standalone books (0.10.1+) | `cards.read` / `cards.write`, or `lorebooks.read` / `lorebooks.write` |
+| `world_names`, `world_info`, `selected_world_info` | `mz.cards.list({ kind? })`, plus `mz.lorebooks.list()` for standalone books (0.10.1+) | `cards.read` (+ `lorebooks.read`) |
+| `createNewWorldInfo`, `createWorldInfoEntry` | `mz.cards.save` (create card / add entry to `character_book` and save), or `mz.lorebooks.save` without `id` for a standalone book (0.10.1+) | `cards.write` / `lorebooks.write` |
 | `deleteWorldInfoEntry` | edit `character_book` + `mz.cards.save` | `cards.write` |
 | delete a whole book | **Drop** — no card-delete in the addon API | — |
 | `extension_settings` + `settings.html` | manifest `settings` + `mz.settings.get/onChange`; complex state in `mz.storage` | none |
@@ -614,9 +623,9 @@ The third column shows what the reference port (the template repo's
 | WID feature | Port verdict | In the reference port |
 |---|---|---|
 | Drawer shell mounted in `#WorldInfo` | Rebuild as addon `page` + `cardActions` (Step 7) | Built: sidebar page + "Edit lorebook" card action |
-| Book browser (all books, search, folders, drag & drop) | Data from `mz.cards.list` + `cards.get`; folders in `mz.storage` | Built: all cards incl. empty ones, search, folders with import/export; folder assignment via select (no drag & drop) |
-| Create new books / first entry | `cards.save` without `id` creates a card; `character_book` is created on first save | Built: "New world card" button; empty books get their lorebook on first save |
-| Source icons (character/chat/persona-attached) | Partial: card kind only; chat/persona attachment not exposed | Dropped (API limitation) |
+| Book browser (all books, search, folders, drag & drop) | Data from `mz.cards.list` + `cards.get`, plus `mz.lorebooks.list`/`get` for standalone books (0.10.1+); folders in `mz.storage` | Built: all cards incl. empty ones plus the standalone lorebooks (badged), search, folders with import/export; folder assignment via select (no drag & drop) |
+| Create new books / first entry | `cards.save` without `id` creates a card; `character_book` is created on first save; `mz.lorebooks.save` without `id` creates a standalone book (0.10.1+) | Built: "New world card" and "New lorebook" (standalone) buttons; empty books get their lorebook on first save |
+| Source icons (character/chat/persona-attached) | Partial: card kind, plus a standalone badge since 0.10.1; chat/persona attachment still not exposed | Chat/persona icons dropped (API limitation); standalone books badged in the browser |
 | Editor panel reusing `#entry_edit_template` | Rebuild as own form; field set limited to Step 9 table | Built: own editor for the 7 host-kept fields |
 | Entry manager (bulk edit, filters, drag reorder) | Bulk edit of supported fields; filters for dropped fields go away | Built: table view with inline + bulk editing, move/copy/delete; reorder via Up/Down buttons (no drag & drop) |
 | Entry tag manager | Tags in `mz.storage` | Built: definitions, assignment, filter pills |
