@@ -32,7 +32,7 @@
     {
       "id": "io.github.thatbiologystudent.worldinfodrawer",
       "name": "World Info Drawer",
-      "description": "Port of the SillyTavern World Info Drawer extension: browse every card's lorebook in one place, with an entry editor, bulk entry manager, folders, tags and sorting.",
+      "description": "Port of the SillyTavern World Info Drawer extension: browse every card's lorebook and the standalone lorebooks in one place, with an entry editor, bulk entry manager, folders, tags and sorting. Requires Mezzanine 0.10.1+.",
       "repo": "thatBiologyStudent/mezzanine-addon-template",
       "author": "LenAnderson & Lazuli (Mezzanine port by thatBiologyStudent)",
       "icon": "https://raw.githubusercontent.com/thatBiologyStudent/mezzanine-addon-template/main/public/icon.png",
