@@ -73,3 +73,18 @@ a human review, not a technical guarantee or a sandbox escape hatch. The
 sandbox and the permission system apply to verified addons exactly as to any
 other. If you are listed without the badge, that only means the review has not
 happened yet.
+
+## Maintainer notes
+
+- The **World Info Drawer** entry points at
+  `thatBiologyStudent/mezzanine-addon-template`, whose only release
+  (`wid-v0.1.0`) carries the WID `.mzaddon`. Standing rule: **never push a
+  `v*` tag on the template repo** — its release workflow packs the root
+  example (the name generator) and a `v*` release would become the newest
+  `.mzaddon` release, so Discover installs and WID update checks would
+  resolve to the wrong addon. If a `v*` tag is ever pushed there, re-point
+  the catalog entry (e.g. to a dedicated WID repo) in the same commit.
+- This deviates from the "tagged `v` + manifest version" check above: the
+  host's release scanner accepts any tag name, so `wid-v0.1.0` resolves
+  fine. The template repo also carries the addon's source (in
+  `examples/world-info-drawer/`), satisfying the open-source check.
