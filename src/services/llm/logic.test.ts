@@ -16,6 +16,7 @@ import {
   matchMemories,
   lorebookEntriesFromIds,
   linkedCardLoreEntries,
+  convertCardLorebookToStandalone,
   rankMemories,
   parseAndStripNewNpcTags,
   parseStructuredTags,
@@ -26,7 +27,7 @@ import {
 import { DEFAULT_ADVANCED_SETTINGS } from './promptDefaults';
 import { injectComfyWorkflowParams } from '../image';
 import { DEFAULT_COMFY_WORKFLOW } from '../../db';
-import type { ChatMessage, ChatSession, MemoryEntry, StoryCard, UserPersona } from '../../types';
+import type { ChatMessage, ChatSession, Lorebook, MemoryEntry, StoryCard, UserPersona } from '../../types';
 
 test('parseAndStripNewNpcTags extracts multiple NPCs and cleanly strips tags from prose', () => {
   const prose = `The tavern door groans open as a lantern-keeper steps inside.\n\n"Storm's coming," she warns.\n\n<new_npc name="Maren Voss" desc="Stern harbor lantern-keeper with a scarred brow" visual="woman 40s, oilskin coat, brass lantern, dark sea mist" />\n<new_npc desc="Mute dockside courier" name='Pip' visual='young courier, wool cap, satchel' />`;
@@ -614,7 +615,7 @@ test('assemblePromptMessages honours lore overrides and renders addon blocks at 
   assert.ok(!disabled.messages[0].content.includes('## Addon A'));
 });
 
-const linkedLoreCard = (id: string, entryIds: string[], linkedCardIds?: string[]): StoryCard =>
+const linkedLoreCard = (id: string, entryIds: string[], linkedCardIds?: string[], linkedLorebookIds?: string[]): StoryCard =>
   ({
     id,
     type: 'character',
@@ -632,7 +633,17 @@ const linkedLoreCard = (id: string, entryIds: string[], linkedCardIds?: string[]
     created_at: 0,
     updated_at: 0,
     ...(linkedCardIds ? { linked_card_ids: linkedCardIds } : {}),
+    ...(linkedLorebookIds ? { linked_lorebook_ids: linkedLorebookIds } : {}),
   }) as StoryCard;
+
+const loreBook = (id: string, entryIds: string[]): Lorebook => ({
+  id,
+  name: id,
+  description: '',
+  entries: entryIds.map((eid) => ({ id: eid, keys: [eid], content: `content-${eid}`, enabled: true })),
+  created_at: 0,
+  updated_at: 0,
+});
 
 test('linkedCardLoreEntries merges entries from directly linked cards only', () => {
   // A links C, but B only links A: C's entries must not reach B (no transitive links).
@@ -677,4 +688,82 @@ test('linkedCardLoreEntries dedupes entries shared by two linked cards', () => {
   const all = new Map([a, b, c].map((card) => [card.id, card]));
   const out = linkedCardLoreEntries([b], (id) => all.get(id));
   assert.deepEqual(out.map((e) => e.id), ['shared', 'c1']);
+});
+
+test("linkedCardLoreEntries gathers the standalone books a linked card links itself (e.g. after convert)", () => {
+  // A's entries live in book-a, which A links; B links A.
+  const a = linkedLoreCard('a', ['a1'], undefined, ['book-a']);
+  const b = linkedLoreCard('b', ['b1'], ['a']);
+  const all = new Map([a, b].map((card) => [card.id, card]));
+  const books = new Map([['book-a', loreBook('book-a', ['book-a1'])]]);
+  const out = linkedCardLoreEntries([b], (id) => all.get(id), [], (id) => books.get(id));
+  assert.deepEqual(out.map((e) => e.id), ['a1', 'book-a1']);
+});
+
+test("linkedCardLoreEntries dedupes a linked card's book entries against embedded and already-gathered entries", () => {
+  const a = linkedLoreCard('a', ['shared', 'a1'], undefined, ['book-a']);
+  const b = linkedLoreCard('b', ['b1'], ['a']);
+  const all = new Map([a, b].map((card) => [card.id, card]));
+  // 'shared' sits in both A's embedded lorebook and book-a (gathered once); 'b1' is
+  // already gathered (B's own lorebook + alreadyGathered) and is skipped everywhere.
+  const books = new Map([['book-a', loreBook('book-a', ['shared', 'book-a1', 'b1'])]]);
+  const already = [{ id: 'b1', keys: [], content: 'x', enabled: true }];
+  const out = linkedCardLoreEntries([b], (id) => all.get(id), already, (id) => books.get(id));
+  assert.deepEqual(out.map((e) => e.id), ['shared', 'a1', 'book-a1']);
+});
+
+test("linkedCardLoreEntries still follows direct card links only: the linked card's own links and their books do not leak", () => {
+  // B links A, A links C and links book-c: neither C's entries nor C's book reach B.
+  const c = linkedLoreCard('c', ['c1'], undefined, ['book-c']);
+  const a = linkedLoreCard('a', ['a1'], ['c'], ['book-a']);
+  const b = linkedLoreCard('b', ['b1'], ['a']);
+  const all = new Map([a, b, c].map((card) => [card.id, card]));
+  const books = new Map([
+    ['book-a', loreBook('book-a', ['book-a1'])],
+    ['book-c', loreBook('book-c', ['book-c1'])],
+  ]);
+  const out = linkedCardLoreEntries([b], (id) => all.get(id), [], (id) => books.get(id));
+  assert.deepEqual(out.map((e) => e.id), ['a1', 'book-a1']);
+});
+
+test('linkedCardLoreEntries skips missing books a linked card links', () => {
+  const a = linkedLoreCard('a', ['a1'], undefined, ['missing-book']);
+  const b = linkedLoreCard('b', ['b1'], ['a']);
+  const all = new Map([a, b].map((card) => [card.id, card]));
+  const out = linkedCardLoreEntries([b], (id) => all.get(id), [], () => undefined);
+  assert.deepEqual(out.map((e) => e.id), ['a1']);
+});
+
+test('convertCardLorebookToStandalone moves the embedded lorebook into a linked standalone book', () => {
+  const card = {
+    ...linkedLoreCard('card-1', ['e1', 'e2']),
+    name: 'Aria Vance',
+    linked_lorebook_ids: ['existing-book'],
+    lorebook: [
+      { id: 'e1', keys: ['aria'], content: 'content-e1', enabled: true, priority: 20, constant: true, name: 'Aria' },
+      { id: 'e2', keys: ['e2'], content: 'content-e2', enabled: false },
+    ],
+  } as StoryCard;
+  const { book, card: next } = convertCardLorebookToStandalone(card, 'book-new', 123);
+  assert.equal(book.id, 'book-new');
+  assert.equal(book.name, 'Aria Vance lorebook');
+  assert.equal(book.description, '');
+  assert.equal(book.created_at, 123);
+  assert.equal(book.updated_at, 123);
+  // Entries are copied with ids and all fields preserved, as new objects.
+  assert.deepEqual(book.entries, card.lorebook);
+  assert.notEqual(book.entries[0], card.lorebook[0]);
+  // The card keeps an empty embedded lorebook and gains the link; existing links stay.
+  assert.deepEqual(next.lorebook, []);
+  assert.deepEqual(next.linked_lorebook_ids, ['existing-book', 'book-new']);
+  // Everything else on the card is untouched.
+  assert.equal(next.id, 'card-1');
+  assert.equal(next.name, 'Aria Vance');
+});
+
+test('convertCardLorebookToStandalone names the book after an unnamed card', () => {
+  const card = linkedLoreCard('card-2', ['e1']);
+  card.name = '   ';
+  const { book } = convertCardLorebookToStandalone(card, 'book-new', 0);
+  assert.equal(book.name, 'Untitled card lorebook');
 });

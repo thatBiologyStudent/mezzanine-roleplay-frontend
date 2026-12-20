@@ -48,7 +48,7 @@ import type {
 import { AvatarImage } from '../ui/AvatarImage';
 import { FileDropTarget } from '../ui/FileDropTarget';
 import { KeywordsInput } from '../ui/KeywordsInput';
-import { locationKeywords, npcKeywords, DEFAULT_STORY_TIME, MONTH_NAMES, WEEKDAY_NAMES } from '../../services/llm/logic';
+import { locationKeywords, npcKeywords, DEFAULT_STORY_TIME, MONTH_NAMES, WEEKDAY_NAMES, convertCardLorebookToStandalone } from '../../services/llm/logic';
 import { useToast } from '../ui/ToastProvider';
 import { findPromptConflicts, removeConflicts, type PromptConflict } from '../../services/llm/promptConflicts';
 import { PromptConflictReview } from './PromptConflictReview';
@@ -614,11 +614,46 @@ export function CardEditorModal({
       linked_lorebook_ids: (prev.linked_lorebook_ids ?? []).filter((x) => x !== id),
     }));
 
+  /** Move the draft's embedded lorebook into a new standalone book. The book is inserted
+   * into db.lorebooks immediately; the emptied lorebook and the new link ride the draft
+   * together and save with the card (cancelling the modal leaves the book behind). */
+  const convertToStandaloneLorebook = async () => {
+    if (draft.lorebook.length === 0) return;
+    const { book, card } = convertCardLorebookToStandalone(draft, `book-${crypto.randomUUID().slice(0, 10)}`);
+    try {
+      await db.lorebooks.put(book);
+    } catch (err) {
+      notify({
+        type: 'error',
+        title: 'Could not create the standalone lorebook',
+        description: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+    setDraft(card);
+    notify({
+      type: 'success',
+      title: `Moved ${book.entries.length} entries to "${book.name}"`,
+      description: 'Save the card to keep the move.',
+    });
+  };
+
   const linkedCardIds = draft.linked_card_ids ?? [];
   const linkableCards = cards.filter((c) => c.id !== draft.id && !linkedCardIds.includes(c.id));
 
-  const linkCard = (id: string) => {
-    if (id === draft.id || !cards.some((c) => c.id === id)) return;
+  /** Linking shares the target card's lorebook live; warn first: deleting the linked card
+   * cuts the link and the entries with it — a standalone lorebook would survive that. */
+  const linkCard = async (id: string) => {
+    if (id === draft.id) return;
+    const target = cards.find((c) => c.id === id);
+    if (!target) return;
+    const selfName = draft.name.trim() || 'this card';
+    const ok = await confirm({
+      title: `Link "${target.name}"'s lorebook to ${selfName}?`,
+      description: `Linking ${selfName}'s prompts to "${target.name}"'s lorebook. If card "${target.name}" is ever deleted, ${selfName} loses these entries — they live on "${target.name}", not in a standalone lorebook. Consider using 'Convert to standalone lorebook' on "${target.name}" first.`,
+      confirmLabel: 'Link',
+    });
+    if (!ok) return;
     setDraft((prev) => ({
       ...prev,
       linked_card_ids: [...(prev.linked_card_ids ?? []), id],
@@ -1642,10 +1677,21 @@ export function CardEditorModal({
           </section>
 
           <section className="space-y-3 border-t border-[#23232B] pt-4">
-            <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
-              <BookMarked className="h-3.5 w-3.5 text-[#D99B3E]" aria-hidden="true" />
-              Linked lorebooks ({linkedLorebookIds.length})
-            </h3>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+                <BookMarked className="h-3.5 w-3.5 text-[#D99B3E]" aria-hidden="true" />
+                Linked lorebooks ({linkedLorebookIds.length})
+              </h3>
+              <button
+                type="button"
+                disabled={draft.lorebook.length === 0}
+                onClick={() => void convertToStandaloneLorebook()}
+                title="Move this card's embedded lorebook entries into a new standalone lorebook linked to the card. Prompts and exports stay the same."
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#2B2B35] bg-[#17171D] px-2 py-1 text-[11px] font-medium text-[#D99B3E] hover:bg-[#22222C] disabled:opacity-50"
+              >
+                Convert to standalone lorebook
+              </button>
+            </div>
             {linkedLorebookIds.length > 0 && (
               <ul className="space-y-1.5">
                 {linkedLorebookIds.map((id) => {
@@ -1705,6 +1751,15 @@ export function CardEditorModal({
                 <ul className="space-y-1.5">
                   {linkedCardIds.map((id) => {
                     const linked = cards.find((c) => c.id === id);
+                    // Entries this link merges: the linked card's embedded entries plus
+                    // the standalone books it links itself.
+                    const entryCount = linked
+                      ? linked.lorebook.length +
+                        (linked.linked_lorebook_ids ?? []).reduce(
+                          (sum, bookId) => sum + (lorebooks.find((b) => b.id === bookId)?.entries.length ?? 0),
+                          0
+                        )
+                      : 0;
                     return (
                       <li
                         key={id}
@@ -1714,7 +1769,7 @@ export function CardEditorModal({
                           {linked?.name ?? 'Missing card'}
                         </span>
                         <span className="text-[11px] text-[#9C988D]">
-                          {linked ? `${linked.lorebook.length} entries` : 'deleted'}
+                          {linked ? `${entryCount} entries` : 'deleted'}
                         </span>
                         <button
                           type="button"
@@ -1747,7 +1802,7 @@ export function CardEditorModal({
                   <button
                     type="button"
                     disabled={!cardLinkPick}
-                    onClick={() => linkCard(cardLinkPick)}
+                    onClick={() => void linkCard(cardLinkPick)}
                     className="rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#0B0B0D] hover:bg-[#E5AB52] disabled:opacity-40"
                   >
                     Link
@@ -1755,7 +1810,7 @@ export function CardEditorModal({
                 </div>
               )}
               <p className="text-[11px] leading-relaxed text-[#9C988D]">
-                Linked cards' embedded lorebook entries are merged into this card's prompts and exports, live — edits to the linked card's lorebook apply automatically.
+                Linked cards' lorebook entries — embedded ones and those of standalone books the linked card links — are merged into this card's prompts and exports, live — edits to the linked card apply automatically.
               </p>
             </div>
             <p className="text-[11px] leading-relaxed text-[#9C988D]">

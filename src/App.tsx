@@ -588,7 +588,7 @@ function StudioShell() {
   const { provider: activeTextProvider, sampling: activeSampling, spicyAppendix } =
     resolveActiveTextProvider(settings, effectiveSpicy, activeChat);
 
-  /** Entries from standalone lorebooks linked to a card and/or active in a chat, plus linked cards' embedded lorebooks. */
+  /** Entries from standalone lorebooks linked to a card and/or active in a chat, plus linked cards' lore (embedded entries and the standalone books they link). */
   const collectExtraLore = useCallback(
     (castCards: StoryCard[], chat: ChatSession | null, books: Lorebook[] = lorebooks): LorebookEntry[] => {
       const ids = new Set([
@@ -597,7 +597,11 @@ function StudioShell() {
       ]);
       const standalone = books.filter((b) => ids.has(b.id)).flatMap((b) => b.entries);
       const cardsById = new Map(cards.map((c) => [c.id, c]));
-      return [...standalone, ...linkedCardLoreEntries(castCards, (id) => cardsById.get(id), standalone)];
+      const booksById = new Map(books.map((b) => [b.id, b]));
+      return [
+        ...standalone,
+        ...linkedCardLoreEntries(castCards, (id) => cardsById.get(id), standalone, (id) => booksById.get(id)),
+      ];
     },
     [lorebooks, cards]
   );

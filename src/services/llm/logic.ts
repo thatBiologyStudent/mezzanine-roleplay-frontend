@@ -6,6 +6,7 @@ import type {
   AdvancedPromptSettings,
   ChatMessage,
   ChatSession,
+  Lorebook,
   LorebookEntry,
   PromptBlockSetting,
   WorldLocation,
@@ -1735,16 +1736,19 @@ export function lorebookCandidates(
 }
 
 /**
- * Entries from the embedded lorebooks of cards linked via linked_card_ids.
- * Direct links only: the linked cards' own links are never followed, so cycles
- * (A links B and B links A) are safe. Entries whose id is already gathered — the
- * given cards' own lorebook or `alreadyGathered` (e.g. standalone lorebook entries) —
- * are skipped, as are self-references and links to missing cards.
+ * Entries from the embedded lorebooks of cards linked via linked_card_ids, plus the
+ * entries of the standalone lorebooks those linked cards link via linked_lorebook_ids
+ * (one level — the linked cards' own linked_card_ids are never followed, and books link
+ * nothing, so cycles like A links B and B links A stay safe). Entries whose id is
+ * already gathered — the given cards' own lorebook or `alreadyGathered` (e.g. standalone
+ * lorebook entries) — are skipped, as are self-references and links to missing cards or
+ * books. `resolveBook` resolves the standalone books a linked card links.
  */
 export function linkedCardLoreEntries(
   cards: StoryCard[],
   resolve: (id: string) => StoryCard | undefined,
   alreadyGathered: LorebookEntry[] = [],
+  resolveBook: (id: string) => Lorebook | undefined = () => undefined,
 ): LorebookEntry[] {
   const seen = new Set([
     ...cards.flatMap((c) => c.lorebook.map((e) => e.id)),
@@ -1756,7 +1760,11 @@ export function linkedCardLoreEntries(
       if (id === c.id) continue;
       const linked = resolve(id);
       if (!linked) continue;
-      for (const e of linked.lorebook) {
+      const entries = [
+        ...linked.lorebook,
+        ...(linked.linked_lorebook_ids ?? []).flatMap((bookId) => resolveBook(bookId)?.entries ?? []),
+      ];
+      for (const e of entries) {
         if (seen.has(e.id)) continue;
         seen.add(e.id);
         out.push(e);
@@ -1764,6 +1772,37 @@ export function linkedCardLoreEntries(
     }
   }
   return out;
+}
+
+/**
+ * Move a card's embedded lorebook into a new standalone book ("Convert to standalone
+ * lorebook"): the book carries copies of the card's entries (ids and fields preserved)
+ * and the card keeps an empty embedded lorebook plus a link to the new book, so prompts
+ * and exports are unchanged — the runtime and export already merge linked books. Pure;
+ * the caller inserts the book into db.lorebooks. If the card has no name yet, the book
+ * is named after "Untitled card".
+ */
+export function convertCardLorebookToStandalone(
+  card: StoryCard,
+  bookId: string,
+  now: number = Date.now(),
+): { book: Lorebook; card: StoryCard } {
+  const book: Lorebook = {
+    id: bookId,
+    name: `${card.name.trim() || 'Untitled card'} lorebook`,
+    description: '',
+    entries: card.lorebook.map((e) => ({ ...e })),
+    created_at: now,
+    updated_at: now,
+  };
+  return {
+    book,
+    card: {
+      ...card,
+      lorebook: [],
+      linked_lorebook_ids: [...(card.linked_lorebook_ids ?? []), book.id],
+    },
+  };
 }
 
 /** The recent message corpus scanned by the built-in lorebook matcher. */

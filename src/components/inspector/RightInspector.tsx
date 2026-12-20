@@ -266,9 +266,10 @@ export function RightInspector({
   const linkedBooks = lorebooks.filter((b) => linkedIds.has(b.id));
   const ownLoreEntries = [...castCards.flatMap((c) => c.lorebook), ...linkedBooks.flatMap((b) => b.entries)];
   const cardsById = new Map(allCards.map((c) => [c.id, c]));
+  const booksById = new Map(lorebooks.map((b) => [b.id, b]));
   const allLoreEntries = [
     ...ownLoreEntries,
-    ...linkedCardLoreEntries(castCards, (id) => cardsById.get(id), ownLoreEntries),
+    ...linkedCardLoreEntries(castCards, (id) => cardsById.get(id), ownLoreEntries, (id) => booksById.get(id)),
   ];
 
   const handleSubmitLocation = (e: React.FormEvent) => {

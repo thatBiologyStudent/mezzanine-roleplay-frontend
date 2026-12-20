@@ -133,7 +133,8 @@ export async function importFullBackup(file: File): Promise<{
 
 /**
  * Build the card as it should be exported: the card's own (prewritten) lore plus
- * entries from linked standalone lorebooks and from linked cards' embedded lorebooks.
+ * entries from linked standalone lorebooks and from linked cards — their embedded
+ * lorebooks and the standalone books those cards link themselves (one level).
  * Chat-only NPCs and locations live on chat sessions and are never part of the card.
  */
 export async function buildExportCard(card: StoryCard): Promise<StoryCard> {
@@ -143,11 +144,19 @@ export async function buildExportCard(card: StoryCard): Promise<StoryCard> {
   const books = (await db.lorebooks.bulkGet(linkedIds)).filter(Boolean);
   const linkedCards = (await db.cards.bulkGet(linkedCardIds)).filter(Boolean);
   const bookEntries = books.flatMap((b) => b!.entries);
+  // A linked card's entries may live in standalone books it links itself (e.g. after
+  // "Convert to standalone lorebook"); gather those one level too.
+  const linkedBookIds = [...new Set(linkedCards.flatMap((c) => c!.linked_lorebook_ids ?? []))];
+  const linkedBooks = (await db.lorebooks.bulkGet(linkedBookIds)).filter(Boolean);
   const cardsById = new Map(linkedCards.map((c) => [c!.id, c!]));
+  const booksById = new Map([...books, ...linkedBooks].map((b) => [b!.id, b!]));
   // Dedupe by entry id against the card's own lorebook and across all merged sources.
   const seen = new Set(card.lorebook.map((e) => e.id));
   const extra: LorebookEntry[] = [];
-  for (const e of [...bookEntries, ...linkedCardLoreEntries([card], (id) => cardsById.get(id), bookEntries)]) {
+  for (const e of [
+    ...bookEntries,
+    ...linkedCardLoreEntries([card], (id) => cardsById.get(id), bookEntries, (id) => booksById.get(id)),
+  ]) {
     if (seen.has(e.id)) continue;
     seen.add(e.id);
     extra.push(e);
