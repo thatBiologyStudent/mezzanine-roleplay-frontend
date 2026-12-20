@@ -252,6 +252,7 @@ export function buildWorldConversion(params: {
     npcs: [mainNpc],
     locations: [],
     linked_lorebook_ids: card.linked_lorebook_ids ? [...card.linked_lorebook_ids] : undefined,
+    linked_card_ids: card.linked_card_ids ? [...card.linked_card_ids] : undefined,
     creator: card.creator,
     tags: [...card.tags],
     created_at: now,

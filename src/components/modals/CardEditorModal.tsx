@@ -111,7 +111,9 @@ export function CardEditorModal({
   );
   const [tagsInput, setTagsInput] = useState(() => (initialCard?.tags ?? []).join(', '));
   const lorebooks = useLiveQuery(() => db.lorebooks.orderBy('name').toArray(), []) ?? [];
+  const cards = useLiveQuery(() => db.cards.orderBy('name').toArray(), []) ?? [];
   const [linkPick, setLinkPick] = useState('');
+  const [cardLinkPick, setCardLinkPick] = useState('');
   const [checkingConflicts, setCheckingConflicts] = useState(false);
   const [conflicts, setConflicts] = useState<PromptConflict[] | null>(null);
   const formattingRules = settings.advanced.formatting_rules.trim();
@@ -610,6 +612,24 @@ export function CardEditorModal({
     setDraft((prev) => ({
       ...prev,
       linked_lorebook_ids: (prev.linked_lorebook_ids ?? []).filter((x) => x !== id),
+    }));
+
+  const linkedCardIds = draft.linked_card_ids ?? [];
+  const linkableCards = cards.filter((c) => c.id !== draft.id && !linkedCardIds.includes(c.id));
+
+  const linkCard = (id: string) => {
+    if (id === draft.id || !cards.some((c) => c.id === id)) return;
+    setDraft((prev) => ({
+      ...prev,
+      linked_card_ids: [...(prev.linked_card_ids ?? []), id],
+    }));
+    setCardLinkPick('');
+  };
+
+  const unlinkCard = (id: string) =>
+    setDraft((prev) => ({
+      ...prev,
+      linked_card_ids: (prev.linked_card_ids ?? []).filter((x) => x !== id),
     }));
 
   const handleAddLoreEntry = () => {
@@ -1679,6 +1699,65 @@ export function CardEditorModal({
                 </button>
               </div>
             )}
+            <div className="space-y-1.5 border-t border-[#23232B] pt-3">
+              <h4 className="text-xs font-semibold text-[#ECEAE4]">Linked cards ({linkedCardIds.length})</h4>
+              {linkedCardIds.length > 0 && (
+                <ul className="space-y-1.5">
+                  {linkedCardIds.map((id) => {
+                    const linked = cards.find((c) => c.id === id);
+                    return (
+                      <li
+                        key={id}
+                        className="flex items-center gap-2 rounded-lg border border-[#24242E] bg-[#141419] px-3 py-2"
+                      >
+                        <span className="min-w-0 flex-1 truncate text-xs text-[#ECEAE4]">
+                          {linked?.name ?? 'Missing card'}
+                        </span>
+                        <span className="text-[11px] text-[#9C988D]">
+                          {linked ? `${linked.lorebook.length} entries` : 'deleted'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => unlinkCard(id)}
+                          aria-label={`Unlink ${linked?.name ?? 'card'}`}
+                          className="rounded p-0.5 text-[#706D64] hover:text-[#E36574]"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              {linkableCards.length > 0 && (
+                <div className="flex items-center gap-1.5">
+                  <select
+                    value={cardLinkPick}
+                    onChange={(e) => setCardLinkPick(e.target.value)}
+                    aria-label="Link a card's lorebook"
+                    className="min-w-0 flex-1 rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                  >
+                    <option value="">Link a card's lorebook…</option>
+                    {linkableCards.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.lorebook.length} entries)
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!cardLinkPick}
+                    onClick={() => linkCard(cardLinkPick)}
+                    className="rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#0B0B0D] hover:bg-[#E5AB52] disabled:opacity-40"
+                  >
+                    Link
+                  </button>
+                </div>
+              )}
+              <p className="text-[11px] leading-relaxed text-[#9C988D]">
+                Linked cards' embedded lorebook entries are merged into this card's prompts and exports, live — edits to the linked card's lorebook apply automatically.
+              </p>
+            </div>
             <p className="text-[11px] leading-relaxed text-[#9C988D]">
               {lorebooks.length === 0
                 ? 'No standalone lorebooks yet — create them in the Lorebook Manager.'

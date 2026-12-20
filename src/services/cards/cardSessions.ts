@@ -88,14 +88,15 @@ export async function createChatSessionForCard(card: StoryCard, opts: NewChatOpt
 
 /**
  * Merge an edited card over the stored one: persona progress and location backdrops change
- * outside the editor, so the stored ones win. Linked lorebook ids the edit does not set
- * (e.g. a save built from card JSON) also stay as stored.
+ * outside the editor, so the stored ones win. Linked lorebook and card ids the edit does not
+ * set (e.g. a save built from card JSON) also stay as stored.
  */
 export function mergeCardEdits(previous: StoryCard | undefined, edited: StoryCard): StoryCard {
   if (!previous) return edited;
   return {
     ...edited,
     linked_lorebook_ids: edited.linked_lorebook_ids ?? previous.linked_lorebook_ids,
+    linked_card_ids: edited.linked_card_ids ?? previous.linked_card_ids,
     preferred_persona_id: previous.preferred_persona_id ?? edited.preferred_persona_id,
     persona_progress: previous.persona_progress ?? edited.persona_progress,
     locations: (edited.locations ?? []).map((l) => {
@@ -147,7 +148,7 @@ export async function refreshGreetingsInUntouchedChats(
   return { greetingsChanged, refreshed };
 }
 
-/** Delete a card with its chats, their messages and memories. */
+/** Delete a card with its chats, their messages and memories, and unlink it from other cards. */
 export async function deleteCardWithChats(cardId: string): Promise<void> {
   const relatedChats = await db.chats.where('card_id').equals(cardId).toArray();
   await db.transaction('rw', [db.cards, db.chats, db.messages, db.memories], async () => {
@@ -156,6 +157,11 @@ export async function deleteCardWithChats(cardId: string): Promise<void> {
       await db.memories.where('chat_id').equals(ch.id).delete();
     }
     await db.chats.where('card_id').equals(cardId).delete();
+    await db.cards.toCollection().modify((c) => {
+      if (c.linked_card_ids?.includes(cardId)) {
+        c.linked_card_ids = c.linked_card_ids.filter((id) => id !== cardId);
+      }
+    });
     await db.cards.delete(cardId);
   });
 }

@@ -1734,6 +1734,38 @@ export function lorebookCandidates(
   return [...card.lorebook, ...groupCards.flatMap((c) => c.lorebook), ...extraLore];
 }
 
+/**
+ * Entries from the embedded lorebooks of cards linked via linked_card_ids.
+ * Direct links only: the linked cards' own links are never followed, so cycles
+ * (A links B and B links A) are safe. Entries whose id is already gathered — the
+ * given cards' own lorebook or `alreadyGathered` (e.g. standalone lorebook entries) —
+ * are skipped, as are self-references and links to missing cards.
+ */
+export function linkedCardLoreEntries(
+  cards: StoryCard[],
+  resolve: (id: string) => StoryCard | undefined,
+  alreadyGathered: LorebookEntry[] = [],
+): LorebookEntry[] {
+  const seen = new Set([
+    ...cards.flatMap((c) => c.lorebook.map((e) => e.id)),
+    ...alreadyGathered.map((e) => e.id),
+  ]);
+  const out: LorebookEntry[] = [];
+  for (const c of cards) {
+    for (const id of c.linked_card_ids ?? []) {
+      if (id === c.id) continue;
+      const linked = resolve(id);
+      if (!linked) continue;
+      for (const e of linked.lorebook) {
+        if (seen.has(e.id)) continue;
+        seen.add(e.id);
+        out.push(e);
+      }
+    }
+  }
+  return out;
+}
+
 /** The recent message corpus scanned by the built-in lorebook matcher. */
 export function lorebookRecentText(branchMessages: ChatMessage[], scanDepth: number): string {
   return branchMessages
@@ -1806,7 +1838,7 @@ export interface AssemblePromptInput {
   maxTokens: number;
   spicyAppendix?: string;
   advanced?: AdvancedPromptSettings;
-  /** Entries from standalone lorebooks linked to the card or chat. */
+  /** Entries from standalone lorebooks linked to the card or chat, and from linked cards' embedded lorebooks. */
   extraLore?: LorebookEntry[];
   /** Whether the AI may request scene images with <scene_image> tags. */
   allowSceneImages?: boolean;

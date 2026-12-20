@@ -1,6 +1,7 @@
 import { db, DEFAULT_SETTINGS, saveMediaBlob } from '../db';
 import { resetSyncCursors } from './sync/state';
-import type { FullBackupArchive, SerializedMediaBlob, StoryCard } from '../types';
+import type { FullBackupArchive, LorebookEntry, SerializedMediaBlob, StoryCard } from '../types';
+import { linkedCardLoreEntries } from './llm/logic';
 import {
   embedCardJsonIntoPng,
   extractCardJsonFromPng,
@@ -132,15 +133,25 @@ export async function importFullBackup(file: File): Promise<{
 
 /**
  * Build the card as it should be exported: the card's own (prewritten) lore plus
- * entries from linked standalone lorebooks. Chat-only NPCs and locations live on
- * chat sessions and are never part of the card.
+ * entries from linked standalone lorebooks and from linked cards' embedded lorebooks.
+ * Chat-only NPCs and locations live on chat sessions and are never part of the card.
  */
 export async function buildExportCard(card: StoryCard): Promise<StoryCard> {
   const linkedIds = card.linked_lorebook_ids ?? [];
-  if (linkedIds.length === 0) return card;
+  const linkedCardIds = (card.linked_card_ids ?? []).filter((id) => id !== card.id);
+  if (linkedIds.length === 0 && linkedCardIds.length === 0) return card;
   const books = (await db.lorebooks.bulkGet(linkedIds)).filter(Boolean);
+  const linkedCards = (await db.cards.bulkGet(linkedCardIds)).filter(Boolean);
+  const bookEntries = books.flatMap((b) => b!.entries);
+  const cardsById = new Map(linkedCards.map((c) => [c!.id, c!]));
+  // Dedupe by entry id against the card's own lorebook and across all merged sources.
   const seen = new Set(card.lorebook.map((e) => e.id));
-  const extra = books.flatMap((b) => b!.entries).filter((e) => !seen.has(e.id));
+  const extra: LorebookEntry[] = [];
+  for (const e of [...bookEntries, ...linkedCardLoreEntries([card], (id) => cardsById.get(id), bookEntries)]) {
+    if (seen.has(e.id)) continue;
+    seen.add(e.id);
+    extra.push(e);
+  }
   return { ...card, lorebook: [...card.lorebook, ...extra] };
 }
 

@@ -15,6 +15,7 @@ import {
   getSiblingsForMessage,
   matchMemories,
   lorebookEntriesFromIds,
+  linkedCardLoreEntries,
   rankMemories,
   parseAndStripNewNpcTags,
   parseStructuredTags,
@@ -611,4 +612,69 @@ test('assemblePromptMessages honours lore overrides and renders addon blocks at 
     addonBlocks: [{ addonId: 'a', name: 'Addon A', text: 'Block A' }],
   });
   assert.ok(!disabled.messages[0].content.includes('## Addon A'));
+});
+
+const linkedLoreCard = (id: string, entryIds: string[], linkedCardIds?: string[]): StoryCard =>
+  ({
+    id,
+    type: 'character',
+    name: id,
+    description: '',
+    personality: '',
+    scenario: '',
+    first_message: '',
+    mes_example: '',
+    system_prompt: '',
+    visual_tags: '',
+    lorebook: entryIds.map((eid) => ({ id: eid, keys: [eid], content: `content-${eid}`, enabled: true })),
+    npcs: [],
+    tags: [],
+    created_at: 0,
+    updated_at: 0,
+    ...(linkedCardIds ? { linked_card_ids: linkedCardIds } : {}),
+  }) as StoryCard;
+
+test('linkedCardLoreEntries merges entries from directly linked cards only', () => {
+  // A links C, but B only links A: C's entries must not reach B (no transitive links).
+  const c = linkedLoreCard('c', ['c1']);
+  const a = linkedLoreCard('a', ['a1', 'a2'], ['c']);
+  const b = linkedLoreCard('b', ['b1'], ['a']);
+  const all = new Map([a, b, c].map((card) => [card.id, card]));
+  const out = linkedCardLoreEntries([b], (id) => all.get(id));
+  assert.deepEqual(out.map((e) => e.id), ['a1', 'a2']);
+});
+
+test('linkedCardLoreEntries dedupes by entry id against the cards own lorebook and already-gathered entries', () => {
+  const a = linkedLoreCard('a', ['shared', 'a1']);
+  const b = linkedLoreCard('b', ['shared', 'b1'], ['a']);
+  const all = new Map([a, b].map((card) => [card.id, card]));
+  const standalone = [{ id: 'b1', keys: [], content: 'x', enabled: true }];
+  const out = linkedCardLoreEntries([b], (id) => all.get(id), standalone);
+  assert.deepEqual(out.map((e) => e.id), ['a1']);
+});
+
+test('linkedCardLoreEntries skips self-references and missing cards', () => {
+  const b = linkedLoreCard('b', ['b1'], ['b', 'missing']);
+  const all = new Map([b].map((card) => [card.id, card]));
+  const out = linkedCardLoreEntries([b], (id) => all.get(id));
+  assert.deepEqual(out, []);
+});
+
+test('linkedCardLoreEntries keeps cycles safe: links are followed one level only', () => {
+  const a = linkedLoreCard('a', ['a1'], ['b']);
+  const b = linkedLoreCard('b', ['b1'], ['a']);
+  const all = new Map([a, b].map((card) => [card.id, card]));
+  const outForB = linkedCardLoreEntries([b], (id) => all.get(id));
+  assert.deepEqual(outForB.map((e) => e.id), ['a1']);
+  const outForA = linkedCardLoreEntries([a], (id) => all.get(id));
+  assert.deepEqual(outForA.map((e) => e.id), ['b1']);
+});
+
+test('linkedCardLoreEntries dedupes entries shared by two linked cards', () => {
+  const a = linkedLoreCard('a', ['shared']);
+  const c = linkedLoreCard('c', ['shared', 'c1']);
+  const b = linkedLoreCard('b', ['b1'], ['a', 'c']);
+  const all = new Map([a, b, c].map((card) => [card.id, card]));
+  const out = linkedCardLoreEntries([b], (id) => all.get(id));
+  assert.deepEqual(out.map((e) => e.id), ['shared', 'c1']);
 });

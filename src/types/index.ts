@@ -93,6 +93,8 @@ export interface StoryCard {
   locations?: WorldLocation[];
   /** Standalone lorebooks linked to this card (merged into the export). */
   linked_lorebook_ids?: string[];
+  /** Cards whose embedded lorebook entries are merged into this card's prompts and exports (direct links only). */
+  linked_card_ids?: string[];
   creator?: string;
   tags: string[];
   created_at: number;

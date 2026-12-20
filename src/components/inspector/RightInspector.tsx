@@ -49,6 +49,7 @@ import {
   cardRelationKey,
   getChatLocations,
   getChatRoster,
+  linkedCardLoreEntries,
   isThreadForgotten,
   threadLimits,
   HOSTILITY_NAMES,
@@ -263,7 +264,12 @@ export function RightInspector({
     ...(chat?.lorebook_ids ?? []),
   ]);
   const linkedBooks = lorebooks.filter((b) => linkedIds.has(b.id));
-  const allLoreEntries = [...castCards.flatMap((c) => c.lorebook), ...linkedBooks.flatMap((b) => b.entries)];
+  const ownLoreEntries = [...castCards.flatMap((c) => c.lorebook), ...linkedBooks.flatMap((b) => b.entries)];
+  const cardsById = new Map(allCards.map((c) => [c.id, c]));
+  const allLoreEntries = [
+    ...ownLoreEntries,
+    ...linkedCardLoreEntries(castCards, (id) => cardsById.get(id), ownLoreEntries),
+  ];
 
   const handleSubmitLocation = (e: React.FormEvent) => {
     e.preventDefault();
