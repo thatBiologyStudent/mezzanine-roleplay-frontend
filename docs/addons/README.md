@@ -82,5 +82,9 @@ Mezzanine has no addons.
 - [Developer mode](developer-mode.md) — loading from your dev server.
 - [The catalog](catalog.md) — getting listed in Discover.
 - [Troubleshooting](troubleshooting.md) — common errors and fixes.
+- [Porting from SillyTavern](porting-from-sillytavern.md) — step-by-step guide
+  for porting a SillyTavern extension, with the World Info Drawer port as a
+  working reference implementation (in the template repo's
+  `examples/world-info-drawer/`).
 
 Worked examples: coming with the Dramatis and Alembic addons.
