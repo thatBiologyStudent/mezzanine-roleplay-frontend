@@ -86,6 +86,7 @@ import {
   cleanImpersonation,
   renameInGreetings,
   openingScenePresence,
+  linkedCardLoreEntries,
   getSiblingsForMessage,
   parseStructuredTags,
   replaceMacros,
@@ -587,16 +588,22 @@ function StudioShell() {
   const { provider: activeTextProvider, sampling: activeSampling, spicyAppendix } =
     resolveActiveTextProvider(settings, effectiveSpicy, activeChat);
 
-  /** Entries from standalone lorebooks linked to a card and/or active in a chat. */
+  /** Entries from standalone lorebooks linked to a card and/or active in a chat, plus linked cards' lore (embedded entries and the standalone books they link). */
   const collectExtraLore = useCallback(
     (castCards: StoryCard[], chat: ChatSession | null, books: Lorebook[] = lorebooks): LorebookEntry[] => {
       const ids = new Set([
         ...castCards.flatMap((c) => c.linked_lorebook_ids ?? []),
         ...(chat?.lorebook_ids ?? []),
       ]);
-      return books.filter((b) => ids.has(b.id)).flatMap((b) => b.entries);
+      const standalone = books.filter((b) => ids.has(b.id)).flatMap((b) => b.entries);
+      const cardsById = new Map(cards.map((c) => [c.id, c]));
+      const booksById = new Map(books.map((b) => [b.id, b]));
+      return [
+        ...standalone,
+        ...linkedCardLoreEntries(castCards, (id) => cardsById.get(id), standalone, (id) => booksById.get(id)),
+      ];
     },
-    [lorebooks]
+    [lorebooks, cards]
   );
 
   const branchMessages = useMemo(() => {

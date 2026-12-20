@@ -9,9 +9,14 @@ function isAndroid(): boolean {
   return /android/i.test(navigator.userAgent);
 }
 
+function isWindows(): boolean {
+  return /Windows/i.test(navigator.userAgent);
+}
+
 /**
- * Desktop only: a banner when a newer release is on GitHub. Android gets its updates
- * through Obtainium, which watches the same releases.
+ * Desktop only: a banner when a newer release is on GitHub. One-click update on
+ * Windows; other desktops get a Download link to the release page. Android gets
+ * its updates through Obtainium, which watches the same releases.
  */
 export function UpdateBanner() {
   const [release, setRelease] = useState<ReleaseInfo | null>(null);
@@ -50,6 +55,9 @@ export function UpdateBanner() {
   }, []);
 
   if (!release) return null;
+  // One-click update only works on Windows (the Rust install_update command is
+  // Windows-only); other desktops get the Download link to the release page.
+  const installerUrl = isWindows() ? release.installerUrl : undefined;
   return (
     <div
       role="status"
@@ -66,11 +74,11 @@ export function UpdateBanner() {
           </>
         )}
       </span>
-      {release.installerUrl && (
+      {installerUrl && (
         <button
           type="button"
           disabled={installing}
-          onClick={() => void updateNow(release.installerUrl!)}
+          onClick={() => void updateNow(installerUrl!)}
           className="inline-flex items-center gap-1 rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#1A140A] hover:bg-[#E5AA52] disabled:opacity-60"
         >
           {installing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
@@ -82,12 +90,12 @@ export function UpdateBanner() {
         target="_blank"
         rel="noreferrer"
         className={
-          release.installerUrl
+          installerUrl
             ? 'text-xs font-medium text-[#F6E8CC] underline-offset-2 hover:underline'
             : 'inline-flex items-center gap-1 rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#1A140A] hover:bg-[#E5AA52]'
         }
       >
-        {release.installerUrl ? "What's new" : (
+        {installerUrl ? "What's new" : (
           <>
             <Download className="h-3.5 w-3.5" />
             Download

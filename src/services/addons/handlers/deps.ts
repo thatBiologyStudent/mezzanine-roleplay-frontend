@@ -28,6 +28,33 @@ export interface CardSummary {
   hasPortrait: boolean;
 }
 
+/** One standalone lorebook in the list (lorebooks.list). */
+export interface LorebookSummary {
+  id: string;
+  name: string;
+  description: string;
+  entryCount: number;
+  updatedAt: number;
+}
+
+/** One lorebook entry as the addon API sees it (lorebooks.get / lorebooks.save). */
+export interface LorebookEntryData {
+  id: string;
+  name: string;
+  keys: string[];
+  content: string;
+  enabled: boolean;
+  priority: number;
+  constant: boolean;
+}
+
+/** A standalone lorebook's content, without its id or timestamps. */
+export interface LorebookData {
+  name: string;
+  description: string;
+  entries: LorebookEntryData[];
+}
+
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
@@ -89,6 +116,15 @@ export interface AddonHostDeps {
 
   /** Import/create or update a card; shows the undo toast in the app (part b). */
   saveCard(args: { card: unknown; id?: string; portrait?: Blob | null }): Promise<{ id: string; created: boolean }>;
+
+  /** The standalone lorebooks (the db.lorebooks table), newest first. */
+  listLorebooks(): Promise<LorebookSummary[]>;
+
+  /** One standalone lorebook; null when the id is unknown. */
+  getLorebook(id: string): Promise<{ id: string; book: LorebookData } | null>;
+
+  /** Create or update a standalone lorebook; throws when the id is unknown. */
+  saveLorebook(args: { id?: string; book: LorebookData }): Promise<{ id: string; created: boolean }>;
 
   setPortrait(id: string, image: Blob): Promise<void>;
 

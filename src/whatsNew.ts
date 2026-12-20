@@ -18,6 +18,34 @@ export interface WhatsNewEntry {
 /** Newest first. */
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: '0.10.1',
+    title: 'Lorebooks: link them, share them, keep them',
+    items: [
+      {
+        text: 'Standalone lorebooks (books from the Lorebook Manager) can now be attached to any card, not just the one you have open. The Lorebook Manager also offers a card picker when no card is open.',
+        where: 'Card editor → Linked lorebooks; Lorebook Manager',
+      },
+      {
+        text: 'Link another character or world card\'s lorebook to a card: its entries are merged live into prompts and exports, and editing the source card updates every card linked to it. A confirmation warning appears first, because deleting the source card removes the entries from every card linked to it.',
+        where: 'Card editor → Linked lorebooks → Linked cards',
+      },
+      {
+        text: 'Convert to standalone lorebook: move a card\'s embedded lorebook into a standalone Lorebook Manager book, linked back to the card so nothing changes in chats. The lore then survives the card being deleted and can be linked to any card.',
+        where: 'Card editor → Linked lorebooks → Convert to standalone lorebook',
+      },
+      {
+        text: 'For addon makers: a new mz.lorebooks.list/get/save API (SDK 1.9.0 in the addon template) exposes the standalone lorebooks, with new lorebooks.read/lorebooks.write permissions; docs at docs/addons/api.md in the repo. The World Info Drawer addon is updated to 0.2.0 and now browses and edits standalone lorebooks next to card lorebooks; it requires Mezzanine 0.10.1+.',
+        where: 'Settings → Addons → Discover (World Info Drawer)',
+      },
+      {
+        text: 'macOS: a Mac build (Apple silicon, .dmg) now exists alongside Windows and Android. It is built right after this release and added to the same release page shortly after publishing. The in-app one-click update button still shows only on Windows; other desktops get the download link.',
+        where: 'Update banner → download link, or the Mezzanine release page on GitHub',
+      },
+      { text: 'Deleting a card now automatically unlinks it from every card that linked to it.' },
+      { text: 'The one-click "Update now" button in the update banner now shows only on Windows (the in-app updater only handles Windows installers); on other desktops the banner offers the download link instead.' },
+    ],
+  },
+  {
     version: '0.10.0',
     title: 'Extensions: addons that change how your chats run',
     items: [

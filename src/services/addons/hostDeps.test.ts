@@ -6,6 +6,7 @@ import type {
   ChatMessage as DbChatMessage,
   ChatSession,
   ImageProfileConfig,
+  Lorebook,
   StoryCard,
   ToastItem,
   WorldLocation,
@@ -622,4 +623,87 @@ test('listTextTaskDefaults resolves every task without exposing connection crede
   );
   const empty = await deps.listTextTaskDefaults!();
   assert.ok(Object.values(empty).every((value) => value === null), 'unconfigured tasks are null');
+});
+
+// ---------------------------------------------------------------------------
+// Standalone lorebooks: listLorebooks / getLorebook / saveLorebook against the
+// real (fake-indexeddb) db
+// ---------------------------------------------------------------------------
+
+function lorebook(overrides: Partial<Lorebook> = {}): Lorebook {
+  return {
+    id: nextId('lore'),
+    name: 'World',
+    description: 'places',
+    entries: [
+      { id: 'e1', name: 'Kael', keys: ['kael'], content: 'The elven king.', enabled: true },
+    ],
+    created_at: 1,
+    updated_at: 1,
+    ...overrides,
+  };
+}
+
+test('lorebook deps: list sorts by updatedAt desc, get maps defaults, save creates and updates', async () => {
+  const toasts: Omit<ToastItem, 'id'>[] = [];
+  const deps = hostDepsWith(toasts);
+
+  const older = lorebook({ name: 'Older', updated_at: 100 });
+  const newer = lorebook({
+    name: 'Newer',
+    updated_at: 200,
+    entries: [{ id: 'e2', keys: ['kael'], content: 'x', enabled: false }],
+  });
+  await db.lorebooks.put(older);
+  await db.lorebooks.put(newer);
+
+  const list = await deps.listLorebooks();
+  const mine = list.filter((b) => b.id === older.id || b.id === newer.id);
+  assert.deepEqual(mine.map((b) => b.id), [newer.id, older.id], 'newest first');
+  assert.equal(mine[0].entryCount, 1);
+  assert.equal(mine[0].description, 'places');
+
+  const got = await deps.getLorebook(newer.id);
+  assert.ok(got);
+  assert.equal(got.id, newer.id);
+  assert.equal(got.book.name, 'Newer');
+  assert.equal(got.book.entries[0].name, '', 'absent entry name defaults to empty');
+  assert.equal(got.book.entries[0].priority, 10, 'absent priority defaults to 10');
+  assert.equal(got.book.entries[0].constant, false);
+  assert.equal(got.book.entries[0].enabled, false);
+  assert.equal(await deps.getLorebook('nope'), null);
+
+  // Create: fresh id and timestamps, created: true.
+  const created = await deps.saveLorebook({
+    book: { name: 'Fresh', description: '', entries: [] },
+  });
+  assert.equal(created.created, true);
+  const storedCreated = await db.lorebooks.get(created.id);
+  assert.ok(storedCreated);
+  assert.equal(storedCreated.created_at, storedCreated.updated_at);
+  assert.equal(storedCreated.name, 'Fresh');
+
+  // Update: keeps created_at, bumps updated_at, created: false.
+  const before = await db.lorebooks.get(older.id);
+  const updated = await deps.saveLorebook({
+    id: older.id,
+    book: { name: 'Older v2', description: 'new', entries: [] },
+  });
+  assert.deepEqual(updated, { id: older.id, created: false });
+  const storedUpdated = await db.lorebooks.get(older.id);
+  assert.equal(storedUpdated!.created_at, before!.created_at, 'created_at kept');
+  assert.ok(storedUpdated!.updated_at >= before!.updated_at);
+  assert.equal(storedUpdated!.name, 'Older v2');
+
+  // Unknown id on update: BridgeError('failed', 'Lorebook not found.').
+  await assert.rejects(
+    Promise.resolve(deps.saveLorebook({ id: 'nope', book: { name: 'x', description: '', entries: [] } })),
+    (err: unknown) => {
+      assert.ok(err instanceof BridgeError, `expected BridgeError, got ${String(err)}`);
+      assert.equal((err as BridgeError).code, 'failed');
+      assert.equal((err as BridgeError).message, 'Lorebook not found.');
+      return true;
+    }
+  );
+  assert.equal(toasts.length, 0, 'lorebook saves do not toast');
 });

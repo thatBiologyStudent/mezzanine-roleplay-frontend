@@ -454,6 +454,61 @@ fail with `failed` and a clear message. The app shows an undo toast —
 "`<Addon>` set the portrait of `<name>`" / "set the backdrop of `<name>`" —
 whose Undo button restores the previous image (and fallback URL).
 
+## Standalone lorebooks
+
+The standalone lorebooks — the books managed in the app's Lorebook Manager,
+separate from any card — are exposed since Mezzanine 0.10.1. They ride on the
+existing API v3 (`mz.apiVersion` stays `3`), so gate on the manifest's
+`minMezzanine: "0.10.1"` rather than `mz.supports()`; older hosts answer
+`unknown_method`. Card-attached lorebooks stay under `mz.cards.*` (the card's
+`data.character_book`), and chat/persona-linked lorebooks are not exposed to
+addons.
+
+### `mz.lorebooks.list` — list standalone lorebooks
+
+Permission: `lorebooks.read`. Requires Mezzanine 0.10.1+.
+
+```ts
+const books = await mz.lorebooks.list();
+// [{ id, name, description, entryCount, updatedAt }]
+// sorted by updatedAt, newest first
+```
+
+### `mz.lorebooks.get` — read one standalone lorebook
+
+Permission: `lorebooks.read`. Requires Mezzanine 0.10.1+.
+
+```ts
+const { id, book } = await mz.lorebooks.get(bookId);
+// book: { name, description, entries: [{ id, name, keys, content, enabled, priority, constant }] }
+```
+
+Fails with `failed` "Lorebook not found." for an unknown id.
+
+### `mz.lorebooks.save` — create or update a standalone lorebook
+
+Permission: `lorebooks.write`. Requires Mezzanine 0.10.1+.
+
+```ts
+// Create:
+const created = await mz.lorebooks.save({
+  book: { name: 'Harbour lore', description: '', entries: [] },
+});
+// { id, created: true }
+
+// Update (keeps the book's creation date, bumps its updated date):
+const updated = await mz.lorebooks.save({ id: created.id, book: { ...book, description: 'New description' } });
+// { id, created: false }
+```
+
+Params: `book` (`name` required, 1–200 chars; `description`; `entries` —
+JSON under 5 MB), `id?` (update that book instead of creating). On save the
+entry fields are whitelisted to exactly
+`id`/`name`/`keys`/`content`/`enabled`/`priority`/`constant`: an entry `id`
+is kept when it is a non-empty string, otherwise a new uuid is assigned;
+defaults are `enabled: true`, `priority: 10`, `constant: false`. Unlike
+`cards.save`, the app shows no undo toast.
+
 ## `mz.personas.list` — list personas
 
 Permission: `personas.read`.

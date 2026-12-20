@@ -10,6 +10,8 @@ import type {
   AppSettings,
   ChatMessage as DbChatMessage,
   ChatSession,
+  Lorebook,
+  LorebookEntry,
   SamplingParams,
   SavedImageModel,
   SavedTextModel,
@@ -66,8 +68,17 @@ import {
   addonStorageSet,
   listAddons,
 } from './api';
+import { BridgeError } from './bridge';
 import { effectiveSettings, spicyAllowed } from './extensions';
-import type { AddonHostDeps, CardImageEntry, CardSummary, ConnectionModelRef, CurrentChatMessage } from './handlers/deps';
+import type {
+  AddonHostDeps,
+  CardImageEntry,
+  CardSummary,
+  ConnectionModelRef,
+  CurrentChatMessage,
+  LorebookData,
+  LorebookSummary,
+} from './handlers/deps';
 import { bytesToBase64, MAX_FILE_BYTES } from './handlers/dataUrl';
 
 export interface HostDepsOpts {
@@ -103,6 +114,23 @@ export function responseHeadersForAddon(headers: Headers): Record<string, string
     out[key] = value;
   });
   return out;
+}
+
+/** The db lorebook as the addon wire shape; legacy rows get the entry defaults filled in. */
+export function lorebookToData(book: Lorebook): LorebookData {
+  return {
+    name: book.name,
+    description: book.description,
+    entries: book.entries.map((e) => ({
+      id: e.id,
+      name: e.name ?? '',
+      keys: e.keys,
+      content: e.content,
+      enabled: e.enabled,
+      priority: e.priority ?? 10,
+      constant: e.constant === true,
+    })),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +473,61 @@ export function createHostDeps(opts: HostDepsOpts): AddonHostDeps {
           },
         },
       });
+      return { id: created.id, created: true };
+    },
+
+    listLorebooks: async () => {
+      const all = await db.lorebooks.toArray();
+      const summaries: LorebookSummary[] = all.map((b) => ({
+        id: b.id,
+        name: b.name,
+        description: b.description,
+        entryCount: b.entries.length,
+        updatedAt: b.updated_at,
+      }));
+      return summaries.sort((a, b) => b.updatedAt - a.updatedAt);
+    },
+
+    getLorebook: async (id) => {
+      const book = await db.lorebooks.get(id);
+      if (!book) return null;
+      return { id: book.id, book: lorebookToData(book) };
+    },
+
+    saveLorebook: async ({ id, book }) => {
+      const entries: LorebookEntry[] = book.entries.map((e) => ({
+        id: e.id,
+        name: e.name,
+        keys: e.keys,
+        content: e.content,
+        enabled: e.enabled,
+        priority: e.priority,
+        constant: e.constant,
+      }));
+      if (id) {
+        // Update: keep the stored identity fields, bump updated_at.
+        const stored = await db.lorebooks.get(id);
+        if (!stored) throw new BridgeError('failed', 'Lorebook not found.');
+        await db.lorebooks.put({
+          ...stored,
+          name: book.name,
+          description: book.description,
+          entries,
+          updated_at: Date.now(),
+        });
+        return { id: stored.id, created: false };
+      }
+      // Create: a fresh id and timestamps, like the Lorebook Manager's own save.
+      const now = Date.now();
+      const created: Lorebook = {
+        id: crypto.randomUUID(),
+        name: book.name,
+        description: book.description,
+        entries,
+        created_at: now,
+        updated_at: now,
+      };
+      await db.lorebooks.put(created);
       return { id: created.id, created: true };
     },
 
