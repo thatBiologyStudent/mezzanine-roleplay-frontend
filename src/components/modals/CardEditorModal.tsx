@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
 import {
   Download,
   Globe2,
@@ -12,10 +13,11 @@ import {
   Wand2,
   X,
   Brush,
+  BookMarked,
   ChevronDown,
   Puzzle,
 } from 'lucide-react';
-import { saveMediaBlob } from '../../db';
+import { db, saveMediaBlob } from '../../db';
 import { exportCardAsJson, exportCardAsPng } from '../../services/backup';
 import {
   buildPortraitPrompt,
@@ -108,6 +110,8 @@ export function CardEditorModal({
     initialCard ? structuredClone(initialCard) : createEmptyCard(initialType)
   );
   const [tagsInput, setTagsInput] = useState(() => (initialCard?.tags ?? []).join(', '));
+  const lorebooks = useLiveQuery(() => db.lorebooks.orderBy('name').toArray(), []) ?? [];
+  const [linkPick, setLinkPick] = useState('');
   const [checkingConflicts, setCheckingConflicts] = useState(false);
   const [conflicts, setConflicts] = useState<PromptConflict[] | null>(null);
   const formattingRules = settings.advanced.formatting_rules.trim();
@@ -589,6 +593,24 @@ export function CardEditorModal({
       setGeneratingNpcId(null);
     }
   };
+
+  const linkedLorebookIds = draft.linked_lorebook_ids ?? [];
+  const linkableLorebooks = lorebooks.filter((b) => !linkedLorebookIds.includes(b.id));
+
+  const linkLorebook = (id: string) => {
+    if (!lorebooks.some((b) => b.id === id)) return;
+    setDraft((prev) => ({
+      ...prev,
+      linked_lorebook_ids: [...(prev.linked_lorebook_ids ?? []), id],
+    }));
+    setLinkPick('');
+  };
+
+  const unlinkLorebook = (id: string) =>
+    setDraft((prev) => ({
+      ...prev,
+      linked_lorebook_ids: (prev.linked_lorebook_ids ?? []).filter((x) => x !== id),
+    }));
 
   const handleAddLoreEntry = () => {
     const entry: LorebookEntry = {
@@ -1597,6 +1619,71 @@ export function CardEditorModal({
                 />
               </div>
             ))}
+          </section>
+
+          <section className="space-y-3 border-t border-[#23232B] pt-4">
+            <h3 className="flex items-center gap-1.5 text-xs font-semibold text-[#ECEAE4]">
+              <BookMarked className="h-3.5 w-3.5 text-[#D99B3E]" aria-hidden="true" />
+              Linked lorebooks ({linkedLorebookIds.length})
+            </h3>
+            {linkedLorebookIds.length > 0 && (
+              <ul className="space-y-1.5">
+                {linkedLorebookIds.map((id) => {
+                  const book = lorebooks.find((b) => b.id === id);
+                  return (
+                    <li
+                      key={id}
+                      className="flex items-center gap-2 rounded-lg border border-[#24242E] bg-[#141419] px-3 py-2"
+                    >
+                      <span className="min-w-0 flex-1 truncate text-xs text-[#ECEAE4]">
+                        {book?.name ?? 'Missing lorebook'}
+                      </span>
+                      <span className="text-[11px] text-[#9C988D]">
+                        {book ? `${book.entries.length} entries` : 'deleted'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => unlinkLorebook(id)}
+                        aria-label={`Unlink ${book?.name ?? 'lorebook'}`}
+                        className="rounded p-0.5 text-[#706D64] hover:text-[#E36574]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            {linkableLorebooks.length > 0 && (
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={linkPick}
+                  onChange={(e) => setLinkPick(e.target.value)}
+                  aria-label="Link a standalone lorebook"
+                  className="min-w-0 flex-1 rounded-md border border-[#2A2A34] bg-[#141419] px-2 py-1 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none"
+                >
+                  <option value="">Link a lorebook…</option>
+                  {linkableLorebooks.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name} ({b.entries.length} entries)
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!linkPick}
+                  onClick={() => linkLorebook(linkPick)}
+                  className="rounded-md bg-[#D99B3E] px-2.5 py-1 text-xs font-semibold text-[#0B0B0D] hover:bg-[#E5AB52] disabled:opacity-40"
+                >
+                  Link
+                </button>
+              </div>
+            )}
+            <p className="text-[11px] leading-relaxed text-[#9C988D]">
+              {lorebooks.length === 0
+                ? 'No standalone lorebooks yet — create them in the Lorebook Manager.'
+                : "Linked lorebooks are merged into prompts for all this card's chats and included in exports."}
+            </p>
           </section>
         </div>
 

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
 import {
   BookMarked,
   ChevronDown,
@@ -138,6 +139,10 @@ export function LorebookManagerModal({
   const [dirty, setDirty] = useState(false);
   const [filter, setFilter] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  const cards = useLiveQuery(() => db.cards.orderBy('name').toArray(), []) ?? [];
+  const [linkCardId, setLinkCardId] = useState('');
+  const linkCard = cards.find((c) => c.id === linkCardId) ?? null;
 
   const [writerOpen, setWriterOpen] = useState(false);
   const [writerRequest, setWriterRequest] = useState('');
@@ -334,13 +339,18 @@ export function LorebookManagerModal({
     setSource(activeCard ? { kind: 'card' } : null);
   };
 
+  const setCardLink = async (card: StoryCard, on: boolean) => {
+    if (!selectedBook) return;
+    const ids = new Set(card.linked_lorebook_ids ?? []);
+    if (on) ids.add(selectedBook.id);
+    else ids.delete(selectedBook.id);
+    await db.cards.update(card.id, { linked_lorebook_ids: [...ids], updated_at: Date.now() });
+  };
+
   const toggleLink = async (target: 'card' | 'chat', on: boolean) => {
     if (!selectedBook) return;
     if (target === 'card' && activeCard) {
-      const ids = new Set(activeCard.linked_lorebook_ids ?? []);
-      if (on) ids.add(selectedBook.id);
-      else ids.delete(selectedBook.id);
-      await db.cards.update(activeCard.id, { linked_lorebook_ids: [...ids], updated_at: Date.now() });
+      await setCardLink(activeCard, on);
     } else if (target === 'chat' && activeChat) {
       const ids = new Set(activeChat.lorebook_ids ?? []);
       if (on) ids.add(selectedBook.id);
@@ -599,15 +609,43 @@ export function LorebookManagerModal({
                         className={inputCls}
                       />
                       <div className="flex flex-wrap gap-4 text-xs text-[#CFCBC0]">
-                        <label className={`inline-flex items-center gap-1.5 ${activeCard ? '' : 'opacity-40'}`}>
-                          <input
-                            type="checkbox"
-                            disabled={!activeCard}
-                            checked={Boolean(selectedBook && activeCard?.linked_lorebook_ids?.includes(selectedBook.id))}
-                            onChange={(e) => toggleLink('card', e.target.checked)}
-                          />
-                          Link to card{activeCard ? ` "${activeCard.name}"` : ''} (all its chats, included in export)
-                        </label>
+                        {activeCard ? (
+                          <label className="inline-flex items-center gap-1.5">
+                            <input
+                              type="checkbox"
+                              checked={Boolean(selectedBook && activeCard.linked_lorebook_ids?.includes(selectedBook.id))}
+                              onChange={(e) => toggleLink('card', e.target.checked)}
+                            />
+                            Link to card "{activeCard.name}" (all its chats, included in export)
+                          </label>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <select
+                              value={linkCardId}
+                              onChange={(e) => setLinkCardId(e.target.value)}
+                              disabled={cards.length === 0}
+                              aria-label="Card to link this lorebook to"
+                              className="rounded-md border border-[#2A2A34] bg-[#0E0E12] px-2.5 py-1.5 text-xs text-[#ECEAE4] focus:border-[#D99B3E] focus:outline-none disabled:opacity-40"
+                            >
+                              <option value="">Link to card…</option>
+                              {cards.map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.name}
+                                </option>
+                              ))}
+                            </select>
+                            {linkCard && selectedBook && (
+                              <label className="inline-flex items-center gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(linkCard.linked_lorebook_ids?.includes(selectedBook.id))}
+                                  onChange={(e) => setCardLink(linkCard, e.target.checked)}
+                                />
+                                Link to card "{linkCard.name}" (all its chats, included in export)
+                              </label>
+                            )}
+                          </div>
+                        )}
                         <label className={`inline-flex items-center gap-1.5 ${activeChat ? '' : 'opacity-40'}`}>
                           <input
                             type="checkbox"

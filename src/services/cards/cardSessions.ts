@@ -88,12 +88,14 @@ export async function createChatSessionForCard(card: StoryCard, opts: NewChatOpt
 
 /**
  * Merge an edited card over the stored one: persona progress and location backdrops change
- * outside the editor, so the stored ones win.
+ * outside the editor, so the stored ones win. Linked lorebook ids the edit does not set
+ * (e.g. a save built from card JSON) also stay as stored.
  */
 export function mergeCardEdits(previous: StoryCard | undefined, edited: StoryCard): StoryCard {
   if (!previous) return edited;
   return {
     ...edited,
+    linked_lorebook_ids: edited.linked_lorebook_ids ?? previous.linked_lorebook_ids,
     preferred_persona_id: previous.preferred_persona_id ?? edited.preferred_persona_id,
     persona_progress: previous.persona_progress ?? edited.persona_progress,
     locations: (edited.locations ?? []).map((l) => {
