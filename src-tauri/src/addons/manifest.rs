@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 pub const API_VERSION: u32 = 2;
 
 /// Permissions that exist in API version 1 and 2. Anything else is an error.
-pub const KNOWN_PERMISSIONS: [&str; 10] = [
+pub const KNOWN_PERMISSIONS: [&str; 12] = [
     "llm.chat",
     "images.generate",
     "cards.read",
@@ -21,6 +21,8 @@ pub const KNOWN_PERMISSIONS: [&str; 10] = [
     "memory.write",
     "pipeline.provide",
     "prompt.write",
+    "lorebooks.read",
+    "lorebooks.write",
 ];
 
 /// Slots a background addon can provide (API v2). Each needs `pipeline.provide`

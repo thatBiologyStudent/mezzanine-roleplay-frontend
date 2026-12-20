@@ -121,6 +121,8 @@ export interface SlotResultMessage {
  * and blobs.* needs none, like storage.*. cards.images rides on `cards.read` (chat
  * entries inside it need `chat.read` too — the handler checks), and cards.setImage
  * on `cards.write` (a chatId target needs `chat.read` as well — again the handler).
+ * lorebooks.list/get ride on `lorebooks.read` and lorebooks.save on
+ * `lorebooks.write` (the standalone lorebooks, the db.lorebooks table).
  */
 export const METHOD_PERMISSIONS: Record<string, string | null> = {
   'llm.chat': 'llm.chat',
@@ -142,6 +144,9 @@ export const METHOD_PERMISSIONS: Record<string, string | null> = {
   'cards.save': 'cards.write',
   'cards.setPortrait': 'cards.write',
   'cards.setImage': 'cards.write',
+  'lorebooks.list': 'lorebooks.read',
+  'lorebooks.get': 'lorebooks.read',
+  'lorebooks.save': 'lorebooks.write',
   'personas.list': 'personas.read',
   'chat.current': 'chat.read',
   /** API v3 memory and chat-state methods (handlers come in a later step). */

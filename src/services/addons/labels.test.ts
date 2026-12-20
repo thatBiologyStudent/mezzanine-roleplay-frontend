@@ -7,6 +7,8 @@ test('permissionLabel: every known permission has plain words', () => {
   const known = [
     'cards.read',
     'cards.write',
+    'lorebooks.read',
+    'lorebooks.write',
     'llm.chat',
     'images.generate',
     'chat.read',

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BridgeError, type HandlerContext } from '../bridge';
+import { METHOD_PERMISSIONS } from '../protocol';
 import { createApiHandlers } from './index';
 import type { AddonHostDeps } from './deps';
 
@@ -35,6 +36,27 @@ function fakeDeps(overrides: Partial<AddonHostDeps> = {}) {
     },
     saveCard: async (args) => {
       record('saveCard', args);
+      return { id: 'new-id', created: true };
+    },
+    listLorebooks: async () => {
+      record('listLorebooks', null);
+      return [{ id: 'l1', name: 'World', description: 'places', entryCount: 2, updatedAt: 1 }];
+    },
+    getLorebook: async (id) => {
+      record('getLorebook', id);
+      return {
+        id,
+        book: {
+          name: 'World',
+          description: 'places',
+          entries: [
+            { id: 'e1', name: 'Kael', keys: ['kael'], content: 'The elven king.', enabled: true, priority: 10, constant: false },
+          ],
+        },
+      };
+    },
+    saveLorebook: async (args) => {
+      record('saveLorebook', args);
       return { id: 'new-id', created: true };
     },
     setPortrait: async (id, image) => {
@@ -250,6 +272,80 @@ test('cards.setPortrait validates the image and calls deps', async () => {
   assert.equal(calls[0].method, 'setPortrait');
   await expectBridgeError(handlers['cards.setPortrait']({ id: 'c1', image: 'data:image/gif;base64,R0lGOD==' }, makeCtx()), 'bad_request');
   await expectBridgeError(handlers['cards.setPortrait']({ id: '', image: PNG_DATA_URL }, makeCtx()), 'bad_request');
+});
+
+test('lorebooks methods map to their permissions', () => {
+  assert.equal(METHOD_PERMISSIONS['lorebooks.list'], 'lorebooks.read');
+  assert.equal(METHOD_PERMISSIONS['lorebooks.get'], 'lorebooks.read');
+  assert.equal(METHOD_PERMISSIONS['lorebooks.save'], 'lorebooks.write');
+});
+
+test('lorebooks.list returns the summaries; non-object params are rejected', async () => {
+  const { deps, calls } = fakeDeps();
+  const handlers = createApiHandlers(deps);
+  const result = (await handlers['lorebooks.list']({}, makeCtx())) as unknown[];
+  assert.equal(result.length, 1);
+  assert.equal(calls[0].method, 'listLorebooks');
+  await expectBridgeError(handlers['lorebooks.list']('nope', makeCtx()), 'bad_request');
+});
+
+test('lorebooks.get returns the book; unknown id fails', async () => {
+  const { deps } = fakeDeps();
+  const handlers = createApiHandlers(deps);
+  const result = (await handlers['lorebooks.get']({ id: 'l1' }, makeCtx())) as { id: string; book: { name: string } };
+  assert.equal(result.id, 'l1');
+  assert.equal(result.book.name, 'World');
+  await expectBridgeError(handlers['lorebooks.get']({ id: '' }, makeCtx()), 'bad_request');
+
+  const missing = createApiHandlers(fakeDeps({ getLorebook: async () => null }).deps);
+  await expectBridgeError(missing['lorebooks.get']({ id: 'nope' }, makeCtx()), 'failed', 'Lorebook not found.');
+});
+
+test('lorebooks.save creates and updates; whitelists entries and validates the book', async () => {
+  const { deps, calls } = fakeDeps();
+  const handlers = createApiHandlers(deps);
+  const created = (await handlers['lorebooks.save'](
+    {
+      book: {
+        name: 'World',
+        description: 'places',
+        entries: [{ name: 'Kael', keys: ['kael'], content: 'The elven king.', extra: 'dropped' }],
+      },
+    },
+    makeCtx()
+  )) as { id: string; created: boolean };
+  assert.deepEqual(created, { id: 'new-id', created: true });
+
+  const args = calls[calls.length - 1].args as {
+    id?: string;
+    book: { name: string; entries: Array<Record<string, unknown>> };
+  };
+  assert.equal(args.id, undefined);
+  assert.equal(args.book.name, 'World');
+  const entry = args.book.entries[0];
+  assert.deepEqual(Object.keys(entry).sort(), ['constant', 'content', 'enabled', 'id', 'keys', 'name', 'priority']);
+  assert.ok(typeof entry.id === 'string' && entry.id.length > 0, 'a missing entry id becomes a uuid');
+  assert.equal(entry.enabled, true);
+  assert.equal(entry.priority, 10);
+  assert.equal(entry.constant, false);
+
+  // Update passes the id through and keeps a provided entry id.
+  await handlers['lorebooks.save'](
+    { id: 'l1', book: { name: 'World 2', entries: [{ id: 'e1', name: 'Kael', content: 'x' }] } },
+    makeCtx()
+  );
+  const update = calls[calls.length - 1].args as { id: string; book: { entries: Array<{ id: string }> } };
+  assert.equal(update.id, 'l1');
+  assert.equal(update.book.entries[0].id, 'e1');
+
+  const h = handlers['lorebooks.save'];
+  const ctx = makeCtx();
+  await expectBridgeError(h({ book: 'not-an-object' }, ctx), 'bad_request');
+  await expectBridgeError(h({ book: { name: 'x'.repeat(6 * 1024 * 1024) } }, ctx), 'bad_request', 'too large');
+  await expectBridgeError(h({ book: {} }, ctx), 'bad_request', 'book.name');
+  await expectBridgeError(h({ book: { name: '' } }, ctx), 'bad_request');
+  await expectBridgeError(h({ book: { name: 'ok', entries: 'nope' } }, ctx), 'bad_request', 'entries');
+  await expectBridgeError(h({ book: { name: 'ok', entries: [42] } }, ctx), 'bad_request');
 });
 
 test('personas.list returns the personas; non-object params are rejected', async () => {

@@ -8,9 +8,11 @@
  * the full image engine (images.*) and the blob store (blobs.*). Calls without
  * any v2 field or shape keep the exact v1 code path. Later v2 additions: saved
  * models on the connection lists, and world images (cards.images / cards.setImage).
+ * The standalone lorebooks (lorebooks.*) ride on the lorebooks.read/write
+ * permissions and expose the db.lorebooks table.
  */
 import { BridgeError, type AddonHandler, type HandlerContext } from '../bridge';
-import type { AddonHostDeps, CardImageEntry, CardKind, CardSummary, ChatMessage } from './deps';
+import type { AddonHostDeps, CardImageEntry, CardKind, CardSummary, ChatMessage, LorebookData, LorebookEntryData, LorebookSummary } from './deps';
 import type { LLMMessage, ToolCall, ToolDef } from '../../llm/toolChat';
 import type { GenImage } from '../../image/backends/types';
 import {
@@ -30,6 +32,7 @@ export type { AddonHostDeps, CardSummary } from './deps';
 const MAX_MESSAGES = 200;
 const MAX_MESSAGES_CHARS = 400_000;
 const MAX_CARD_JSON = 5 * 1024 * 1024;
+const MAX_LOREBOOK_JSON = 5 * 1024 * 1024;
 const MAX_STORAGE_VALUE = 5 * 1024 * 1024;
 const MAX_FETCH_BODY = 5 * 1024 * 1024;
 const MAX_FETCH_RESPONSE = 20 * 1024 * 1024;
@@ -599,6 +602,47 @@ async function imagesEdit(p: Record<string, unknown>, ctx: HandlerContext, deps:
   });
 }
 
+// ---------------------------------------------------------------------------
+// lorebooks.*: the standalone lorebooks (the db.lorebooks table)
+// ---------------------------------------------------------------------------
+
+/**
+ * The lorebooks.save entry whitelist, mirroring parseImportedCardJson in
+ * utils/pngCard.ts: exactly id, name, keys, content, enabled, priority,
+ * constant. An entry id is kept when it is a non-empty string, otherwise a
+ * fresh uuid; absent fields take the card import's defaults (enabled true,
+ * priority 10).
+ */
+function lorebookEntryData(value: unknown, i: number): LorebookEntryData {
+  const e = asRecord(value, `book.entries[${i}]`);
+  const keys = Array.isArray(e.keys) ? e.keys.filter((k): k is string => typeof k === 'string') : [];
+  return {
+    id: typeof e.id === 'string' && e.id.length > 0 ? e.id : crypto.randomUUID(),
+    name: typeof e.name === 'string' ? e.name : '',
+    keys,
+    content: typeof e.content === 'string' ? e.content : '',
+    enabled: typeof e.enabled === 'boolean' ? e.enabled : true,
+    priority: typeof e.priority === 'number' && Number.isFinite(e.priority) ? e.priority : 10,
+    constant: e.constant === true,
+  };
+}
+
+/** The lorebooks.save book: whitelisted fields only; name is a required non-empty string. */
+function lorebookData(value: unknown): LorebookData {
+  const raw = asRecord(value, 'book');
+  const name = str(raw.name, 'book.name', 1, 200);
+  const description =
+    raw.description === undefined || raw.description === null
+      ? ''
+      : str(raw.description, 'book.description', 0);
+  let entries: LorebookEntryData[] = [];
+  if (raw.entries !== undefined && raw.entries !== null) {
+    if (!Array.isArray(raw.entries)) bad('book.entries must be an array.');
+    entries = raw.entries.map((e, i) => lorebookEntryData(e, i));
+  }
+  return { name, description, entries };
+}
+
 export function createApiHandlers(deps: AddonHostDeps): Record<string, AddonHandler> {
   const handlers: Record<string, AddonHandler> = {
     'llm.chat': async (params, ctx) => {
@@ -820,6 +864,31 @@ export function createApiHandlers(deps: AddonHostDeps): Record<string, AddonHand
       if (!deps.setCardImage) notAvailable();
       await deps.setCardImage({ id, target, targetId, ...(chatId ? { chatId } : {}), image });
       return { ok: true };
+    },
+
+    'lorebooks.list': async (params) => {
+      asRecord(params ?? {});
+      const books = await deps.listLorebooks();
+      return books satisfies LorebookSummary[];
+    },
+
+    'lorebooks.get': async (params) => {
+      const p = asRecord(params);
+      const id = str(p.id, 'id', 1, 200);
+      const found = await deps.getLorebook(id);
+      if (!found) throw new BridgeError('failed', 'Lorebook not found.');
+      return found;
+    },
+
+    'lorebooks.save': async (params) => {
+      const p = asRecord(params);
+      const raw = p.book;
+      if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) bad('book must be an object.');
+      jsonSize(raw, 'book', MAX_LOREBOOK_JSON);
+      const id = optStr(p.id, 'id', 200);
+      const book = lorebookData(raw);
+      const result = await deps.saveLorebook({ id, book });
+      return { id: result.id, created: result.created === true };
     },
 
     'personas.list': async (params) => {

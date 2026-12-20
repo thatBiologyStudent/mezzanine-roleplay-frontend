@@ -11,6 +11,8 @@ import type { AddonInfo, AddonSource } from './types';
 const PERMISSION_LABELS: Record<string, string> = {
   'cards.read': 'Read your character and world cards',
   'cards.write': 'Create and change cards',
+  'lorebooks.read': 'Read your standalone lorebooks',
+  'lorebooks.write': 'Create and change standalone lorebooks',
   'llm.chat': 'Use your text AI connection',
   'images.generate': 'Use your image connection',
   'chat.read': 'Read the chat you have open',

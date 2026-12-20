@@ -75,6 +75,9 @@ function fakeDepsV2(overrides: Partial<AddonHostDeps> = {}) {
     listCards: async () => [],
     getCard: async () => null,
     saveCard: async () => ({ id: 'x', created: true }),
+    listLorebooks: async () => [],
+    getLorebook: async () => null,
+    saveLorebook: async () => ({ id: 'x', created: true }),
     setPortrait: async (id, image) => {
       record('setPortrait', { id, size: image.size });
     },
