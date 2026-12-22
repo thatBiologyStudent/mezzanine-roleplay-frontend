@@ -1,4 +1,4 @@
-export async function saveBlobFile(blob: Blob, filename: string): Promise<void> {
+export async function saveBlobFile(blob: Blob, filename: string, revokeAfterMs = 1500): Promise<void> {
   const url = URL.createObjectURL(blob);
   try {
     const anchor = document.createElement('a');
@@ -9,7 +9,7 @@ export async function saveBlobFile(blob: Blob, filename: string): Promise<void> 
     anchor.click();
     document.body.removeChild(anchor);
   } finally {
-    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    setTimeout(() => URL.revokeObjectURL(url), revokeAfterMs);
   }
 }
 

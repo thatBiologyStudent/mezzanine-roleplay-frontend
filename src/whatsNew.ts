@@ -18,6 +18,18 @@ export interface WhatsNewEntry {
 /** Newest first. */
 export const WHATS_NEW: WhatsNewEntry[] = [
   {
+    version: '0.10.2',
+    title: 'Backups for large libraries',
+    items: [
+      {
+        text: 'Exporting a backup no longer fails with "Invalid string length" when your library holds a lot of images. Backups of any older version can still be restored.',
+        where: 'Settings → Backup',
+      },
+      { text: 'Restoring large backups works too. The file is now read completely before anything is replaced, so a damaged or incomplete backup leaves your data as it is.' },
+      { text: 'If an image cannot be read during the export, the rest is still saved and the app tells you how many are missing.' },
+    ],
+  },
+  {
     version: '0.10.1',
     title: 'Lorebooks: link them, share them, keep them',
     items: [
