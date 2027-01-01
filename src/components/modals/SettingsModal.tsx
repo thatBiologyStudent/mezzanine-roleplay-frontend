@@ -287,11 +287,15 @@ export function SettingsModal({
   const handleExportBackup = async () => {
     try {
       await saveDraft();
-      await exportFullBackup();
+      const { skippedMedia } = await exportFullBackup();
+      const description =
+        skippedMedia > 0
+          ? `All characters, worlds, chats, memories, media blobs, and settings saved. ${skippedMedia} image${skippedMedia === 1 ? '' : 's'} could not be read and ${skippedMedia === 1 ? 'is' : 'are'} missing.`
+          : 'All characters, worlds, chats, memories, media blobs, and settings saved.';
       notify({
         type: 'success',
         title: 'Backup archive exported',
-        description: 'All characters, worlds, chats, memories, media blobs, and settings saved.',
+        description,
       });
     } catch (err) {
       notify({

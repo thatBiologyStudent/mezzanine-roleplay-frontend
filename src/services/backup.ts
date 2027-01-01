@@ -1,6 +1,6 @@
 import { db, DEFAULT_SETTINGS, saveMediaBlob } from '../db';
 import { resetSyncCursors } from './sync/state';
-import type { FullBackupArchive, LorebookEntry, SerializedMediaBlob, StoryCard } from '../types';
+import type { LorebookEntry, SerializedMediaBlob, StoryCard } from '../types';
 import { linkedCardLoreEntries } from './llm/logic';
 import {
   embedCardJsonIntoPng,
@@ -20,49 +20,78 @@ import {
   saveBlobFile,
   saveTextFile,
 } from './platform/files';
+import { buildArchiveBlob, readArchive } from './backupStream';
 
-export async function exportFullBackup(): Promise<void> {
-  const [settingsRec, personas, cards, chats, messages, memories, blobs, lorebooks] = await Promise.all([
-    db.settings.get('app_settings'),
-    db.personas.toArray(),
-    db.cards.toArray(),
-    db.chats.toArray(),
-    db.messages.toArray(),
-    db.memories.toArray(),
-    db.mediaBlobs.toArray(),
-    db.lorebooks.toArray(),
-  ]);
+const BACKUP_FORMAT = 'foliorp_backup_v1';
 
-  const serializedBlobs: SerializedMediaBlob[] = [];
-  for (const item of blobs) {
-    const base64 = await blobToBase64(item.blob);
-    serializedBlobs.push({
-      id: item.id,
-      mime_type: item.mime_type || item.blob.type || 'image/png',
-      base64,
-      created_at: item.created_at,
-    });
+/** Tables written by a full backup, in archive key order. */
+const BACKUP_LIST_TABLES = [
+  { key: 'personas', table: () => db.personas },
+  { key: 'cards', table: () => db.cards },
+  { key: 'chats', table: () => db.chats },
+  { key: 'messages', table: () => db.messages },
+  { key: 'memories', table: () => db.memories },
+  { key: 'lorebooks', table: () => db.lorebooks },
+] as const;
+
+export async function exportFullBackup(): Promise<{ skippedMedia: number }> {
+  const settingsRec = await db.settings.get('app_settings');
+
+  let skippedMedia = 0;
+
+  // Media blobs are streamed one at a time: first the primary keys, then each
+  // row via get(). A row that cannot be read is skipped and counted.
+  async function* mediaRows(): AsyncIterable<SerializedMediaBlob> {
+    const keys = await db.mediaBlobs.toCollection().primaryKeys();
+    for (const id of keys) {
+      let rec;
+      try {
+        rec = await db.mediaBlobs.get(id as string);
+      } catch {
+        rec = undefined;
+      }
+      if (!rec) {
+        skippedMedia++;
+        continue;
+      }
+      let base64: string;
+      try {
+        base64 = await blobToBase64(rec.blob);
+      } catch {
+        skippedMedia++;
+        continue; // unreadable media row: skip, counted
+      }
+      yield {
+        id: rec.id,
+        mime_type: rec.mime_type || rec.blob.type || 'image/png',
+        base64,
+        created_at: rec.created_at,
+      };
+    }
   }
 
-  const archive: FullBackupArchive = {
-    format: 'foliorp_backup_v1',
+  const head: Record<string, unknown> = {
+    format: BACKUP_FORMAT,
     exported_at: Date.now(),
     settings: settingsRec ?? DEFAULT_SETTINGS,
-    personas,
-    cards,
-    chats,
-    messages,
-    memories,
-    lorebooks,
-    media_blobs: serializedBlobs,
   };
 
+  const lists: { key: string; rows: AsyncIterable<unknown> | Iterable<unknown> }[] =
+    BACKUP_LIST_TABLES.map(({ key, table }) => ({
+      key,
+      rows: (async function* () {
+        const rows = await table().toArray();
+        for (const row of rows) yield row;
+      })(),
+    }));
+  lists.push({ key: 'media_blobs', rows: mediaRows() });
+
+  const blob = await buildArchiveBlob(head, lists);
+
   const stamp = new Date().toISOString().slice(0, 10);
-  await saveTextFile(
-    JSON.stringify(archive, null, 2),
-    `foliorp_backup_${stamp}.json`,
-    'application/json'
-  );
+  await saveBlobFile(blob, `foliorp_backup_${stamp}.json`, 60_000);
+
+  return { skippedMedia };
 }
 
 export async function importFullBackup(file: File): Promise<{
@@ -70,13 +99,37 @@ export async function importFullBackup(file: File): Promise<{
   chatsCount: number;
   memoriesCount: number;
 }> {
-  const text = await file.text();
-  const parsed = JSON.parse(text) as Partial<FullBackupArchive>;
-  if (parsed.format !== 'foliorp_backup_v1') {
+  // Collected lists; media blobs are converted to Blob rows immediately so the
+  // base64 text can be dropped.
+  const lists: Record<string, unknown[]> = {};
+  const mediaRows: { id: string; mime_type: string; blob: Blob; created_at: number }[] = [];
+
+  const result = await readArchive(file, (key, item) => {
+    if (key === 'media_blobs') {
+      const rec = item as Partial<SerializedMediaBlob>;
+      if (!rec || typeof rec.id !== 'string' || typeof rec.base64 !== 'string') return;
+      const mime = rec.mime_type || 'image/png';
+      mediaRows.push({
+        id: rec.id,
+        mime_type: mime,
+        blob: base64ToBlob(rec.base64, mime),
+        created_at: typeof rec.created_at === 'number' ? rec.created_at : Date.now(),
+      });
+      return;
+    }
+    if (!lists[key]) lists[key] = [];
+    lists[key].push(item);
+  });
+
+  // Check the format before anything is deleted.
+  if (result.format !== BACKUP_FORMAT) {
     throw new Error('Unrecognized backup format. Expected a Mezzanine (or FolioRP) JSON backup archive.');
   }
 
-  // Quiet: a restore replaces this device's data without deleting it on paired devices.
+  const settings = result.settings as Record<string, unknown> | undefined;
+  const rowsOf = (key: string) => (lists[key] ?? []) as { id: string }[];
+
+  // Only start the transaction when the whole file was read without an error.
   await db.quietly(
     [db.settings, db.personas, db.cards, db.chats, db.messages, db.memories, db.mediaBlobs, db.lorebooks],
     async () => {
@@ -90,44 +143,33 @@ export async function importFullBackup(file: File): Promise<{
         db.mediaBlobs.clear(),
       ]);
 
-      if (parsed.settings) {
-        await db.settings.put({ ...DEFAULT_SETTINGS, ...parsed.settings, id: 'app_settings' });
+      if (settings) {
+        await db.settings.put({ ...DEFAULT_SETTINGS, ...settings, id: 'app_settings' } as never);
       }
-      if (Array.isArray(parsed.personas) && parsed.personas.length > 0) {
-        await db.personas.bulkPut(parsed.personas);
-      }
-      if (Array.isArray(parsed.cards) && parsed.cards.length > 0) {
-        await db.cards.bulkPut(parsed.cards);
-      }
-      if (Array.isArray(parsed.chats) && parsed.chats.length > 0) {
-        await db.chats.bulkPut(parsed.chats);
-      }
-      if (Array.isArray(parsed.messages) && parsed.messages.length > 0) {
-        await db.messages.bulkPut(parsed.messages);
-      }
-      if (Array.isArray(parsed.lorebooks) && parsed.lorebooks.length > 0) {
-        await db.lorebooks.bulkPut(parsed.lorebooks);
-      }
-      if (Array.isArray(parsed.memories) && parsed.memories.length > 0) {
-        await db.memories.bulkPut(parsed.memories);
-      }
-      if (Array.isArray(parsed.media_blobs) && parsed.media_blobs.length > 0) {
-        const blobRows = parsed.media_blobs.map((b) => ({
-          id: b.id,
-          mime_type: b.mime_type || 'image/png',
-          blob: base64ToBlob(b.base64, b.mime_type || 'image/png'),
-          created_at: b.created_at || Date.now(),
-        }));
-        await db.mediaBlobs.bulkPut(blobRows);
+
+      const putRows = async (table: { bulkPut: (rows: never[]) => Promise<unknown> }, rows: { id: string }[]) => {
+        const valid = rows.filter((r) => r && typeof r.id === 'string');
+        if (valid.length > 0) await table.bulkPut(valid as never[]);
+      };
+
+      await putRows(db.personas, rowsOf('personas'));
+      await putRows(db.cards, rowsOf('cards'));
+      await putRows(db.chats, rowsOf('chats'));
+      await putRows(db.messages, rowsOf('messages'));
+      await putRows(db.lorebooks, rowsOf('lorebooks'));
+      await putRows(db.memories, rowsOf('memories'));
+
+      if (mediaRows.length > 0) {
+        await db.mediaBlobs.bulkPut(mediaRows as never[]);
       }
     }
   );
 
   await resetSyncCursors();
   return {
-    cardsCount: parsed.cards?.length ?? 0,
-    chatsCount: parsed.chats?.length ?? 0,
-    memoriesCount: parsed.memories?.length ?? 0,
+    cardsCount: rowsOf('cards').length,
+    chatsCount: rowsOf('chats').length,
+    memoriesCount: rowsOf('memories').length,
   };
 }
 
