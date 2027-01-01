@@ -7,7 +7,7 @@
 **A local-first roleplay client for Windows, macOS and Android.**
 Bring your own model, keep your stories on your own devices.
 
-<a href="https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases/download/v0.10.1/Mezzanine_0.10.1_x64-setup.exe"><img src="https://img.shields.io/badge/Download-Windows-D99B3E?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows" height="40" /></a>
+<a href="https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases/download/v0.10.2/Mezzanine_0.10.2_x64-setup.exe"><img src="https://img.shields.io/badge/Download-Windows-D99B3E?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows" height="40" /></a>
 &nbsp;
 <a href="https://github.com/thatBiologyStudent/mezzanine-roleplay-frontend/releases/latest"><img src="https://img.shields.io/badge/Download-macOS-D99B3E?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS" height="40" /></a>
 &nbsp;
